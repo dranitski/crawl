@@ -641,6 +641,13 @@ LUARET1(you_turns, number, you.num_turns)
  */
 LUARET1(you_time, number, you.elapsed_time)
 
+/*** Real (wall-clock) time played in seconds.
+ * @treturn int
+ * @function real_time
+ */
+LUARET1(you_real_time, number, you.real_time())
+LUARET1(you_real_time_ms, number, you.real_time_ms.count())
+
 /*** How many spell levels are currently available.
  * @treturn int
  * @function spell_levels
@@ -1376,6 +1383,8 @@ static const struct luaL_reg you_clib[] =
     { "turn_is_over", you_turn_is_over },
     { "turns"       , you_turns },
     { "time"        , you_time },
+    { "real_time"   , you_real_time },
+    { "real_time_ms", you_real_time_ms },
     { "spells"      , l_you_spells },
     { "spell_letters", l_you_spell_letters },
     { "spell_table" , l_you_spell_table },

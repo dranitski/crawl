@@ -976,7 +976,7 @@ void view_update_at(const coord_def &pos)
 
 bool view_update()
 {
-    if (you.num_turns > you.last_view_update)
+    if (you.num_turns > you.last_view_update || keyboard_suppressed())
     {
         viewwindow();
         update_screen();
@@ -1373,6 +1373,8 @@ crawl_view_buffer view_dungeon(animation *a, bool anim_updates, view_renderer *r
 
 static bool _viewwindow_should_render()
 {
+    if (in_headless_mode())
+        return false;
     if (you.asleep())
         return false;
     if (mouse_control::current_mode() != MOUSE_MODE_NORMAL)

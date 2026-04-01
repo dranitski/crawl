@@ -1464,6 +1464,8 @@ static void _redraw_title()
 
 void print_stats()
 {
+    if (in_headless_mode())
+        return;
 #ifndef USE_TILE_LOCAL
     if (crawl_state.smallterm)
         return;

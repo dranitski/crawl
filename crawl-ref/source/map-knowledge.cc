@@ -52,6 +52,7 @@ int count_detected_mons()
 
 void clear_map(bool clear_items, bool clear_mons)
 {
+    invalidate_known_map_bounds();
     for (rectangle_iterator ri(BOUNDARY_BORDER - 1); ri; ++ri)
     {
         const coord_def p = *ri;
@@ -330,7 +331,21 @@ bool map_cell::update_cloud_state()
  *         may arise in weird limiting cases, like during levelgen or in
  *         tests).
  */
+// Cached version: the full map scan is expensive (GXM*GYM iterations) and
+// this function is called hundreds of times per turn from Lua bindings.
+// Cache the result and invalidate via invalidate_known_map_bounds().
+static bool _known_map_bounds_valid = false;
+static std::pair<coord_def, coord_def> _known_map_bounds_cache;
+
+void invalidate_known_map_bounds()
+{
+    _known_map_bounds_valid = false;
+}
+
 std::pair<coord_def, coord_def> known_map_bounds() {
+    if (_known_map_bounds_valid)
+        return _known_map_bounds_cache;
+
     int min_x = GXM, max_x = 0, min_y = 0, max_y = 0;
     bool found_y = false;
 
@@ -357,7 +372,10 @@ std::pair<coord_def, coord_def> known_map_bounds() {
     if (!found_y)
         min_x = max_x = min_y = max_y = -1;
 
-    return std::make_pair(coord_def(min_x, min_y), coord_def(max_x, max_y));
+    _known_map_bounds_cache = std::make_pair(coord_def(min_x, min_y),
+                                             coord_def(max_x, max_y));
+    _known_map_bounds_valid = true;
+    return _known_map_bounds_cache;
 }
 
 /**

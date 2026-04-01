@@ -195,6 +195,8 @@ static void _do_berserk_no_combat_penalty();
 static void _do_wait_spells();
 
 static void _input();
+extern void do_pending_checkpoint(); // l-crawl.cc
+extern void do_pending_quit();      // l-crawl.cc
 
 static void _safe_move_player(coord_def move);
 static void _swing_at_target(coord_def move);
@@ -2547,6 +2549,15 @@ static void _update_still_winds()
 
 void world_reacts()
 {
+    // Invalidate cached map bounds so next query recomputes after this turn's
+    // map knowledge changes (new tiles revealed, level transitions, etc).
+    invalidate_known_map_bounds();
+
+    // Perform pending checkpoint save (requested by crawl.save_checkpoint()
+    // from Lua). Done here, every game turn, outside Lua context.
+    do_pending_checkpoint();
+    do_pending_quit();
+
     // All markers should be activated at this point.
     ASSERT(!env.markers.need_activate());
 

@@ -19,3 +19,4 @@ private:
 
 bool in_headless_mode();
 void enter_headless_mode();
+bool keyboard_suppressed();

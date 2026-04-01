@@ -43,6 +43,10 @@
 
 void debug_item_scan()
 {
+    // Skip expensive scan when assertions are disabled (bot/headless runs).
+    if (in_headless_mode())
+        return;
+
     int   i;
     char  name[256];
 

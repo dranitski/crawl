@@ -1573,6 +1573,11 @@ static void _mpr(string text, msg_channel_type channel, int param, bool nojoin,
                                         channel_to_str(channel).c_str());
     }
 
+    // In headless mode, skip all display formatting and buffering —
+    // the Lua hook above is the only consumer that matters.
+    if (in_headless_mode())
+        return;
+
     bool domore = _check_more(text, channel);
     bool do_flash_screen = _check_flash_screen(text, channel);
     bool join = !domore && !nojoin && _check_join(text, channel);

@@ -35,6 +35,7 @@
 #include "cio.h"
 #include "crash.h"
 #include "libutil.h"
+#include "macro.h"
 #include "state.h"
 #include "tiles-build-specific.h"
 #include "unicode.h"
@@ -73,6 +74,13 @@ static int headless_y = 1;
 static bool _headless_mode = false;
 bool in_headless_mode() { return _headless_mode; }
 void enter_headless_mode() { _headless_mode = true; }
+
+// Suppress real keyboard checks while keeping terminal rendering.
+// Used by bots in terminal-spectating mode to prevent stray input from
+// interrupting autoexplore/travel.
+static bool _suppress_keyboard = false;
+bool keyboard_suppressed() { return _suppress_keyboard; }
+void suppress_keyboard_input() { _suppress_keyboard = true; }
 
 // Globals holding current text/backg. colours
 // Note that these are internal colours, *not* curses colors.
@@ -578,6 +586,11 @@ static int _headless_getchk()
         return c;
     }
 
+    // Check for keys queued in the macro buffer (e.g. via crawl.process_keys())
+    // before falling through to ESCAPE.
+    int key = macro_buf_get();
+    if (key != -1)
+        return key;
 
 #ifdef USE_TILE_WEB
     wint_t c;
@@ -588,7 +601,7 @@ static int _headless_getchk()
         return c;
 #endif
 
-    return ESCAPE; // TODO: ??
+    return ESCAPE;
 }
 
 static int _headless_getch_ck()
@@ -608,7 +621,7 @@ static int _headless_getch_ck()
 
 int getch_ck()
 {
-    if (_headless_mode)
+    if (_headless_mode || _suppress_keyboard)
         return _headless_getch_ck();
 
     while (true)
@@ -900,6 +913,8 @@ void console_shutdown()
 
 void cprintf(const char *format, ...)
 {
+    if (_headless_mode)
+        return;
     char buffer[2048];          // One full screen if no control seq...
 
     va_list argp;
@@ -1849,7 +1864,7 @@ static bool _headless_kbhit()
 /* This is Juho Snellman's modified kbhit, to work with macros */
 bool kbhit()
 {
-    if (_headless_mode)
+    if (_headless_mode || _suppress_keyboard)
         return _headless_kbhit();
 
     if (pending)

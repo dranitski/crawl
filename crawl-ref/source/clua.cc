@@ -755,7 +755,6 @@ void CLua::init_lua()
     // not loading are:
     //
     // {LUA_LOADLIBNAME, luaopen_package},    // (require etc)
-    // {LUA_IOLIBNAME, luaopen_io},           //
     // {LUA_OSLIBNAME, luaopen_os},
     // {LUA_DBLIBNAME, luaopen_debug},
     const vector<pair<string, lua_CFunction>> lua_core_libs =
@@ -764,6 +763,7 @@ void CLua::init_lua()
         {LUA_TABLIBNAME, luaopen_table},
         {LUA_STRLIBNAME, luaopen_string},
         {LUA_MATHLIBNAME, luaopen_math},
+        {LUA_IOLIBNAME, luaopen_io},
     };
 
     for (auto l : lua_core_libs)

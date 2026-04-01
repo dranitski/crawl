@@ -6,6 +6,8 @@
 
 #include "l-libs.h"
 
+#include <set>
+
 #include "branch.h"
 #include "chardump.h"
 #include "cluautil.h"
@@ -14,6 +16,7 @@
 #include "directn.h"
 #include "dlua.h"
 #include "end.h"
+#include "files.h"
 #include "english.h"
 #include "evoke.h"
 #include "fight.h"
@@ -607,6 +610,27 @@ static int crawl_do_commands(lua_State *ls)
 
     process_command_on_record(firstcmd);
 
+    return 0;
+}
+
+static int _pending_quit_turn = -1;
+
+void do_pending_quit()
+{
+    if (_pending_quit_turn >= 0 && you.num_turns >= _pending_quit_turn)
+    {
+        _pending_quit_turn = -1;
+        clua.callfn("dump_stats", 0, 0);
+        ouch(INSTANT_DEATH, KILLED_BY_QUITTING);
+    }
+}
+
+static int crawl_quit_game(lua_State *ls)
+{
+    if (lua_isnumber(ls, 1))
+        _pending_quit_turn = lua_tonumber(ls, 1);
+    else
+        _pending_quit_turn = you.num_turns;
     return 0;
 }
 
@@ -1476,8 +1500,135 @@ LUAFN(crawl_hints_type)
     return 1;
 }
 
+// Save game checkpoint without exiting. Writes the .cs file and character
+// dump to disk so the game can be restored from this point, but continues
+// playing. Used by bot scripts for periodic save checkpoints.
+// Non-exiting checkpoint save. Sets a flag that is checked after the
+// current Lua call returns, avoiding reentrancy issues with clua.save().
+static int _checkpoint_interval = 0;
+static int _last_checkpoint_turn = -1;
+// Exact-turn saves: a sorted set of specific turns to checkpoint at.
+static set<int> _checkpoint_exact_turns;
+
+LUAFN(crawl_save_checkpoint)
+{
+    UNUSED(ls);
+    // Set the checkpoint interval in turns. Called once from Lua at startup.
+    // Actual checkpoints happen from C++ in world_reacts() every N turns.
+    if (lua_gettop(ls) >= 1)
+        _checkpoint_interval = luaL_safe_checkint(ls, 1);
+    else
+        _checkpoint_interval = 0;
+    return 0;
+}
+
+// crawl.save_exact({8941, 8942, 8943}) — save at exactly these turns.
+// Called once from Lua at startup.
+LUAFN(crawl_save_exact)
+{
+    _checkpoint_exact_turns.clear();
+    if (lua_gettop(ls) >= 1 && lua_istable(ls, 1))
+    {
+        lua_pushnil(ls);
+        while (lua_next(ls, 1) != 0)
+        {
+            if (lua_isnumber(ls, -1))
+                _checkpoint_exact_turns.insert(lua_tointeger(ls, -1));
+            lua_pop(ls, 1);
+        }
+    }
+    return 0;
+}
+
+// Called from world_reacts() every game turn to perform periodic checkpoints.
+void do_pending_checkpoint()
+{
+    if (!you.on_current_level || Options.no_save)
+        return;
+
+    int cur_turn = you.num_turns;
+
+    bool do_save = false;
+
+    // Check interval-based saves.
+    if (_checkpoint_interval > 0)
+    {
+        if (_last_checkpoint_turn < 0)
+            _last_checkpoint_turn = cur_turn;
+        if (cur_turn - _last_checkpoint_turn >= _checkpoint_interval)
+        {
+            _last_checkpoint_turn = cur_turn;
+            do_save = true;
+        }
+    }
+
+    // Check exact-turn saves.
+    if (!_checkpoint_exact_turns.empty()
+        && _checkpoint_exact_turns.count(cur_turn))
+    {
+        do_save = true;
+    }
+
+    if (!do_save)
+        return;
+
+    // Save persist (c_persist), current level, then commit the package.
+    clua.save_persist();
+    if (!you.entering_level)
+        save_level(level_id::current(), true);
+    save_game(false);
+
+    // Copy the save to a turn-numbered checkpoint file so external tools
+    // get uniquely named saves without needing to parse dumps.
+    string save_file = get_savedir_filename(you.your_name);
+    // Derive save directory from the full save path
+    size_t last_sep = save_file.find_last_of('/');
+    string save_dir = (last_sep != string::npos)
+        ? save_file.substr(0, last_sep + 1) : "";
+    char turn_name[64];
+    snprintf(turn_name, sizeof(turn_name), "turn-%05d.cs", cur_turn);
+    string turn_file = save_dir + turn_name;
+    // Simple file copy
+    FILE* src = fopen(save_file.c_str(), "rb");
+    if (src)
+    {
+        FILE* dst = fopen(turn_file.c_str(), "wb");
+        if (dst)
+        {
+            char buf[8192];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), src)) > 0)
+                fwrite(buf, 1, n, dst);
+            fclose(dst);
+        }
+        fclose(src);
+    }
+}
+
+// Enter headless mode from Lua to skip all terminal rendering.
+// Call once after game startup for maximum speed in automated runs.
+LUAFN(crawl_enter_headless)
+{
+    UNUSED(ls);
+    extern void enter_headless_mode();
+    enter_headless_mode();
+    return 0;
+}
+
+// Suppress real keyboard checks while keeping terminal rendering.
+// Prevents stray terminal input from interrupting autoexplore/travel.
+LUAFN(crawl_suppress_keyboard)
+{
+    UNUSED(ls);
+    extern void suppress_keyboard_input();
+    suppress_keyboard_input();
+    return 0;
+}
+
 static const struct luaL_reg crawl_clib[] =
 {
+    { "enter_headless",     crawl_enter_headless },
+    { "suppress_keyboard",  crawl_suppress_keyboard },
     { "mpr",                crawl_mpr },
     { "formatted_mpr",      crawl_formatted_mpr },
     { "dpr",                crawl_dpr },
@@ -1515,6 +1666,7 @@ static const struct luaL_reg crawl_clib[] =
     { "process_keys",       crawl_process_keys },
     { "set_sendkeys_errors", crawl_set_sendkeys_errors },
     { "do_commands",        crawl_do_commands },
+    { "quit_game",          crawl_quit_game },
     { "do_targeted_command", crawl_do_targeted_command },
 #ifdef USE_SOUND
     { "playsound",          crawl_playsound },
@@ -1542,6 +1694,8 @@ static const struct luaL_reg crawl_clib[] =
     { "get_command",        crawl_get_command },
     { "tutorial_msg",       crawl_tutorial_msg },
     { "dump_char",          crawl_dump_char },
+    { "save_checkpoint",    crawl_save_checkpoint },
+    { "save_exact",         crawl_save_exact },
 #ifdef WIZARD
     { "call_dlua",          crawl_call_dlua },
 #endif

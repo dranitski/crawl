@@ -2519,13 +2519,17 @@ bool load_level(dungeon_feature_type stair_taken, load_mode_type load_mode,
     return just_created_level;
 }
 
-void save_level(const level_id& lid)
+void save_level(const level_id& lid, bool checkpoint)
 {
-    if (you.level_visited(lid))
-        travel_cache.get_level_info(lid).update();
+    // Skip travel cache update and item coordinate fixup during checkpoint
+    // saves to avoid mutating game state while the game continues running.
+    if (!checkpoint)
+    {
+        if (you.level_visited(lid))
+            travel_cache.get_level_info(lid).update();
 
-    // Nail all items to the ground.
-    fix_item_coordinates();
+        fix_item_coordinates();
+    }
 
     _write_tagged_chunk(lid.describe(), TAG_LEVEL);
 }

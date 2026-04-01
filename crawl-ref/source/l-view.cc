@@ -44,6 +44,26 @@ LUAFN(view_feature_at)
     return 1;
 }
 
+/*** What is the actual dungeon feature here (bypasses map knowledge)?
+ * Returns the real grid feature, not what the player knows.
+ * @tparam int x
+ * @tparam int y
+ * @treturn string feature name
+ * @function grid_feature_at
+ */
+LUAFN(view_grid_feature_at)
+{
+    PLAYERCOORDS(p, 1, 2)
+    if (!map_bounds(p))
+    {
+        lua_pushstring(ls, "unseen");
+        return 1;
+    }
+    dungeon_feature_type f = env.grid(p);
+    lua_pushstring(ls, dungeon_feature_name(f));
+    return 1;
+}
+
 /*** What kind of cloud (if any) is here?
  * @tparam int x
  * @tparam int y
@@ -336,6 +356,7 @@ LUAFN(view_update_monsters)
 static const struct luaL_reg view_lib[] =
 {
     { "feature_at", view_feature_at },
+    { "grid_feature_at", view_grid_feature_at },
     { "cloud_at", view_cloud_at },
     { "is_safe_square", view_is_safe_square },
     { "can_reach", view_can_reach },
