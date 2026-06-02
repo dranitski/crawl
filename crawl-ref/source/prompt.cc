@@ -9,6 +9,7 @@
 
 #include "prompt.h"
 
+#include "autopilot.h"
 #include "clua.h"
 #include "delay.h"
 #include "libutil.h"
@@ -133,6 +134,12 @@ int yesno(const char *str, bool allow_lowercase, int default_answer, bool clear_
 {
     if (interrupt_delays && !crawl_state.is_repeating_cmd())
         interrupt_activity(activity_interrupt::force);
+
+    // Auto-answer forced yes/no prompts while the autopilot is driving
+    // unattended (these are not gated by show_more_prompt and would otherwise
+    // block on real input, e.g. the descent "Enter next level anyway?" warning).
+    if (autopilot_active() && default_answer)
+        return toupper_safe(default_answer) == 'Y' ? 1 : 0;
 
     // Allow players to answer prompts via clua.
     // XXX: always not currently supported

@@ -6,9 +6,12 @@
  * returns the first action a policy proposes:
  *
  *   1. survival  - quaff a known healing potion when badly hurt
- *   2. combat    - approach / attack the nearest reachable hostile
- *   3. explore   - autoexplore the current level (also handles pickup)
- *   4. descend   - travel toward the Lair entrance, else deeper down stairs
+ *   2. retreat   - when critically wounded with a reachable threat, flee to stairs
+ *   3. combat    - approach / attack the nearest reachable hostile
+ *   4. gear      - equip armour upgrades into empty light aux slots when safe
+ *   5. rest      - recover HP when no hostile is in view
+ *   6. explore   - autoexplore the current level (also handles pickup)
+ *   7. descend   - travel toward the Lair entrance, else deeper down stairs
  *
  * Each policy returns a command_type, or CMD_NO_CMD to "pass" to the next
  * policy. A policy that performs a direct action itself returns CMD_NEXT_CMD.
@@ -228,10 +231,17 @@ static command_type _step_toward(const coord_def &target)
 // target is unreachable.
 static command_type _travel_to(const coord_def &target)
 {
+    // Probe reachability first; only commit to multi-turn travel if we can
+    // actually step toward the target. This avoids calling start_travel (which
+    // mutates you.running / level_target before its own safety checks) purely as
+    // a reachability test and leaving those globals stale on an unreachable goal.
+    const command_type step = _step_toward(target);
+    if (step == CMD_NO_CMD)
+        return CMD_NO_CMD;
     start_travel(target);
     if (you.running)
         return CMD_NEXT_CMD;
-    return _step_toward(target);
+    return step;
 }
 
 // ----------------------------------------------------------------------------
@@ -306,8 +316,8 @@ static command_type _policy_rest()
     return CMD_REST;
 }
 
-// Equip armour upgrades from the pack when safe: fill empty slots and swap to
-// higher-AC pieces. Minotaurs can't wear helmets (can_equip_item handles that).
+// Equip armour upgrades from the pack when safe: fill empty light aux slots.
+// Minotaurs can't wear helmets (can_equip_item handles that).
 static command_type _policy_gear()
 {
     if (_nearest_hostile())
