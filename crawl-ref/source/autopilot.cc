@@ -633,6 +633,36 @@ static command_type _policy_position()
     return CMD_NO_CMD;
 }
 
+// True stairdancing: against a pack too big to fight head-on at a dangerous depth,
+// dance on an up-stair. Ascending takes only the 1-2 *adjacent* followers up with
+// us onto the (already-cleared, safe) level above, where we kill them and rest;
+// descending re-engages a pack now thinned by those kills. Repeating peels a
+// deadly pack apart a couple monsters at a time -- the canonical melee answer to
+// being surrounded, and the thing flat flee-to-stairs (late, unproductive) lacked.
+// Fires only at depth, for a real pack, while healthy enough to reach the stair.
+static command_type _policy_stairdance()
+{
+    const level_id here = level_id::current();
+    if (here.branch == BRANCH_DUNGEON && here.depth < 6)
+        return CMD_NO_CMD; // early Dungeon: just fight, packs are weak
+    if (you.hp * 100 < you.hp_max * 35)
+        return CMD_NO_CMD; // too hurt to reach the stair; survival/retreat own it
+    const threat_survey s = _survey();
+    if (s.within2 < 3)
+        return CMD_NO_CMD; // not a real pressing pack
+    const dungeon_feature_type hf = env.grid(you.pos());
+    if (_is_up_stair(hf) && s.within2 >= 2)
+        return CMD_GO_UPSTAIRS; // on the stair with the pack on us -> peel + escape
+    const coord_def t = _nearest_feat(_is_up_stair);
+    if (!t.origin())
+    {
+        const command_type step = _step_toward(t);
+        if (step != CMD_NO_CMD)
+            return step; // reposition onto the up-stair
+    }
+    return CMD_NO_CMD; // no up-stair reachable; fall through to fight
+}
+
 // Buff into a tough melee fight while still healthy. Minotaurs hit very hard
 // under Might/Berserk, so ending a dangerous fight faster both prevents
 // attrition deaths and accelerates leveling (the other dominant death factor).
@@ -1716,6 +1746,8 @@ static command_type _decide()
         result = c, pol = "position";
     else if ((c = _policy_buff()) != CMD_NO_CMD)
         result = c, pol = "buff";
+    else if ((c = _policy_stairdance()) != CMD_NO_CMD)
+        result = c, pol = "stairdance";
     else if ((c = _policy_combat()) != CMD_NO_CMD)
         result = c, pol = "combat";
     else if ((c = _policy_gear()) != CMD_NO_CMD)
