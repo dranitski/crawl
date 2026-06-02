@@ -11,6 +11,8 @@
 
 #include "command-type.h"
 
+class scorefile_entry;
+
 // Whether the autopilot is currently driving the game.
 bool autopilot_active();
 
@@ -31,3 +33,9 @@ void autopilot_pace();
 // Non-blocking check for the toggle key (Ctrl-A) while autopilot is running.
 // Returns true if a key was consumed; flips autopilot off on Ctrl-A.
 void autopilot_poll_input();
+
+// Write an authoritative structured death record to the telemetry log (gated by
+// CRAWL_AUTOPILOT_TELEMETRY). Called from end_game() with the final scorefile
+// entry so post-run analysis can classify the cause of death. No-op when
+// telemetry is disabled.
+void autopilot_record_death(const scorefile_entry &se);

@@ -10,6 +10,7 @@
 #include <cerrno>
 
 #include "abyss.h"
+#include "autopilot.h"
 #include "chardump.h"
 #include "colour.h"
 #include "crash.h"
@@ -274,6 +275,10 @@ void HiscoreScroller::_allocate_region()
 
 NORETURN void end_game(scorefile_entry &se)
 {
+    // Autopilot death forensics: capture the authoritative death record before
+    // any teardown (no-op unless CRAWL_AUTOPILOT_TELEMETRY is set).
+    autopilot_record_death(se);
+
     //Update states
     crawl_state.need_save       = false;
     crawl_state.updating_scores = true;

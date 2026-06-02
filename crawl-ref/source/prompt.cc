@@ -6,6 +6,7 @@
 #include "AppHdr.h"
 #include <climits> // UCHAR_MAX
 #include <cmath> // isnan
+#include <cstring> // strstr
 
 #include "prompt.h"
 
@@ -116,6 +117,13 @@ bool confirm_prompt(const char* require, const char* fmt, ...)
     va_end(args);
     buf[sizeof(buf)-1] = 0;
 
+    // Under the autopilot, a typed-confirmation prompt (e.g. stepping onto a
+    // trap or into a cloud, via check_moveto_*) would block on real input with
+    // the turn counter frozen. Auto-confirm to proceed; refuse only lethal
+    // terrain (which our movement layer already avoids, so this can't loop).
+    if (autopilot_active())
+        return !(strstr(buf, "lava") || strstr(buf, "deep water"));
+
     mprf(MSGCH_PROMPT, "%s (Confirm with \"%s\".) ", buf, require);
 
     if (cancellable_get_line(buf, sizeof buf))
@@ -135,11 +143,19 @@ int yesno(const char *str, bool allow_lowercase, int default_answer, bool clear_
     if (interrupt_delays && !crawl_state.is_repeating_cmd())
         interrupt_activity(activity_interrupt::force);
 
-    // Auto-answer forced yes/no prompts while the autopilot is driving
-    // unattended (these are not gated by show_more_prompt and would otherwise
-    // block on real input, e.g. the descent "Enter next level anyway?" warning).
-    if (autopilot_active() && default_answer)
-        return toupper_safe(default_answer) == 'Y' ? 1 : 0;
+    // Auto-answer yes/no prompts while the autopilot drives unattended. These
+    // are not gated by show_more_prompt and would otherwise block on real input
+    // (with the turn counter frozen, so the progress watchdog can't catch it).
+    // We answer to PROCEED with the pending action ("yes"): many of these default
+    // to "no" (step onto a trap, go through an escape hatch, "enter next level
+    // anyway?") and returning the default would trap us in a refusal loop. The
+    // only exception is walking into lethal terrain, where we keep the safe "no".
+    if (autopilot_active())
+    {
+        if (str && (strstr(str, "lava") || strstr(str, "deep water")))
+            return 0;
+        return 1;
+    }
 
     // Allow players to answer prompts via clua.
     // XXX: always not currently supported

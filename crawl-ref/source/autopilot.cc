@@ -24,20 +24,27 @@
 
 #include "autopilot.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <vector>
 
 #include "act-iter.h"
 #include "cio.h"
 #include "coord.h"
 #include "coordit.h"
+#include "disable-type.h"
+#include "end.h"
 #include "env.h"
 #include "equipment-slot.h"
+#include "hiscores.h"
 #include "item-prop.h"
+#include "item-prop-enum.h"
 #include "item-use.h"
 #include "items.h"
 #include "level-id.h"
+#include "mon-util.h"
 #include "player-equip.h"
 #include "message.h"
 #include "monster.h"
@@ -45,8 +52,10 @@
 #include "player.h"
 #include "potion-type.h"
 #include "state.h"
+#include "stringutil.h"
 #include "terrain.h"
 #include "travel.h"
+#include "zot.h"
 
 // ----------------------------------------------------------------------------
 // Module state
@@ -119,6 +128,33 @@ void autopilot_pace()
     const int ms = _delay_ms();
     if (ms > 0)
         delay(ms);
+}
+
+// Tunable engagement parameters, read once from the environment so a parameter
+// sweep can explore values without rebuilding. Defaults are the current policy.
+struct engage_cfg
+{
+    int  disengage_pct; // HP%: below this, flee a *serious* threat to the stairs
+    int  buff_pack;     // buff when this many hostiles are within 2 tiles
+    bool focus_ranged;  // prefer attacking reachable casters/archers first
+    int  stuck_turns;   // no-progress turns before the watchdog forces a reroute
+};
+
+static const engage_cfg &cfg()
+{
+    static engage_cfg c;
+    static bool init = false;
+    if (!init)
+    {
+        init = true;
+        auto envi = [](const char *k, int d) {
+            const char *v = getenv(k); return v ? atoi(v) : d; };
+        c.disengage_pct = envi("AP_DISENGAGE_PCT", 45);
+        c.buff_pack     = envi("AP_BUFF_PACK", 2);
+        c.focus_ranged  = envi("AP_FOCUS_RANGED", 1) != 0;
+        c.stuck_turns   = envi("AP_STUCK_TURNS", 500);
+    }
+    return c;
 }
 
 void autopilot_poll_input()
@@ -200,6 +236,101 @@ static monster *_nearest_hostile()
     return best;
 }
 
+// A monster that can hurt us without being adjacent: spellcasters (orc wizard,
+// Ijyb), priests (orc priest smiting), and archers/throwers (gnoll with stones).
+// These cause the burst deaths and can't be out-positioned by standing still,
+// so the combat policy prioritizes killing them.
+static bool _ranged_threat(const monster *m)
+{
+    return m->has_spells() || m->is_actual_spellcaster() || m->is_priest()
+        || m->is_archer();
+}
+
+// Survey the hostiles in view. Fills the number adjacent, the number within two
+// tiles (pack proximity), whether any is a ranged/caster threat, and the peak
+// individual threat level. Returns the nearest hostile (or nullptr).
+struct threat_survey
+{
+    int  adjacent = 0;
+    int  within2  = 0;
+    int  max_threat = -1;
+    bool ranged = false;
+};
+
+static threat_survey _survey()
+{
+    threat_survey s;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d <= 1) s.adjacent++;
+        if (d <= 2) s.within2++;
+        const int thr = (int) mons_threat_level(*m, false);
+        if (thr != MTHRT_UNDEF && thr > s.max_threat) s.max_threat = thr;
+        if (_ranged_threat(m)) s.ranged = true;
+    }
+    return s;
+}
+
+// A threat worth escaping rather than trading blows with: a pack at our flanks,
+// or anything that can burst us from range.
+static bool _serious_threat(const threat_survey &s)
+{
+    return s.adjacent >= 2 || s.ranged || s.max_threat >= MTHRT_NASTY;
+}
+
+// --- inventory lookups for the consumable policies ---
+
+// First identified potion of the given type in the pack, or nullptr.
+static item_def *_find_potion(potion_type pt)
+{
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (it.defined() && it.base_type == OBJ_POTIONS && it.is_identified()
+            && it.sub_type == pt)
+        {
+            return &it;
+        }
+    }
+    return nullptr;
+}
+
+// First identified scroll of the given type in the pack, or nullptr.
+static item_def *_find_scroll(scroll_type st)
+{
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (it.defined() && it.base_type == OBJ_SCROLLS && it.is_identified()
+            && it.sub_type == st)
+        {
+            return &it;
+        }
+    }
+    return nullptr;
+}
+
+// First *unidentified* potion in the pack, or nullptr. Used as a last-ditch
+// gamble when about to die: most early potions help (heal/curing/might/haste/
+// berserk/brilliance) and quaffing one costs nothing extra when death is certain.
+static item_def *_find_unid_potion()
+{
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (it.defined() && it.base_type == OBJ_POTIONS && !it.is_identified())
+            return &it;
+    }
+    return nullptr;
+}
+
 // One step toward target along the travel pathfinder, or CMD_NO_CMD if there
 // is no reachable next step. Moving into a hostile resolves as an attack.
 static command_type _step_toward(const coord_def &target)
@@ -207,7 +338,15 @@ static command_type _step_toward(const coord_def &target)
     if (grid_distance(you.pos(), target) <= 1)
     {
         const coord_def d = target - you.pos();
-        return direction_to_command(d.x, d.y);
+        // A diagonal step between two solid cells is an illegal "squeeze": the
+        // engine silently refuses it (no turn elapses), which used to busy-loop
+        // the autopilot forever. If the direct step would squeeze, fall through
+        // to the pathfinder, which only returns legal moves.
+        const bool squeeze = d.x != 0 && d.y != 0
+            && cell_is_solid(you.pos() + coord_def(d.x, 0))
+            && cell_is_solid(you.pos() + coord_def(0, d.y));
+        if (!squeeze)
+            return direction_to_command(d.x, d.y);
     }
 
     const double t0 = _cpu();
@@ -238,6 +377,13 @@ static command_type _travel_to(const coord_def &target)
     const command_type step = _step_toward(target);
     if (step == CMD_NO_CMD)
         return CMD_NO_CMD;
+    // Multi-turn autotravel runs synchronously inside this call. With a hostile
+    // around it can wedge in the travel/safety machinery (i_feel_safe + delay),
+    // and the progress watchdog -- which only runs between decisions -- can't
+    // see a hang that never returns here. When anything hostile is in view,
+    // single-step instead so every move re-enters the decision loop.
+    if (_nearest_hostile())
+        return step;
     start_travel(target);
     if (you.running)
         return CMD_NEXT_CMD;
@@ -248,22 +394,76 @@ static command_type _travel_to(const coord_def &target)
 // Policies
 // ----------------------------------------------------------------------------
 
+// Layered emergency response, hurt -> critical:
+//   1. quaff a known healing potion (heal wounds, then curing);
+//   2. when critical with a real threat, read a known teleport scroll to escape;
+//   3. last-ditch: quaff an *unidentified* potion (positive expected value when
+//      death is otherwise certain -- it may be heal/might/haste/berserk/curing).
+// Prior to this the autopilot died with a full emergency kit unused in ~96% of
+// runs; this is the single biggest lever found in the death telemetry.
 static command_type _policy_survival()
 {
-    if (you.hp * 100 >= you.hp_max * 40)
+    const bool hurt = you.hp * 100 < you.hp_max * 40;
+    const bool crit = you.hp * 100 < you.hp_max * 30;
+    if (!hurt)
         return CMD_NO_CMD;
 
-    for (int i = 0; i < ENDOFPACK; ++i)
-    {
-        item_def &it = you.inv[i];
-        if (!it.defined() || it.base_type != OBJ_POTIONS || !it.is_identified())
-            continue;
-        if (it.sub_type == POT_HEAL_WOUNDS || it.sub_type == POT_CURING)
-        {
-            if (drink(&it))
+    if (item_def *p = _find_potion(POT_HEAL_WOUNDS))
+        if (drink(p))
+            return CMD_NEXT_CMD;
+    if (item_def *p = _find_potion(POT_CURING))
+        if (drink(p))
+            return CMD_NEXT_CMD;
+
+    if (!crit)
+        return CMD_NO_CMD;
+
+    // No known healing left and critically wounded.
+    monster *m = _nearest_hostile();
+    if (m && !you.duration[DUR_TELEPORT])
+        if (item_def *s = _find_scroll(SCR_TELEPORTATION))
+            if (read(s))
                 return CMD_NEXT_CMD;
-        }
-    }
+
+    if (item_def *p = _find_unid_potion())
+        if (drink(p))
+            return CMD_NEXT_CMD;
+
+    return CMD_NO_CMD;
+}
+
+// Buff into a tough melee fight while still healthy. Minotaurs hit very hard
+// under Might/Berserk, so ending a dangerous fight faster both prevents
+// attrition deaths and accelerates leveling (the other dominant death factor).
+// Only fires at high HP against an imminent (<=2 tiles) tough/nasty hostile so a
+// buffed kill, not a buffed retreat, is the plan.
+static command_type _policy_buff()
+{
+    if (you.hp * 100 < you.hp_max * 60)
+        return CMD_NO_CMD;
+    if (you.berserk() || you.duration[DUR_EXHAUSTED] || you.duration[DUR_MIGHT])
+        return CMD_NO_CMD;
+
+    const threat_survey s = _survey();
+    // Worth a buff: an imminent pack (>= buff_pack hostiles within 2 tiles) or a
+    // single genuinely tough/nasty monster within striking range.
+    const bool pack  = s.within2 >= cfg().buff_pack;
+    const bool tough = s.adjacent >= 1 && s.max_threat >= MTHRT_TOUGH;
+    if (!pack && !tough)
+        return CMD_NO_CMD;
+
+    // Berserk for the truly nasty fights (huge for a Minotaur); otherwise Might
+    // (pure upside, no exhaustion) to crush packs faster.
+    if (s.max_threat >= MTHRT_NASTY)
+        if (item_def *p = _find_potion(POT_BERSERK_RAGE))
+            if (you.can_go_berserk(true, true) && drink(p))
+                return CMD_NEXT_CMD;
+    if (item_def *p = _find_potion(POT_MIGHT))
+        if (drink(p))
+            return CMD_NEXT_CMD;
+    if (item_def *p = _find_potion(POT_HASTE))
+        if (drink(p))
+            return CMD_NEXT_CMD;
     return CMD_NO_CMD;
 }
 
@@ -272,36 +472,130 @@ static command_type _policy_survival()
 // encounter; the rest policy then heals us on the next level.
 static command_type _policy_retreat()
 {
-    if (you.hp * 100 >= you.hp_max * 30)
+    const threat_survey s = _survey();
+    const bool crit   = you.hp * 100 < you.hp_max * 30;
+    const bool losing = you.hp * 100 < you.hp_max * cfg().disengage_pct
+                        && _serious_threat(s);
+    if (!crit && !losing)
         return CMD_NO_CMD;
     monster *m = _nearest_hostile();
-    if (!m || _step_toward(m->pos()) == CMD_NO_CMD)
-        return CMD_NO_CMD; // no reachable threat; let rest/heal handle it
+    if (!m)
+        return CMD_NO_CMD; // nothing to flee; rest/heal handles recovery
 
+    // Instant escape from a fight we are losing: a known teleport scroll.
+    if (!you.duration[DUR_TELEPORT])
+        if (item_def *sc = _find_scroll(SCR_TELEPORTATION))
+            if (read(sc))
+                return CMD_NEXT_CMD;
+
+    // Otherwise change levels: taking the stairs drops the whole encounter (the
+    // pack does not follow), and going *down* also makes progress toward Lair.
     const dungeon_feature_type f = env.grid(you.pos());
     if (_is_down_stair(f))
         return CMD_GO_DOWNSTAIRS;
     if (_is_up_stair(f))
         return CMD_GO_UPSTAIRS;
 
-    // Flee toward the nearest stairs (prefer down: escape and make progress).
-    coord_def s = _nearest_feat(_is_down_stair);
-    if (s.origin())
-        s = _nearest_feat(_is_up_stair);
-    if (!s.origin())
-        return _step_toward(s);
+    coord_def st = _nearest_feat(_is_down_stair);
+    if (st.origin())
+        st = _nearest_feat(_is_up_stair);
+    if (!st.origin())
+        return _step_toward(st);
     return CMD_NO_CMD; // nowhere to flee; stand and fight
 }
 
+// Step toward a hostile to attack it. Tries the travel pathfinder first (good
+// in mazes / out of LOS), then a greedy fallback: the nearest traversable, safe,
+// unoccupied neighbour that gets strictly closer. The fallback is essential
+// because travel_pathfind routes *to* the monster's tile, which is occupied, so
+// at some geometries (notably distance 2) it reports no progress — which used
+// to soft-lock the autopilot into CMD_SAFE_WAIT forever while the monster sat
+// just out of reach (no turn advanced, so the monster froze too).
+static command_type _combat_step(const monster *m)
+{
+    const coord_def tpos = m->pos();
+    const coord_def here = you.pos();
+    if (grid_distance(here, tpos) <= 1)
+    {
+        const coord_def d = tpos - here;
+        return direction_to_command(d.x, d.y); // adjacent: attack
+    }
+
+    const command_type step = _step_toward(tpos);
+    if (step != CMD_NO_CMD)
+        return step;
+
+    int best_d = grid_distance(here, tpos);
+    coord_def best;
+    bool found = false;
+    for (adjacent_iterator ai(here); ai; ++ai)
+    {
+        const coord_def p = *ai;
+        if (!in_bounds(p))
+            continue;
+        const int d = grid_distance(p, tpos);
+        if (d >= best_d)
+            continue; // must get strictly closer
+        const dungeon_feature_type f = env.grid(p);
+        if (!you.can_pass_through_feat(f) || !you.is_habitable_feat(f))
+            continue;
+        if (is_feat_dangerous(f) || feat_is_trap(f))
+            continue;
+        if (monster *o = monster_at(p))
+            if (o != m)
+                continue; // don't body-block on another monster
+        best_d = d;
+        best = p;
+        found = true;
+    }
+    if (found)
+    {
+        const coord_def d = best - here;
+        return direction_to_command(d.x, d.y);
+    }
+    return CMD_NO_CMD; // genuinely unreachable; let explore/descend proceed
+}
+
+// Attack the best target we can actually reach. Ranged/casters (which deal the
+// burst damage) are hunted first when AP_FOCUS_RANGED is set, then by raw threat,
+// then by proximity. We try targets in priority order and take the first that
+// yields a step, so an unreachable smiter behind a wall doesn't freeze us.
 static command_type _policy_combat()
 {
-    monster *m = _nearest_hostile();
-    if (!m)
+    vector<monster *> hostiles;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
+            && !m->is_firewood())
+        {
+            hostiles.push_back(m);
+        }
+    }
+    if (hostiles.empty())
         return CMD_NO_CMD;
 
-    // Unreachable hostile (across lava, behind a wall): _step_toward returns
-    // CMD_NO_CMD; ignore it so it cannot block exploration or descent.
-    return _step_toward(m->pos());
+    const bool focus = cfg().focus_ranged;
+    stable_sort(hostiles.begin(), hostiles.end(),
+        [focus](const monster *a, const monster *b)
+        {
+            if (focus && _ranged_threat(a) != _ranged_threat(b))
+                return _ranged_threat(a); // ranged threats first
+            const int ta = (int) mons_threat_level(*a, false);
+            const int tb = (int) mons_threat_level(*b, false);
+            if (ta != tb)
+                return ta > tb;            // then more threatening
+            return grid_distance(you.pos(), a->pos())
+                 < grid_distance(you.pos(), b->pos()); // then nearer
+        });
+
+    for (monster *m : hostiles)
+    {
+        const command_type c = _combat_step(m);
+        if (c != CMD_NO_CMD)
+            return c;
+    }
+    return CMD_NO_CMD;
 }
 
 // Recover HP between fights and before descending. Only rests when no hostile
@@ -309,11 +603,15 @@ static command_type _policy_combat()
 // the combat policy has already declined.
 static command_type _policy_rest()
 {
-    if (you.hp >= you.hp_max)
-        return CMD_NO_CMD;
     if (_nearest_hostile())
         return CMD_NO_CMD;
-    return CMD_REST;
+    // Recover only when meaningfully hurt. Topping off after every scratch used
+    // to burn ~45% of all turns (rest-to-full fires once per call); that both
+    // wasted the time budget and multiplied monster exposure. We rest to full
+    // separately just before descending (see _policy_descend).
+    if (you.hp * 100 < you.hp_max * 50)
+        return CMD_REST;
+    return CMD_NO_CMD;
 }
 
 // Equip armour upgrades from the pack when safe: fill empty light aux slots.
@@ -375,7 +673,13 @@ static command_type _policy_descend()
 {
     const dungeon_feature_type here = env.grid(you.pos());
     if (here == DNGN_ENTER_LAIR || _is_down_stair(here))
+    {
+        // Top off to full before diving into the unknown (at most once per
+        // level, and only when nothing is threatening us).
+        if (you.hp < you.hp_max && !_nearest_hostile())
+            return CMD_REST;
         return CMD_GO_DOWNSTAIRS;
+    }
 
     // Prefer the Lair branch entrance if we have already seen it.
     coord_def t = _nearest_feat([](dungeon_feature_type f)
@@ -389,6 +693,364 @@ static command_type _policy_descend()
         return _travel_to(t);
 
     return CMD_NO_CMD;
+}
+
+// Watchdog escape. Triggered only when we've made no progress for a long time
+// (chasing erratic monsters that never close, or stranded on a level whose down
+// stairs we can't reach). Abandons the current behaviour and leaves the level:
+// descend if we can (also progress), else go up to reroute connectivity, else
+// push exploration to discover a way out. Converts what used to be tens of
+// thousands of wasted turns into either progress or a clean death.
+static command_type _unstick()
+{
+    const dungeon_feature_type here = env.grid(you.pos());
+    if (here == DNGN_ENTER_LAIR || _is_down_stair(here))
+        return CMD_GO_DOWNSTAIRS;
+    if (_is_up_stair(here))
+        return CMD_GO_UPSTAIRS;
+
+    coord_def t = _nearest_feat(_is_down_stair);
+    if (!t.origin())
+    {
+        const command_type c = _travel_to(t);
+        if (c != CMD_NO_CMD)
+            return c;
+    }
+    t = _nearest_feat(_is_up_stair);
+    if (!t.origin())
+    {
+        const command_type c = _travel_to(t);
+        if (c != CMD_NO_CMD)
+            return c;
+    }
+    const coord_def e = _explore_target();
+    if (!e.origin())
+        return _travel_to(e);
+
+    return CMD_NO_CMD; // no route off this level: caller escalates to terminate
+}
+
+// ----------------------------------------------------------------------------
+// Telemetry — structured per-turn snapshots + an authoritative death record.
+//
+// Goal: understand *why* the autopilot dies, not just how deep it got. The
+// per-turn stream (gated by CRAWL_AUTOPILOT_TELEMETRY=<path>, JSONL) records the
+// HP trajectory, danger context, the policy that fired, and which escape
+// resources were unused. On death, end_game() calls autopilot_record_death(),
+// which dumps the engine's authoritative scorefile_entry (killer, kill method,
+// final stats, damage breakdown) plus the recent HP window so a post-run
+// analyzer can classify each death (burst / attrition / poison / surrounded /
+// underleveled / wasted-resources). All logic stays in this TU.
+// ----------------------------------------------------------------------------
+
+static FILE *_telem_file()
+{
+    static FILE *f = nullptr;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        if (const char *path = getenv("CRAWL_AUTOPILOT_TELEMETRY"))
+            f = fopen(path, "a");
+    }
+    return f;
+}
+
+// Minimal JSON string escaping for the few fields that can contain quotes /
+// backslashes (monster names, vault names, killer text).
+static string _json_str(const string &s)
+{
+    string out = "\"";
+    for (char c : s)
+    {
+        if (c == '"' || c == '\\')
+            out += '\\', out += c;
+        else if (c == '\n')
+            out += "\\n";
+        else if ((unsigned char) c < 0x20)
+            continue;
+        else
+            out += c;
+    }
+    out += '"';
+    return out;
+}
+
+// Counts of escape/recovery resources currently in the pack. "id" variants are
+// items the player can knowingly use; unidentified counts hint at untapped
+// potential the autopilot never gambled on.
+struct resource_counts
+{
+    int heal = 0, cure = 0;       // identified healing potions
+    int haste = 0, might = 0, berserk = 0, resist = 0;
+    int teleport = 0, blink = 0, fear = 0, fog = 0; // identified escape scrolls
+    int unid_pot = 0, unid_scroll = 0;
+    int wands = 0;
+};
+
+static resource_counts _scan_resources()
+{
+    resource_counts r;
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        const item_def &it = you.inv[i];
+        if (!it.defined())
+            continue;
+        if (it.base_type == OBJ_POTIONS)
+        {
+            if (!it.is_identified()) { r.unid_pot += it.quantity; continue; }
+            switch (it.sub_type)
+            {
+            case POT_HEAL_WOUNDS: r.heal    += it.quantity; break;
+            case POT_CURING:      r.cure    += it.quantity; break;
+            case POT_HASTE:       r.haste   += it.quantity; break;
+            case POT_MIGHT:       r.might   += it.quantity; break;
+            case POT_BERSERK_RAGE:r.berserk += it.quantity; break;
+            case POT_RESISTANCE:  r.resist  += it.quantity; break;
+            default: break;
+            }
+        }
+        else if (it.base_type == OBJ_SCROLLS)
+        {
+            if (!it.is_identified()) { r.unid_scroll += it.quantity; continue; }
+            switch (it.sub_type)
+            {
+            case SCR_TELEPORTATION: r.teleport += it.quantity; break;
+            case SCR_BLINKING:      r.blink    += it.quantity; break;
+            case SCR_FEAR:          r.fear     += it.quantity; break;
+            case SCR_FOG:           r.fog      += it.quantity; break;
+            default: break;
+            }
+        }
+        else if (it.base_type == OBJ_WANDS)
+            r.wands += 1;
+    }
+    return r;
+}
+
+static string _resource_json()
+{
+    const resource_counts r = _scan_resources();
+    char buf[256];
+    snprintf(buf, sizeof buf,
+        "{\"heal\":%d,\"cure\":%d,\"haste\":%d,\"might\":%d,\"berserk\":%d,"
+        "\"resist\":%d,\"tele\":%d,\"blink\":%d,\"fear\":%d,\"fog\":%d,"
+        "\"unid_pot\":%d,\"unid_scr\":%d,\"wands\":%d}",
+        r.heal, r.cure, r.haste, r.might, r.berserk, r.resist,
+        r.teleport, r.blink, r.fear, r.fog, r.unid_pot, r.unid_scroll, r.wands);
+    return buf;
+}
+
+// Status flags relevant to combat danger, as a compact lowercase string.
+static string _status_flags()
+{
+    string s;
+    if (you.confused())             s += 'c';
+    if (you.paralysed())            s += 'p';
+    if (you.petrified()
+        || you.duration[DUR_PETRIFYING]) s += 'P';
+    if (you.berserk())              s += 'b';
+    if (you.duration[DUR_SLOW])     s += 's';
+    if (you.duration[DUR_HASTE])    s += 'h';
+    if (you.duration[DUR_MIGHT])    s += 'm';
+    if (you.is_constricted())       s += 'x';
+    if (get_player_poisoning() > 0) s += 'o';
+    if (you.airborne())             s += 'f';
+    return s;
+}
+
+// Summarize the hostiles in view: counts, proximity, total/peak threat, and a
+// short list of the nearest few as "name@dist#threat". threat is 0..3
+// (trivial/easy/tough/nasty).
+struct danger_info
+{
+    int n = 0, adjacent = 0, nearest = 99;
+    int max_threat = -1, sum_threat = 0;
+    string list;
+};
+
+static danger_info _danger_summary()
+{
+    danger_info d;
+    // collect (dist, name, threat) and emit nearest few
+    struct ent { int dist; int threat; string name; };
+    vector<ent> ents;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        const int dist = grid_distance(you.pos(), m->pos());
+        const int thr = (int) mons_threat_level(*m, false);
+        d.n++;
+        if (dist <= 1) d.adjacent++;
+        if (dist < d.nearest) d.nearest = dist;
+        if (thr != MTHRT_UNDEF)
+        {
+            if (thr > d.max_threat) d.max_threat = thr;
+            d.sum_threat += thr;
+        }
+        ents.push_back({dist, thr, m->name(DESC_PLAIN, true)});
+    }
+    if (d.n == 0)
+        d.nearest = 0;
+    sort(ents.begin(), ents.end(),
+         [](const ent &a, const ent &b) { return a.dist < b.dist; });
+    d.list = "[";
+    for (size_t i = 0; i < ents.size() && i < 6; ++i)
+    {
+        if (i) d.list += ',';
+        d.list += _json_str(make_stringf("%s@%d#%d",
+                    ents[i].name.c_str(), ents[i].dist, ents[i].threat));
+    }
+    d.list += "]";
+    return d;
+}
+
+// Ring buffer of recent (turn, hp, hp_max) for burst-vs-attrition detection.
+static const int HP_HIST = 24;
+static int s_hist_turn[HP_HIST];
+static int s_hist_hp[HP_HIST];
+static int s_hist_mhp[HP_HIST];
+static int s_hist_head = 0;   // next write slot
+static int s_hist_count = 0;
+static int s_last_telem_turn = -1;
+static int s_last_telem_hp = -1;
+
+static void _hist_push(int turn, int hp, int mhp)
+{
+    s_hist_turn[s_hist_head] = turn;
+    s_hist_hp[s_hist_head]   = hp;
+    s_hist_mhp[s_hist_head]  = mhp;
+    s_hist_head = (s_hist_head + 1) % HP_HIST;
+    if (s_hist_count < HP_HIST)
+        s_hist_count++;
+}
+
+// Recent HP window as a JSON array of [turn,hp,mhp], oldest first.
+static string _hp_window_json()
+{
+    string s = "[";
+    for (int i = 0; i < s_hist_count; ++i)
+    {
+        const int idx = (s_hist_head - s_hist_count + i + 2 * HP_HIST) % HP_HIST;
+        if (i) s += ',';
+        s += make_stringf("[%d,%d,%d]",
+                          s_hist_turn[idx], s_hist_hp[idx], s_hist_mhp[idx]);
+    }
+    s += "]";
+    return s;
+}
+
+// Emit one per-turn snapshot. Throttled to one record per game turn, plus an
+// extra record on any sharp HP drop within a turn (to catch intra-turn bursts).
+static void _telemetry_tick(command_type chosen, const char *policy)
+{
+    FILE *f = _telem_file();
+    if (!f)
+        return;
+
+    const int turn = you.num_turns;
+    const bool turn_changed = (turn != s_last_telem_turn);
+    const bool sharp_drop = (s_last_telem_hp >= 0
+                             && you.hp < s_last_telem_hp - you.hp_max / 5);
+    if (!turn_changed && !sharp_drop)
+        return;
+
+    if (turn_changed)
+        _hist_push(turn, you.hp, you.hp_max);
+    s_last_telem_turn = turn;
+    s_last_telem_hp = you.hp;
+
+    const level_id here = level_id::current();
+    const danger_info d = _danger_summary();
+    const string status = _status_flags();
+
+    fprintf(f,
+        "{\"k\":\"t\",\"turn\":%d,\"place\":%s,\"br\":%d,\"lvl\":%d,\"xl\":%d,"
+        "\"hp\":%d,\"mhp\":%d,\"mp\":%d,\"mmp\":%d,"
+        "\"ac\":%d,\"ev\":%d,\"sh\":%d,\"str\":%d,\"int\":%d,\"dex\":%d,"
+        "\"pois\":%d,\"psurv\":%d,\"st\":%s,"
+        "\"nh\":%d,\"adj\":%d,\"near\":%d,\"mthr\":%d,\"sthr\":%d,\"mons\":%s,"
+        "\"pol\":%s,\"cmd\":%d,\"res\":%s}\n",
+        turn, _json_str(here.describe()).c_str(),
+        (int) here.branch, here.depth, you.experience_level,
+        you.hp, you.hp_max, you.magic_points, you.max_magic_points,
+        you.armour_class(), you.evasion(), player_shield_class(1, false),
+        you.strength(), you.intel(), you.dex(),
+        get_player_poisoning(), poison_survival(),
+        _json_str(status).c_str(),
+        d.n, d.adjacent, d.nearest, d.max_threat, d.sum_threat, d.list.c_str(),
+        _json_str(policy ? policy : "?").c_str(), (int) chosen,
+        _resource_json().c_str());
+    // Flush periodically rather than every line: keeps the file current enough
+    // for live inspection without an fsync-heavy hot path. The death record
+    // flushes explicitly, so nothing important is lost on a clean exit.
+    static int since_flush = 0;
+    if (++since_flush >= 16)
+    {
+        since_flush = 0;
+        fflush(f);
+    }
+}
+
+void autopilot_record_death(const scorefile_entry &se)
+{
+    FILE *f = _telem_file();
+    if (!f)
+        return;
+
+    const level_id here = level_id::current();
+    const danger_info d = _danger_summary();
+    // Public accessors only (the score fields are private and not yet
+    // serialized at this point); the rest comes from still-valid live state.
+    const int dtype = se.get_death_type();
+    const string cause = se.death_description(scorefile_entry::DDV_LOGVERBOSE);
+
+    fprintf(f,
+        "{\"k\":\"death\",\"turn\":%d,\"place\":%s,\"br\":%d,\"lvl\":%d,"
+        "\"xl\":%d,\"dtype\":%d,\"cause\":%s,"
+        "\"hp\":%d,\"mhp\":%d,\"ac\":%d,\"ev\":%d,\"sh\":%d,"
+        "\"str\":%d,\"int\":%d,\"dex\":%d,\"pois\":%d,\"psurv\":%d,\"st\":%s,"
+        "\"nh\":%d,\"adj\":%d,\"near\":%d,\"mthr\":%d,\"sthr\":%d,\"mons\":%s,"
+        "\"res\":%s,\"hpwin\":%s}\n",
+        you.num_turns, _json_str(here.describe()).c_str(),
+        (int) here.branch, here.depth,
+        you.experience_level, dtype, _json_str(cause).c_str(),
+        you.hp, you.hp_max, you.armour_class(), you.evasion(),
+        player_shield_class(1, false),
+        you.strength(), you.intel(), you.dex(),
+        get_player_poisoning(), poison_survival(),
+        _json_str(_status_flags()).c_str(),
+        d.n, d.adjacent, d.nearest, d.max_threat, d.sum_threat, d.list.c_str(),
+        _resource_json().c_str(), _hp_window_json().c_str());
+    fflush(f);
+}
+
+// Give up on a run we can't make progress on, so a trapped character never
+// burns the whole budget (or the Zot clock) looping. Records a flushed "trapped"
+// telemetry event, then ends the process in headless/test mode; in interactive
+// play it just disengages so the human can take over (never quits their game).
+static void _autopilot_terminate(const char *why)
+{
+    if (FILE *f = _telem_file())
+    {
+        const level_id here = level_id::current();
+        fprintf(f, "{\"k\":\"trapped\",\"reason\":%s,\"turn\":%d,\"place\":%s,"
+                   "\"xl\":%d,\"hp\":%d,\"mhp\":%d,\"zot_turns\":%d}\n",
+                _json_str(why).c_str(), you.num_turns,
+                _json_str(here.describe()).c_str(), you.experience_level,
+                you.hp, you.hp_max, turns_until_zot());
+        fflush(f);
+    }
+    if (in_headless_mode())
+        game_ended(game_exit::leave, make_stringf("autopilot stuck: %s", why));
+    s_active = false;
+    if (crawl_state.io_inited)
+        mprf(MSGCH_PLAIN, "Autopilot stuck (%s); disengaging.", why);
 }
 
 // ----------------------------------------------------------------------------
@@ -425,6 +1087,13 @@ static command_type _decide()
         // Pick up gear so the autopilot can equip upgrades (default autopickup
         // ignores armour and weapons).
         Options.autopickups.set(OBJ_ARMOUR);
+        // Unattended play must never block on a "Really quaff/read this
+        // dangerous item?" confirmation; the consumable policies decide.
+        Options.bad_item_prompt = false;
+        // Suppress the engine's confirmation prompts (attack/move/etc.) that
+        // honour this flag, complementing the yesno auto-answer for unattended
+        // play. (yesno() handles the rest, including prompts that ignore this.)
+        crawl_state.disables.set(DIS_CONFIRMATIONS);
         // Speed/test mode: disable console rendering entirely. Normal watchable
         // play leaves this unset so rendering works as usual.
         if (getenv("CRAWL_AUTOPILOT_FAST") && !in_headless_mode())
@@ -444,24 +1113,92 @@ static command_type _decide()
         return CMD_NEXT_CMD;
     }
 
+    // --- progress watchdog -------------------------------------------------
+    // We are "stuck" only when BOTH signals agree: confined to a small area
+    // (we keep bouncing around the same few tiles) AND no experience gained
+    // (no kills) for a long time. Either alone is normal -- a stand-and-fight
+    // stays put but earns XP; exploration earns no XP but ranges widely -- so
+    // requiring both avoids cutting legitimate play short.
+    static level_id wd_level;
+    static coord_def wd_anchor;
+    static int wd_anchor_turn = 0;
+    static int wd_entry_turn = 0;
+    static unsigned int wd_xp = 0;
+    static int wd_xp_turn = 0;
+    static int wd_seen_turn = -1;
+    static int wd_spin = 0;      // consecutive decisions with no turn elapsed
+    if (here != wd_level)
+    {
+        wd_level = here;            wd_entry_turn = you.num_turns;
+        wd_anchor = you.pos();      wd_anchor_turn = you.num_turns;
+        wd_xp = you.experience;     wd_xp_turn = you.num_turns;
+    }
+    if (grid_distance(you.pos(), wd_anchor) > 4)
+    {
+        wd_anchor = you.pos();      wd_anchor_turn = you.num_turns;
+    }
+    if (you.experience != wd_xp)
+    {
+        wd_xp = you.experience;     wd_xp_turn = you.num_turns;
+    }
+    // Busy-loop detection: a command the engine silently refuses (e.g. an
+    // illegal diagonal squeeze toward a stair, or an attack that can't land)
+    // returns control without advancing num_turns. We'd then re-decide the same
+    // thing forever with the turn counter frozen -- which the turn-delta signals
+    // below can never see -- so count decisions that elapse no game turn.
+    if (you.num_turns != wd_seen_turn) { wd_seen_turn = you.num_turns; wd_spin = 0; }
+    else                                 ++wd_spin;
+    const int S = cfg().stuck_turns;
+    // Confined to a few tiles AND earning no XP for a while (chasing an
+    // unreachable/erratic monster, stranded behind impassable terrain), or
+    // spinning on a refused command.
+    const bool stuck = ((you.num_turns - wd_anchor_turn) > S
+                        && (you.num_turns - wd_xp_turn)  > S)
+                    || wd_spin > 120;
+    // Definitive "give up" backstops: the Zot clock is closing in
+    // (engine-authoritative), an absurd time on one level, or a wedged busy-loop
+    // that even a reroute couldn't break.
+    const bool doomed = bezotted() || (you.num_turns - wd_entry_turn) > 8 * S
+                     || wd_spin > 400;
+
     command_type result;
     command_type c;
+    const char *pol;
     if ((c = _policy_survival()) != CMD_NO_CMD)
-        result = c;
+        result = c, pol = "survival";
+    else if (stuck || doomed)
+    {
+        // Try to reroute off this level; if there is genuinely no way out, or a
+        // backstop has fired, terminate so the run never loops forever.
+        c = _unstick();
+        if (c != CMD_NO_CMD && !doomed)
+            result = c, pol = "unstick";
+        else
+        {
+            _autopilot_terminate(doomed ? (bezotted() ? "bezotted" : "level-cap")
+                                        : "no-route");
+            result = (c != CMD_NO_CMD) ? c : CMD_SAFE_WAIT;
+            pol = "unstick";
+        }
+    }
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
-        result = c;
+        result = c, pol = "retreat";
+    else if ((c = _policy_buff()) != CMD_NO_CMD)
+        result = c, pol = "buff";
     else if ((c = _policy_combat()) != CMD_NO_CMD)
-        result = c;
+        result = c, pol = "combat";
     else if ((c = _policy_gear()) != CMD_NO_CMD)
-        result = c;
+        result = c, pol = "gear";
     else if ((c = _policy_rest()) != CMD_NO_CMD)
-        result = c;
+        result = c, pol = "rest";
     else if ((c = _policy_explore()) != CMD_NO_CMD)
-        result = c;
+        result = c, pol = "explore";
     else if ((c = _policy_descend()) != CMD_NO_CMD)
-        result = c;
+        result = c, pol = "descend";
     else
-        result = CMD_SAFE_WAIT;
+        result = CMD_SAFE_WAIT, pol = "wait";
+
+    _telemetry_tick(result, pol);
 
     // Debug trace: log each change of decision (gated by env var).
     if (const char *dbg = getenv("CRAWL_AUTOPILOT_LOG"))
