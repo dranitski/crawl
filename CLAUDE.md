@@ -205,10 +205,23 @@ expanded autopickup (armour/weapons/jewellery/runes).
 - **Recurring death causes now**: Lair-tier packs (yaks, gnoll-bouda packs),
   poison (killer bees), unique smiters (Jeremiah), and dying before reaching the
   Temple/Trog (seeds 4/5 around D:3–5).
-- **Next levers toward a rune**: reliable interlevel navigation (return to passed
-  sub-branch entrances; branch-switch to easiest next level; shaft recovery by
-  grinding skipped levels), skill focus, shopping, jewellery/rPois gear, and
-  surviving the Lair → sub-branch dive. See roadmap below.
+- **Leveling-curve diagnostics (this session, `/tmp/levelcurve.py`)**: the bot DOES
+  clear (~700 turns/level, ~1 XL/level) — underleveling is NOT an XP leak. Sharper
+  death mechanisms: (a) **shaft drops** land it underleveled in a deadly spot
+  (seed 2 fell D:7→D:9 at xl8, dead in 31 turns; seed 5 D:3→D:5 at xl4); (b) seeds
+  1 & 5 die **god-less** at D:6 because their Temple is deeper than they reach (no
+  early overflow altar → not fixable); (c) it is underleveled at EVERY depth
+  (xl≈depth vs a human's depth+3-4) — raw-power root cause re-confirmed.
+- **Tested + REVERTED this session** (all neutral/regressive on the 48-seed
+  aggregate — don't retry): stairdance depth-gate D:6→D:5 (lost the seed-30 Lair
+  entry); break-LOS anti-caster (smiters ignore LOS); `_policy_recover_depth`
+  (climb to the skipped level after a shaft — EXACTLY neutral, because the floor one
+  above holds the same monster tier, so it just relocates the death: seed 2 climbed
+  D:9→D:8 and died to an orc warrior there).
+- **Next levers toward a rune** (untried): reliable interlevel navigation (return to
+  passed sub-branch entrances; branch-switch to easiest next level), surviving the
+  Lair → sub-branch dive (explore-near-stairs in open Lair terrain). Validate ANY
+  change on the 48-seed aggregate — the fixed 5 are deterministic + noisy.
 
 ## Roadmap / ideas (from the user — implement incrementally, commit each)
 Gameplay:
