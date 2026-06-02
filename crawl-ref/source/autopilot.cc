@@ -30,9 +30,12 @@
 #include <ctime>
 #include <vector>
 
+#include "ability.h"
+#include "ability-type.h"
 #include "act-iter.h"
 #include "cio.h"
 #include "coord.h"
+#include "god-type.h"
 #include "coordit.h"
 #include "disable-type.h"
 #include "end.h"
@@ -51,6 +54,7 @@
 #include "options.h"
 #include "player.h"
 #include "potion-type.h"
+#include "religion.h"
 #include "state.h"
 #include "stringutil.h"
 #include "terrain.h"
@@ -407,6 +411,59 @@ static command_type _travel_to(const coord_def &target)
 // Policies
 // ----------------------------------------------------------------------------
 
+// --- god (Trog) ---------------------------------------------------------
+// Trog is the ideal melee god: Berserk on demand (no potion needed), Trog's Hand
+// regeneration, and Brothers in Arms in emergencies, all fuelled by killing
+// (which we do constantly) and forbidding only spellcasting (which we never do).
+
+static bool _invoke(ability_type abil)
+{
+    if (!player_has_ability(abil) || !check_ability_possible(abil, true))
+        return false;
+    return activate_talent(get_talent(abil), nullptr);
+}
+
+static bool _wants_god(god_type g) { return g == GOD_TROG || g == GOD_OKAWARU; }
+
+// Whether we've already visited the Ecumenical Temple (so we don't loop back to
+// it if it had no melee-god altar). Reset per game when we re-enter D:1.
+static bool s_temple_done = false;
+
+// Join a melee god: take a Trog/Okawaru altar we are on or that is known on this
+// level; otherwise make a one-time detour into the Ecumenical Temple, whose
+// altars are guaranteed. Only runs when safe (placed after combat).
+static command_type _policy_god()
+{
+    if (!you_worship(GOD_NO_GOD) || _nearest_hostile())
+        return CMD_NO_CMD;
+
+    if (_wants_god(feat_altar_god(env.grid(you.pos()))))
+    {
+        join_religion(feat_altar_god(env.grid(you.pos())));
+        return CMD_NEXT_CMD;
+    }
+    // Prefer a Trog altar, then any wanted altar, known on this level.
+    coord_def t = _nearest_feat([](dungeon_feature_type f)
+                                { return feat_altar_god(f) == GOD_TROG; });
+    if (t.origin())
+        t = _nearest_feat([](dungeon_feature_type f)
+                          { return _wants_god(feat_altar_god(f)); });
+    if (!t.origin())
+        return _travel_to(t);
+
+    // No altar here: detour into the Temple once (Dungeon only).
+    if (!s_temple_done && level_id::current().branch == BRANCH_DUNGEON)
+    {
+        if (env.grid(you.pos()) == DNGN_ENTER_TEMPLE)
+            return CMD_GO_DOWNSTAIRS;
+        t = _nearest_feat([](dungeon_feature_type f)
+                          { return f == DNGN_ENTER_TEMPLE; });
+        if (!t.origin())
+            return _travel_to(t);
+    }
+    return CMD_NO_CMD;
+}
+
 // Layered emergency response, hurt -> critical:
 //   1. quaff a known healing potion (heal wounds, then curing);
 //   2. when critical with a real threat, read a known teleport scroll to escape;
@@ -427,6 +484,11 @@ static command_type _policy_survival()
     if (item_def *p = _find_potion(POT_CURING))
         if (drink(p))
             return CMD_NEXT_CMD;
+
+    // Trog's Hand: strong regeneration to sustain a fight we're losing (after
+    // instant heals, which a burst needs more).
+    if (_nearest_hostile() && _invoke(ABIL_TROG_HAND))
+        return CMD_NEXT_CMD;
 
     if (!crit)
         return CMD_NO_CMD;
@@ -465,8 +527,11 @@ static command_type _policy_buff()
     if (!pack && !tough)
         return CMD_NO_CMD;
 
-    // Berserk for the truly nasty fights (huge for a Minotaur); otherwise Might
-    // (pure upside, no exhaustion) to crush packs faster.
+    // Trog's Berserk is free and on demand -- the strongest melee buff we have.
+    if (_invoke(ABIL_TROG_BERSERK))
+        return CMD_NEXT_CMD;
+    // Berserk potion for the truly nasty fights (huge for a Minotaur); otherwise
+    // Might (pure upside, no exhaustion) to crush packs faster.
     if (s.max_threat >= MTHRT_NASTY)
         if (item_def *p = _find_potion(POT_BERSERK_RAGE))
             if (you.can_go_berserk(true, true) && drink(p))
@@ -755,6 +820,22 @@ static command_type _policy_descend()
     const branch_type br = level_id::current().branch;
     const dungeon_feature_type hf = env.grid(you.pos());
     const bool strong = you.experience_level >= cfg().branch_xl;
+
+    // The Temple holds no rune and only goes up: once we've explored it (joined a
+    // god or confirmed it has none), leave via the branch exit (DNGN_EXIT_TEMPLE,
+    // which is NOT a plain up stair) back to the Dungeon.
+    if (br == BRANCH_TEMPLE)
+    {
+        s_temple_done = true;
+        auto is_up = [](dungeon_feature_type f)
+                     { return _is_up_stair(f) || feat_is_branch_exit(f); };
+        if (is_up(hf))
+            return CMD_GO_UPSTAIRS;
+        const coord_def u = _nearest_feat(is_up);
+        if (!u.origin())
+            return _travel_to(u);
+        return CMD_NO_CMD;
+    }
 
     bool take = _is_stone_down(hf);
     if (hf == DNGN_ENTER_LAIR && br == BRANCH_DUNGEON)
@@ -1071,7 +1152,7 @@ static void _telemetry_tick(command_type chosen, const char *policy)
 
     fprintf(f,
         "{\"k\":\"t\",\"turn\":%d,\"place\":%s,\"br\":%d,\"lvl\":%d,\"xl\":%d,"
-        "\"runes\":%d,"
+        "\"runes\":%d,\"god\":%d,\"piety\":%d,"
         "\"hp\":%d,\"mhp\":%d,\"mp\":%d,\"mmp\":%d,"
         "\"ac\":%d,\"ev\":%d,\"sh\":%d,\"str\":%d,\"int\":%d,\"dex\":%d,"
         "\"pois\":%d,\"psurv\":%d,\"st\":%s,"
@@ -1079,7 +1160,7 @@ static void _telemetry_tick(command_type chosen, const char *policy)
         "\"pol\":%s,\"cmd\":%d,\"res\":%s}\n",
         turn, _json_str(here.describe()).c_str(),
         (int) here.branch, here.depth, you.experience_level,
-        runes_in_pack(),
+        runes_in_pack(), (int) you.religion, you.piety(),
         you.hp, you.hp_max, you.magic_points, you.max_magic_points,
         you.armour_class(), you.evasion(), player_shield_class(1, false),
         you.strength(), you.intel(), you.dex(),
@@ -1294,6 +1375,8 @@ static command_type _decide()
         result = c, pol = "combat";
     else if ((c = _policy_gear()) != CMD_NO_CMD)
         result = c, pol = "gear";
+    else if ((c = _policy_god()) != CMD_NO_CMD)
+        result = c, pol = "god";
     else if ((c = _policy_rest()) != CMD_NO_CMD)
         result = c, pol = "rest";
     else if ((c = _policy_explore()) != CMD_NO_CMD)
