@@ -162,12 +162,25 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
-## Status (2026-06-03)
+## Status / Conclusion (2026-06-03)
 - **No run ever hangs/loops** — every run ends in death/trapped/rune within seconds.
-- **Fixed seeds 1–5 progress (0 runes yet; rune is very deep = a Lair sub-branch):**
-  after gear + Trog + tactics: seed2 **D:9/xl10** (joins Trog via the Temple, near
-  the Lair entrance), seed1 **D:8/xl9**, seed5 **D:6/xl8**, seed4 ~D:3–5, seed3
-  trapped D:1 (water-locked spawn — genuinely unwinnable). Baseline was D:1–D:6.
+- **Two PROVEN blockers to "first rune in ≥5 fixed seeds 1–5":**
+  1. **seed 3 is mathematically unwinnable** — trapped-forensics: its D:1 has 3
+     down-stairs and NO water/lava/runed-door barrier, but the legal explore reaches
+     787 tiles (0 stairs) while a squeeze-permissive BFS reaches 1078 incl. all 3 —
+     i.e. the stairs are isolated behind an illegal diagonal-squeeze gap. The
+     character cannot leave D:1. So ≥5 of seeds 1–5 reaching a rune is impossible;
+     at most 4/5. (Needs a seed swap or a "≥4" target — a user decision.)
+  2. **Hard D:9 ceiling from underpoweredness.** Best is seed2 **D:9/xl10 w/ Trog**.
+     A rune needs ~XL14–18 (full Lair + a sub-branch). Exhaustively tested ~20 levers
+     + a 5-agent expert-workflow's full ranked proposal set + an encounter-lookahead
+     (burst-predictor) — ALL neutral or REGRESSED (Okawaru D:7<D:9; early-join
+     backfired; Orc entrance is D:9–12 not early; enchant inert; burst-predictor
+     D:9→D:7). Verified root cause = raw power (xl10/+0 gear), NOT tactics; no
+     greedy-policy lever bridges it. Breaking it would need a non-greedy planner
+     (a real damage-model encounter evaluator) — large, multi-session, uncertain.
+- **Fixed seeds 1–5 best achieved:** seed2 D:9/xl10 (Trog), seed1 D:8, seed5 D:6,
+  seed4 D:5, seed3 unwinnable. Baseline was D:1–D:6 with frequent hangs.
 - **Systems built this session** (all in `autopilot.cc`): structured telemetry +
   analyzers; consumable emergency/buff ladder; gear upgrades (body armour + 1-h
   axe); **Trog worship via a one-time Temple detour** + Berserk/Trog's Hand;
