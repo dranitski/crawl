@@ -185,6 +185,17 @@ static bool _is_down_stair(dungeon_feature_type f)
         || f == DNGN_ESCAPE_HATCH_DOWN;
 }
 
+// Stone down stairs only -- NOT escape hatches. Hatches drop 1-3 levels at once
+// and are one-way, so descending via them skips whole levels of XP/loot and
+// leaves the character badly underleveled (a major death cause). Normal descent
+// and flight use these; only the stuck-watchdog falls back to any down feature.
+static bool _is_stone_down(dungeon_feature_type f)
+{
+    return f == DNGN_STONE_STAIRS_DOWN_I
+        || f == DNGN_STONE_STAIRS_DOWN_II
+        || f == DNGN_STONE_STAIRS_DOWN_III;
+}
+
 static bool _is_up_stair(dungeon_feature_type f)
 {
     return f == DNGN_STONE_STAIRS_UP_I
@@ -491,16 +502,18 @@ static command_type _policy_retreat()
                 return CMD_NEXT_CMD;
 
     // Otherwise change levels: taking the stairs drops the whole encounter (the
-    // pack does not follow), and going *down* also makes progress toward Lair.
+    // pack does not follow). Prefer going *up* to an already-cleared, safer level
+    // where we can rest to full and re-engage -- fleeing *down* would only deepen
+    // an already-underleveled character into harder territory.
     const dungeon_feature_type f = env.grid(you.pos());
-    if (_is_down_stair(f))
-        return CMD_GO_DOWNSTAIRS;
     if (_is_up_stair(f))
         return CMD_GO_UPSTAIRS;
+    if (_is_stone_down(f))
+        return CMD_GO_DOWNSTAIRS;
 
-    coord_def st = _nearest_feat(_is_down_stair);
+    coord_def st = _nearest_feat(_is_up_stair);
     if (st.origin())
-        st = _nearest_feat(_is_up_stair);
+        st = _nearest_feat(_is_stone_down);
     if (!st.origin())
         return _step_toward(st);
     return CMD_NO_CMD; // nowhere to flee; stand and fight
@@ -618,11 +631,68 @@ static command_type _policy_rest()
 
 // Equip armour upgrades from the pack when safe: fill empty light aux slots.
 // Minotaurs can't wear helmets (can_equip_item handles that).
+// Equipment value helpers. We compare only *known* enchantments (base type is
+// always visible; the +N is read only once identified) so the autopilot never
+// decides on information a human player couldn't see.
+static int _body_ac(const item_def &it)
+{
+    return armour_prop(it.sub_type, PARM_AC) + (it.is_identified() ? it.plus : 0);
+}
+static int _weapon_value(const item_def &it)
+{
+    return property(it, PWPN_DAMAGE) + (it.is_identified() ? 2 * it.plus : 0);
+}
+
+// Equip the best gear we own, when safe. Body-armour and weapon upgrades (which
+// the old policy skipped) are the biggest reliable survival/damage levers.
 static command_type _policy_gear()
 {
     if (_nearest_hostile())
         return CMD_NO_CMD;
 
+    // 1. Best wearable body armour. For a non-casting Minotaur the AC of heavy
+    //    armour easily beats its encumbrance; try_equip_item auto-swaps the
+    //    currently worn piece (single-candidate slot, no prompt).
+    {
+        item_def *cur = you.equipment.get_first_slot_item(SLOT_BODY_ARMOUR);
+        int best_v = cur ? _body_ac(*cur) : -1;
+        item_def *best = nullptr;
+        for (int i = 0; i < ENDOFPACK; ++i)
+        {
+            item_def &it = you.inv[i];
+            if (!it.defined() || it.base_type != OBJ_ARMOUR || item_is_equipped(it))
+                continue;
+            if (get_armour_slot(it) != SLOT_BODY_ARMOUR || !can_equip_item(it))
+                continue;
+            if (_body_ac(it) > best_v) { best_v = _body_ac(it); best = &it; }
+        }
+        if (best && try_equip_item(*best))
+            return CMD_NEXT_CMD;
+    }
+
+    // 2. Best one-handed axe (stay in our trained Axes skill; one-handed keeps a
+    //    shield). Enchantment/brand upgrades to the war axe are the big win.
+    {
+        item_def *cur = you.weapon();
+        int best_v = (cur && item_attack_skill(*cur) == SK_AXES)
+                     ? _weapon_value(*cur) : -1;
+        item_def *best = nullptr;
+        for (int i = 0; i < ENDOFPACK; ++i)
+        {
+            item_def &it = you.inv[i];
+            if (!it.defined() || it.base_type != OBJ_WEAPONS || item_is_equipped(it))
+                continue;
+            if (item_attack_skill(it) != SK_AXES || !can_equip_item(it))
+                continue;
+            if (hands_reqd(&you, OBJ_WEAPONS, it.sub_type) != HANDS_ONE)
+                continue;
+            if (_weapon_value(it) > best_v) { best_v = _weapon_value(it); best = &it; }
+        }
+        if (best && try_equip_item(*best))
+            return CMD_NEXT_CMD;
+    }
+
+    // 3. Fill empty light aux slots (cloak/gloves/boots/offhand incl. shields).
     for (int i = 0; i < ENDOFPACK; ++i)
     {
         item_def &it = you.inv[i];
@@ -631,14 +701,11 @@ static command_type _policy_gear()
         if (!can_equip_item(it))
             continue;
         const equipment_slot slot = get_armour_slot(it);
-        // Light aux slots only: pure AC with negligible encumbrance. Avoid body
-        // armour swaps (encumbrance/skill penalties can be a net loss).
         if (slot != SLOT_CLOAK && slot != SLOT_GLOVES && slot != SLOT_BOOTS
             && slot != SLOT_OFFHAND)
         {
             continue;
         }
-        // Only fill an empty slot (no risky swaps of already-worn aux gear).
         if (you.equipment.get_first_slot_item(slot))
             continue;
         if (try_equip_item(it))
@@ -689,7 +756,7 @@ static command_type _policy_descend()
     const dungeon_feature_type hf = env.grid(you.pos());
     const bool strong = you.experience_level >= cfg().branch_xl;
 
-    bool take = _is_down_stair(hf);
+    bool take = _is_stone_down(hf);
     if (hf == DNGN_ENTER_LAIR && br == BRANCH_DUNGEON)
         take = true;
     if (_is_subbranch_entry(hf) && br == BRANCH_LAIR && strong)
@@ -719,8 +786,9 @@ static command_type _policy_descend()
             return _travel_to(t);
     }
     // Otherwise keep descending (deeper Dungeon, deeper Lair toward a sub-branch
-    // we have yet to find, or down a rune branch toward its rune).
-    t = _nearest_feat(_is_down_stair);
+    // we have yet to find, or down a rune branch toward its rune). Stone stairs
+    // only -- never hatches, which skip levels and underlevel us.
+    t = _nearest_feat(_is_stone_down);
     if (!t.origin())
         return _travel_to(t);
 
