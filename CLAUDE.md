@@ -136,7 +136,16 @@ to pass to the next, or `CMD_NEXT_CMD` if it performed a direct API action. Orde
   never start synchronous autotravel with a hostile in view, avoid diagonal squeeze.
 
 **Tunable env knobs (read once):** `AP_DISENGAGE_PCT`(45), `AP_BUFF_PACK`(2),
-`AP_FOCUS_RANGED`(1), `AP_STUCK_TURNS`(500), `AP_BRANCH_XL`(11). Designed for sweeps.
+`AP_FOCUS_RANGED`(1), `AP_STUCK_TURNS`(500), `AP_BRANCH_XL`(10),
+`AP_PREFER_OKAWARU`(0), `AP_TEMPLE_DEPTH`(1). Designed for sweeps.
+
+**God facts (verified):** piety_breakpoint={30,50,75,100,120,160}; powers gate on
+piety_rank>=rank. Trog's Hand=rank2=piety≥50 (fighter dies ~49, one short → was
+dead code); Brothers=rank4=piety≥100. Okawaru Heroism=rank1=piety≥30 (reachable).
+A/B on seeds 1-5: **Trog (default) reaches D:9 > Okawaru D:7**; Heroism wired+guarded
+so both gods coexist. Joining ASAP at the Temple matters (no early overflow altars
+on these seeds; gating the Temple deeper regressed D:9→D:7). Orc entrance is D:9-12
+(not an early/easier detour).
 
 Hooks (stable, keep minimal):
 - `main.cc` `_get_next_cmd()` calls the autopilot when active and idle; Ctrl-A toggle.
