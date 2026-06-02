@@ -566,10 +566,18 @@ static command_type _policy_retreat()
             if (read(sc))
                 return CMD_NEXT_CMD;
 
-    // Otherwise change levels: taking the stairs drops the whole encounter (the
-    // pack does not follow). Prefer going *up* to an already-cleared, safer level
-    // where we can rest to full and re-engage -- fleeing *down* would only deepen
-    // an already-underleveled character into harder territory.
+    // Fleeing on foot only works if we can gain ground. A same-speed monster
+    // that is already adjacent just follows us step for step -- and follows us
+    // through stairs too -- so a stair shuffle only bleeds HP. If the nearest
+    // threat is adjacent, stand and fight (combat/buff will handle it, ideally
+    // with a berserk) rather than oscillate to death.
+    if (grid_distance(you.pos(), m->pos()) <= 1)
+        return CMD_NO_CMD;
+
+    // Otherwise change levels: taking the stairs drops the whole encounter.
+    // Prefer going *up* to an already-cleared, safer level where we can rest to
+    // full and re-engage -- fleeing *down* would only deepen an already-
+    // underleveled character into harder territory.
     const dungeon_feature_type f = env.grid(you.pos());
     if (_is_up_stair(f))
         return CMD_GO_UPSTAIRS;
