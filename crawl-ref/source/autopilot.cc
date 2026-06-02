@@ -506,6 +506,13 @@ static command_type _policy_survival()
         if (drink(p))
             return CMD_NEXT_CMD;
 
+    // Surrounded and losing: summon Brothers in Arms to split the pack's attacks
+    // off us, then Trog's Hand to sustain. Both are huge for surviving a burst.
+    if (_nearest_hostile() && _survey().adjacent >= 2
+        && _invoke(ABIL_TROG_BROTHERS_IN_ARMS))
+    {
+        return CMD_NEXT_CMD;
+    }
     // Trog's Hand: strong regeneration to sustain a fight we're losing (after
     // instant heals, which a burst needs more).
     if (_nearest_hostile() && _invoke(ABIL_TROG_HAND))
@@ -634,6 +641,11 @@ static command_type _policy_buff()
 
     // Trog's Berserk is free and on demand -- the strongest melee buff we have.
     if (_invoke(ABIL_TROG_BERSERK))
+        return CMD_NEXT_CMD;
+    // Against a genuinely nasty pack, summon Brothers in Arms: berserk allies that
+    // absorb the pack's attacks and add damage -- the best answer to the surround-
+    // bursts that otherwise cap us at the Lair entrance.
+    if (s.max_threat >= MTHRT_NASTY && _invoke(ABIL_TROG_BROTHERS_IN_ARMS))
         return CMD_NEXT_CMD;
     // Berserk potion for the truly nasty fights (huge for a Minotaur); otherwise
     // Might (pure upside, no exhaustion) to crush packs faster.
