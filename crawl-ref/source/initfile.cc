@@ -26,6 +26,7 @@
 #include <string>
 
 #include "ability.h"
+#include "autopilot.h"
 #include "branch-data-json.h"
 #include "chardump.h"
 #include "clua.h"
@@ -4814,6 +4815,7 @@ enum commandline_option_type
     CLO_PRINT_WEBTILES_OPTIONS,
 #endif
     CLO_RESET_CACHE,
+    CLO_AUTOPLAY,
 
     CLO_NOPS
 };
@@ -4865,7 +4867,7 @@ static const char *cmd_ops[] =
 #ifdef USE_TILE_WEB
     "webtiles-socket", "await-connection", "print-webtiles-options",
 #endif
-    "reset-cache",
+    "reset-cache", "autoplay",
 };
 
 
@@ -6128,6 +6130,11 @@ bool parse_args(int argc, char **argv, bool rc_only)
         case CLO_DESCENT:
             if (!rc_only)
                 Options.game.type = GAME_TYPE_DESCENT;
+            break;
+
+        case CLO_AUTOPLAY:
+            if (!rc_only)
+                autopilot_set_active(true);
             break;
 
         case CLO_SPRINT_MAP:

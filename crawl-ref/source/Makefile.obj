@@ -11,6 +11,7 @@ arena.o \
 artefact.o \
 attack.o \
 attitude-change.o \
+autopilot.o \
 beam.o \
 behold.o \
 bitary.o \

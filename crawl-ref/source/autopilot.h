@@ -1,0 +1,33 @@
+/**
+ * @file
+ * @brief Native C auto-player: decides one in-game action per turn.
+ *
+ * The autopilot is a self-contained decision module. The main input loop
+ * (main.cc) asks it for the next command whenever the player is idle and
+ * autopilot is active. It never touches game mechanics directly beyond
+ * issuing the same commands and player actions a human would.
+ */
+#pragma once
+
+#include "command-type.h"
+
+// Whether the autopilot is currently driving the game.
+bool autopilot_active();
+
+// Turn the autopilot on or off (used by the -autoplay flag and the toggle key).
+void autopilot_set_active(bool on);
+void autopilot_toggle();
+
+// Decide and return the next command to feed into the normal command pipeline.
+// May also perform a direct parametrized action (e.g. quaff a potion) and
+// return CMD_NEXT_CMD to indicate the turn is already handled.
+command_type autopilot_next_command();
+
+// Sleep for the configured per-action delay so console rendering stays
+// watchable. Controlled by the CRAWL_AUTOPILOT_DELAY env var (milliseconds,
+// default 50). Set to 0 for maximum speed.
+void autopilot_pace();
+
+// Non-blocking check for the toggle key (Ctrl-A) while autopilot is running.
+// Returns true if a key was consumed; flips autopilot off on Ctrl-A.
+void autopilot_poll_input();

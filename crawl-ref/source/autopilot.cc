@@ -1,0 +1,362 @@
+/**
+ * @file
+ * @brief Native C auto-player implementation. See autopilot.h.
+ *
+ * Architecture: autopilot_next_command() runs a fixed priority of policies and
+ * returns the first action a policy proposes:
+ *
+ *   1. survival  - quaff a known healing potion when badly hurt
+ *   2. combat    - approach / attack the nearest reachable hostile
+ *   3. explore   - autoexplore the current level (also handles pickup)
+ *   4. descend   - travel toward the Lair entrance, else deeper down stairs
+ *
+ * Each policy returns a command_type, or CMD_NO_CMD to "pass" to the next
+ * policy. A policy that performs a direct action itself returns CMD_NEXT_CMD.
+ *
+ * The goal is to reach Lair:1. The module keeps no knowledge of game internals
+ * beyond reading published state (you.*, env.*) and issuing ordinary commands.
+ */
+
+#include "AppHdr.h"
+
+#include "autopilot.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+#include "act-iter.h"
+#include "cio.h"
+#include "coord.h"
+#include "coordit.h"
+#include "env.h"
+#include "item-prop.h"
+#include "item-use.h"
+#include "level-id.h"
+#include "message.h"
+#include "monster.h"
+#include "options.h"
+#include "player.h"
+#include "potion-type.h"
+#include "state.h"
+#include "terrain.h"
+#include "travel.h"
+
+// ----------------------------------------------------------------------------
+// Module state
+// ----------------------------------------------------------------------------
+
+static bool s_active = false;
+
+// Per-level exploration bookkeeping: once autoexplore stops making progress on
+// a level we consider it explored and switch to descending.
+static command_type s_last_cmd = CMD_NO_CMD;
+static int s_last_turns = -1;
+static bool s_explore_done = false;
+static level_id s_explore_done_level;
+
+bool autopilot_active() { return s_active; }
+
+void autopilot_set_active(bool on)
+{
+    s_active = on;
+}
+
+void autopilot_toggle()
+{
+    s_active = !s_active;
+    if (crawl_state.io_inited)
+        mprf(MSGCH_PLAIN, "Autopilot %s.", s_active ? "engaged" : "disengaged");
+}
+
+// Optional progress log for automated testing, gated by an env var. Appends a
+// line whenever the current level changes. No effect during normal play.
+static void _log_progress()
+{
+    const char *path = getenv("CRAWL_AUTOPILOT_LOG");
+    if (!path)
+        return;
+    static string last_place;
+    const string place = level_id::current().describe();
+    if (place == last_place)
+        return;
+    last_place = place;
+    if (FILE *f = fopen(path, "a"))
+    {
+        fprintf(f, "turns=%d place=%s hp=%d/%d\n",
+                you.num_turns, place.c_str(), you.hp, you.hp_max);
+        fclose(f);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pacing and input
+// ----------------------------------------------------------------------------
+
+static int _delay_ms()
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        const char *v = getenv("CRAWL_AUTOPILOT_DELAY");
+        cached = v ? atoi(v) : 50;
+        if (cached < 0)
+            cached = 0;
+    }
+    return cached;
+}
+
+void autopilot_pace()
+{
+    const int ms = _delay_ms();
+    if (ms > 0)
+        delay(ms);
+}
+
+void autopilot_poll_input()
+{
+    // Drain any buffered keys; Ctrl-A toggles autopilot off, others are ignored
+    // (so the autopilot keeps driving rather than stalling on stray input).
+    while (kbhit())
+    {
+        if (getch_ck() == CONTROL('A'))
+        {
+            autopilot_toggle();
+            return;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Helpers
+// ----------------------------------------------------------------------------
+
+static bool _is_down_stair(dungeon_feature_type f)
+{
+    return f == DNGN_STONE_STAIRS_DOWN_I
+        || f == DNGN_STONE_STAIRS_DOWN_II
+        || f == DNGN_STONE_STAIRS_DOWN_III
+        || f == DNGN_ESCAPE_HATCH_DOWN;
+}
+
+// Nearest map-known cell whose feature satisfies the predicate.
+template <typename Pred>
+static coord_def _nearest_feat(Pred pred)
+{
+    coord_def best;
+    int best_dist = INT_MAX;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        if (!env.map_knowledge(*ri).known())
+            continue;
+        if (!pred(env.map_knowledge(*ri).feat()))
+            continue;
+        const int d = grid_distance(you.pos(), *ri);
+        if (d < best_dist)
+        {
+            best_dist = d;
+            best = *ri;
+        }
+    }
+    return best;
+}
+
+static monster *_nearest_hostile()
+{
+    monster *best = nullptr;
+    int best_dist = INT_MAX;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you))
+            continue;
+        if (m->attitude != ATT_HOSTILE)
+            continue;
+        if (m->is_firewood())
+            continue;
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d < best_dist)
+        {
+            best_dist = d;
+            best = m;
+        }
+    }
+    return best;
+}
+
+// One step toward target along the travel pathfinder, or CMD_NO_CMD if there
+// is no reachable next step. Moving into a hostile resolves as an attack.
+static command_type _step_toward(const coord_def &target)
+{
+    if (grid_distance(you.pos(), target) <= 1)
+    {
+        const coord_def d = target - you.pos();
+        return direction_to_command(d.x, d.y);
+    }
+
+    travel_pathfind tp;
+    tp.set_src_dst(you.pos(), target);
+    tp.set_ignore_danger();
+    const coord_def next = tp.pathfind(RMODE_TRAVEL);
+    if (next.origin() || next == you.pos())
+        return CMD_NO_CMD;
+
+    const coord_def d = next - you.pos();
+    return direction_to_command(d.x, d.y);
+}
+
+// Head toward target. Prefer engine autotravel (fast, multi-turn); if travel
+// refuses to start (e.g. a monster is in view), single-step along the
+// pathfinder instead, which is robust to visible-but-irrelevant monsters.
+// Returns CMD_NEXT_CMD if travel started, a step command, or CMD_NO_CMD if the
+// target is unreachable.
+static command_type _travel_to(const coord_def &target)
+{
+    start_travel(target);
+    if (you.running)
+        return CMD_NEXT_CMD;
+    return _step_toward(target);
+}
+
+// ----------------------------------------------------------------------------
+// Policies
+// ----------------------------------------------------------------------------
+
+static command_type _policy_survival()
+{
+    if (you.hp * 100 >= you.hp_max * 40)
+        return CMD_NO_CMD;
+
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (!it.defined() || it.base_type != OBJ_POTIONS || !it.is_identified())
+            continue;
+        if (it.sub_type == POT_HEAL_WOUNDS || it.sub_type == POT_CURING)
+        {
+            if (drink(&it))
+                return CMD_NEXT_CMD;
+        }
+    }
+    return CMD_NO_CMD;
+}
+
+static command_type _policy_combat()
+{
+    monster *m = _nearest_hostile();
+    if (!m)
+        return CMD_NO_CMD;
+
+    const command_type c = _step_toward(m->pos());
+    if (c == CMD_NO_CMD)
+    {
+        // Unreachable hostile (across lava, behind a wall): do not engage and
+        // do not block. Leaving s_explore_done untouched lets exploration
+        // finish and descent proceed past it.
+        return CMD_NO_CMD;
+    }
+
+    // Engaging a reachable hostile may move us and reveal new terrain.
+    s_explore_done = false;
+    return c;
+}
+
+static command_type _policy_descend()
+{
+    const dungeon_feature_type here = env.grid(you.pos());
+    if (here == DNGN_ENTER_LAIR || _is_down_stair(here))
+        return CMD_GO_DOWNSTAIRS;
+
+    // Prefer the Lair branch entrance if we have already seen it.
+    coord_def t = _nearest_feat([](dungeon_feature_type f)
+                                { return f == DNGN_ENTER_LAIR; });
+    if (!t.origin())
+        return _travel_to(t);
+
+    // Otherwise keep going deeper in the Dungeon.
+    t = _nearest_feat(_is_down_stair);
+    if (!t.origin())
+        return _travel_to(t);
+
+    return CMD_NO_CMD;
+}
+
+// ----------------------------------------------------------------------------
+// Dispatcher
+// ----------------------------------------------------------------------------
+
+command_type autopilot_next_command()
+{
+    // Never block on a --more-- prompt while driving unattended. This engine
+    // flag gates every more prompt (see message.cc more_enabled()); set it each
+    // turn so per-turn restores can't re-enable blocking.
+    crawl_state.show_more_prompt = false;
+
+    // Configure pacing once: the engine's own travel/explore step delay tracks
+    // our action delay so movement stays watchable (0 = maximum speed).
+    static bool configured = false;
+    if (!configured)
+    {
+        configured = true;
+        Options.travel_delay = _delay_ms();
+        Options.explore_delay = _delay_ms();
+        Options.rest_delay = _delay_ms();
+    }
+
+    _log_progress();
+
+    const level_id here = level_id::current();
+
+    // Goal reached: hand control back to the player.
+    if (here.branch == BRANCH_LAIR)
+    {
+        if (crawl_state.io_inited)
+            mprf(MSGCH_PLAIN, "Autopilot reached the Lair. Disengaging.");
+        s_active = false;
+        return CMD_NEXT_CMD;
+    }
+
+    // If the previous autoexplore made no progress, the level is explored.
+    if (s_last_cmd == CMD_EXPLORE && you.num_turns == s_last_turns)
+    {
+        s_explore_done = true;
+        s_explore_done_level = here;
+    }
+    if (!(s_explore_done_level == here))
+        s_explore_done = false;
+
+    command_type result;
+    command_type c;
+    if ((c = _policy_survival()) != CMD_NO_CMD)
+        result = c;
+    else if ((c = _policy_combat()) != CMD_NO_CMD)
+        result = c;
+    else if (!s_explore_done)
+        result = CMD_EXPLORE;
+    else if ((c = _policy_descend()) != CMD_NO_CMD)
+        result = c;
+    else
+        result = CMD_SAFE_WAIT;
+
+    // Debug trace: log each change of decision (gated by env var).
+    if (const char *dbg = getenv("CRAWL_AUTOPILOT_LOG"))
+    {
+        static command_type last_logged = CMD_NO_CMD;
+        static int last_logged_turn = -1;
+        if (result != last_logged || you.num_turns - last_logged_turn > 300)
+        {
+            last_logged = result;
+            last_logged_turn = you.num_turns;
+            if (FILE *f = fopen(dbg, "a"))
+            {
+                fprintf(f, "  t=%d %s hp=%d/%d cmd=%d explored=%d\n",
+                        you.num_turns, here.describe().c_str(),
+                        you.hp, you.hp_max, (int) result, s_explore_done);
+                fclose(f);
+            }
+        }
+    }
+
+    s_last_cmd = result;
+    s_last_turns = you.num_turns;
+    return result;
+}

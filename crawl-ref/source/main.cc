@@ -36,6 +36,7 @@
 #include "areas.h"
 #include "arena.h"
 #include "artefact.h"
+#include "autopilot.h"
 #include "beam.h"
 #include "branch.h"
 #include "chardump.h"
@@ -542,6 +543,7 @@ static void _show_commandline_options_help()
     puts("  -lua-max-memory       max memory in MB allowed for user Lua scripts");
     puts("  -seed <number>        specify a game seed to use when creating a new game");
 #endif
+    puts("  -autoplay             start the game under autopilot control (toggle with Ctrl-A)");
 
     puts("");
 
@@ -2757,6 +2759,16 @@ static command_type _get_next_cmd()
 
     _center_cursor();
 
+    if (autopilot_active() && !you.running && !you_are_delayed())
+    {
+        autopilot_poll_input();
+        if (autopilot_active())
+        {
+            autopilot_pace();
+            return autopilot_next_command();
+        }
+    }
+
     keycode_type keyin = _get_next_keycode();
 
     handle_real_time();
@@ -2788,6 +2800,10 @@ static command_type _keycode_to_command(keycode_type key)
 
     case KEY_MACRO_DISABLE_MORE: return CMD_DISABLE_MORE;
     case KEY_MACRO_ENABLE_MORE:  return CMD_ENABLE_MORE;
+
+    case CONTROL('A'):
+        autopilot_toggle();
+        return CMD_NEXT_CMD;
 
     default:
         return key_to_command(key, KMC_DEFAULT);
