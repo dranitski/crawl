@@ -1061,6 +1061,33 @@ static bool _is_subbranch_entry(dungeon_feature_type f)
         || f == DNGN_ENTER_SHOALS || f == DNGN_ENTER_SPIDER;
 }
 
+// The instant the Lair entrance is known (and we are leveled enough to dive),
+// rush to it and enter -- BEFORE full-clearing the rest of the deadly D:8-11
+// Dungeon, which is where the bot otherwise dies without ever reaching the Lair.
+// The Lair is the leveling ground toward a rune; getting INTO it is the gate.
+// Runs above explore in the dispatch (so it pre-empts the lethal full-clear) but
+// below combat/survival (threats handled first). Below branch_xl we keep clearing
+// the Dungeon to gain levels first.
+static command_type _policy_seek_lair()
+{
+    if (level_id::current().branch != BRANCH_DUNGEON)
+        return CMD_NO_CMD;
+    if (you.experience_level < cfg().branch_xl)
+        return CMD_NO_CMD; // level up in the Dungeon before diving into the Lair
+    const dungeon_feature_type hf = env.grid(you.pos());
+    if (hf == DNGN_ENTER_LAIR)
+    {
+        if (you.hp < you.hp_max && !_nearest_hostile())
+            return CMD_REST; // top off before diving in
+        return CMD_GO_DOWNSTAIRS;
+    }
+    const coord_def t = _nearest_feat([](dungeon_feature_type f)
+                                      { return f == DNGN_ENTER_LAIR; });
+    if (!t.origin())
+        return _travel_to(t);
+    return CMD_NO_CMD;
+}
+
 // Head toward the first rune: Dungeon -> Lair -> a Lair sub-branch -> its bottom,
 // where exploration + autopickup grabs the rune. We take a branch transition we
 // are standing on, otherwise travel to the highest-priority known objective for
@@ -1699,6 +1726,8 @@ static command_type _decide()
         result = c, pol = "god";
     else if ((c = _policy_rest()) != CMD_NO_CMD)
         result = c, pol = "rest";
+    else if ((c = _policy_seek_lair()) != CMD_NO_CMD)
+        result = c, pol = "seek_lair";
     else if ((c = _policy_explore()) != CMD_NO_CMD)
         result = c, pol = "explore";
     else if ((c = _policy_descend()) != CMD_NO_CMD)
