@@ -350,6 +350,17 @@ static item_def *_find_unid_potion()
     return nullptr;
 }
 
+static item_def *_find_unid_scroll()
+{
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (it.defined() && it.base_type == OBJ_SCROLLS && !it.is_identified())
+            return &it;
+    }
+    return nullptr;
+}
+
 // One step toward target along the travel pathfinder, or CMD_NO_CMD if there
 // is no reachable next step. Moving into a hostile resolves as an attack.
 static command_type _step_toward(const coord_def &target)
@@ -509,6 +520,19 @@ static command_type _policy_survival()
         if (item_def *s = _find_scroll(SCR_TELEPORTATION))
             if (read(s))
                 return CMD_NEXT_CMD;
+
+    // Cornered by a pack with no known escape: read an unidentified scroll as a
+    // last resort. ~1/3 of early scrolls escape (teleport/blink/fear/fog); when
+    // death is otherwise near-certain the gamble's EV is strongly positive. Only
+    // when actually surrounded (>=2 adjacent) so we don't burn scrolls on a fight
+    // we could win. Distinct from reading scrolls proactively (which wastes them).
+    if (m && !you.confused() && _survey().adjacent >= 2
+        && !_find_scroll(SCR_TELEPORTATION))
+    {
+        if (item_def *s = _find_unid_scroll())
+            if (read(s))
+                return CMD_NEXT_CMD;
+    }
 
     if (item_def *p = _find_unid_potion())
         if (drink(p))
