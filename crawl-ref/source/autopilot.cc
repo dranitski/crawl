@@ -507,6 +507,77 @@ static command_type _policy_survival()
     return CMD_NO_CMD;
 }
 
+// Number of non-solid (steppable-into for a monster) tiles around a cell -- a
+// proxy for how many enemies can attack something standing there. A corridor is
+// 2, a doorway/corner ~3, an open room 5-8.
+static int _open_neighbors(const coord_def &p)
+{
+    int n = 0;
+    for (adjacent_iterator ai(p); ai; ++ai)
+        if (in_bounds(*ai) && !cell_is_solid(*ai))
+            ++n;
+    return n;
+}
+
+// Pre-emptively back into a corridor/corner when a pack is closing in, so fewer
+// monsters can reach us at once. Fires only before we're surrounded, only while
+// healthy, and only when standing in the open; once we're in a choke (or can't
+// improve) it yields and we fight. Strictly-decreasing exposure + never stepping
+// toward the enemy centroid keeps it from oscillating or walking into the pack.
+static command_type _policy_position()
+{
+    if (you.hp * 100 < you.hp_max * 40)
+        return CMD_NO_CMD; // too hurt to maneuver; survival/retreat own this
+
+    int within2 = 0, adj = 0, cnt = 0;
+    coord_def sum;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d <= 2) { ++within2; sum += m->pos(); ++cnt; }
+        if (d <= 1) ++adj;
+    }
+    if (within2 < 2 || adj >= 2)
+        return CMD_NO_CMD; // not a closing pack, or already engaged/surrounded
+    const int here_exp = _open_neighbors(you.pos());
+    if (here_exp <= 3)
+        return CMD_NO_CMD; // already in a choke; stand and fight
+
+    const coord_def cen(sum.x / cnt, sum.y / cnt);
+    const int here_cen = grid_distance(you.pos(), cen);
+    int best_exp = here_exp;
+    coord_def best;
+    bool found = false;
+    for (adjacent_iterator ai(you.pos()); ai; ++ai)
+    {
+        const coord_def p = *ai;
+        if (!in_bounds(p))
+            continue;
+        const dungeon_feature_type f = env.grid(p);
+        if (!you.can_pass_through_feat(f) || !you.is_habitable_feat(f)
+            || is_feat_dangerous(f) || feat_is_trap(f) || monster_at(p))
+        {
+            continue;
+        }
+        if (grid_distance(p, cen) < here_cen)
+            continue; // never step toward the pack
+        const int e = _open_neighbors(p);
+        if (e < best_exp) { best_exp = e; best = p; found = true; }
+    }
+    if (found)
+    {
+        const coord_def d = best - you.pos();
+        return direction_to_command(d.x, d.y);
+    }
+    return CMD_NO_CMD;
+}
+
 // Buff into a tough melee fight while still healthy. Minotaurs hit very hard
 // under Might/Berserk, so ending a dangerous fight faster both prevents
 // attrition deaths and accelerates leveling (the other dominant death factor).
@@ -1377,6 +1448,8 @@ static command_type _decide()
     }
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
+    else if ((c = _policy_position()) != CMD_NO_CMD)
+        result = c, pol = "position";
     else if ((c = _policy_buff()) != CMD_NO_CMD)
         result = c, pol = "buff";
     else if ((c = _policy_combat()) != CMD_NO_CMD)
