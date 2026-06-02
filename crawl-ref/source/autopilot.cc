@@ -145,6 +145,8 @@ struct engage_cfg
     bool focus_ranged;  // prefer attacking reachable casters/archers first
     int  stuck_turns;   // no-progress turns before the watchdog forces a reroute
     int  branch_xl;     // min XL before diving into a Lair rune sub-branch
+    bool prefer_okawaru;// prefer an Okawaru altar over Trog (Heroism is rank-1)
+    int  temple_depth;  // only detour to the Temple at/after this Dungeon depth
 };
 
 static const engage_cfg &cfg()
@@ -156,11 +158,16 @@ static const engage_cfg &cfg()
         init = true;
         auto envi = [](const char *k, int d) {
             const char *v = getenv(k); return v ? atoi(v) : d; };
-        c.disengage_pct = envi("AP_DISENGAGE_PCT", 45);
-        c.buff_pack     = envi("AP_BUFF_PACK", 2);
-        c.focus_ranged  = envi("AP_FOCUS_RANGED", 1) != 0;
-        c.stuck_turns   = envi("AP_STUCK_TURNS", 500);
-        c.branch_xl     = envi("AP_BRANCH_XL", 11);
+        c.disengage_pct  = envi("AP_DISENGAGE_PCT", 45);
+        c.buff_pack      = envi("AP_BUFF_PACK", 2);
+        c.focus_ranged   = envi("AP_FOCUS_RANGED", 1) != 0;
+        c.stuck_turns    = envi("AP_STUCK_TURNS", 500);
+        c.branch_xl      = envi("AP_BRANCH_XL", 10);
+        c.prefer_okawaru = envi("AP_PREFER_OKAWARU", 0) != 0;
+        // Detour to the Temple as soon as it is found: these seeds rarely have an
+        // early overflow altar, so the Temple is the only god source and joining
+        // ASAP banks the most kill-piety (gating it deeper measurably regressed).
+        c.temple_depth   = envi("AP_TEMPLE_DEPTH", 1);
     }
     return c;
 }
@@ -455,17 +462,23 @@ static command_type _policy_god()
         join_religion(feat_altar_god(env.grid(you.pos())));
         return CMD_NEXT_CMD;
     }
-    // Prefer a Trog altar, then any wanted altar, known on this level.
-    coord_def t = _nearest_feat([](dungeon_feature_type f)
-                                { return feat_altar_god(f) == GOD_TROG; });
+    // Prefer the configured melee god's altar, then any wanted altar, on this
+    // level. Okawaru's Heroism is usable at rank 1 (piety 30) -- far earlier than
+    // Trog's Hand (rank 2, piety 50) -- so Okawaru can be the better default.
+    const god_type first = cfg().prefer_okawaru ? GOD_OKAWARU : GOD_TROG;
+    coord_def t = _nearest_feat([first](dungeon_feature_type f)
+                                { return feat_altar_god(f) == first; });
     if (t.origin())
         t = _nearest_feat([](dungeon_feature_type f)
                           { return _wants_god(feat_altar_god(f)); });
     if (!t.origin())
         return _travel_to(t);
 
-    // No altar here: detour into the Temple once (Dungeon only).
-    if (!s_temple_done && level_id::current().branch == BRANCH_DUNGEON)
+    // No altar here: detour into the Temple, but only once we're deep enough that
+    // an early overflow altar is unlikely -- joining ASAP banks more kill-piety,
+    // which is what unlocks the god's payload before the Lair.
+    if (!s_temple_done && level_id::current().branch == BRANCH_DUNGEON
+        && level_id::current().depth >= cfg().temple_depth)
     {
         if (env.grid(you.pos()) == DNGN_ENTER_TEMPLE)
             return CMD_GO_DOWNSTAIRS;
@@ -639,6 +652,14 @@ static command_type _policy_buff()
     if (!pack && !tough)
         return CMD_NO_CMD;
 
+    // Okawaru's Heroism (rank 1, piety>=30) is a flat skill boost -- +to-hit, AC,
+    // EV and damage on every swing -- and is reachable at the piety we actually
+    // reach, unlike Trog's higher-rank payload. _invoke no-ops if not worshipped
+    // or below rank, so both gods' buff paths are safe to list unconditionally.
+    if (_invoke(ABIL_OKAWARU_HEROISM))
+        return CMD_NEXT_CMD;
+    if (s.max_threat >= MTHRT_NASTY && _invoke(ABIL_OKAWARU_FINESSE))
+        return CMD_NEXT_CMD;
     // Trog's Berserk is free and on demand -- the strongest melee buff we have.
     if (_invoke(ABIL_TROG_BERSERK))
         return CMD_NEXT_CMD;
