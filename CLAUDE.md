@@ -9,8 +9,15 @@
 ## Goal
 Native **C** auto-player for DCSS (no Lua, no external controller). Launch a game
 with seed/species/background and it plays itself in the terminal with normal
-rendering. Target: a **Minotaur Fighter (war axe)** that reaches **Lair:1**.
-Enrich over iterations: pickup, gear, shopping, ability use, fighting tactics.
+rendering. **Current target: a Minotaur Fighter (war axe) that secures its FIRST
+RUNE in at least 5 fixed seeds (seeds 1–5).** A first rune means completing a
+Lair sub-branch (Swamp/Snake/Shoals/Spider) — far deeper than Lair:1, so this
+demands real survival, gear, tactics, and branch navigation.
+
+**Working agreement (2026-06-03):** iterate the *logic* to make the FIXED seeds
+1–5 shine — do **not** re-roll/cherry-pick seeds. Commit often. Keep this file
+current. No dirty tricks/hacks — only read published state and issue ordinary
+commands / player-action APIs. Invent new logic freely.
 
 Branch: `auto-player` (from tag `0.34.1`).
 Design doc: `docs/superpowers/specs/2026-06-02-c-auto-player-design.md`.
@@ -41,17 +48,29 @@ Design doc: `docs/superpowers/specs/2026-06-02-c-auto-player-design.md`.
 - Pacing: env `CRAWL_AUTOPILOT_DELAY` = ms between actions (default 50; 0 = max
   speed). Also sets the engine's travel/explore step delay.
 
-## Test & benchmark (fast iteration)
-- `util/autoplay-test.py [seed] [timeout_s]` — one run at full speed; prints depth
-  + turns/s. A full short game runs in **~3–6s**.
-- `util/autoplay-bench.py [n_seeds] [timeout_s]` — runs seeds 1..N in parallel;
-  prints per-seed depth and a summary (median rank, count reaching D:7+, count
-  reaching Lair, best). Use this to judge whether a change helps in aggregate —
-  per-seed results are noisy because each policy change shifts the RNG trajectory.
-- Both use headless fast mode + the prebuilt DB and feed **no** keystrokes; the
-  autopilot drives purely via APIs.
-- Progress/debug log: env `CRAWL_AUTOPILOT_LOG=/path`. Logs place changes, a
-  throttled decision trace (`cmd=<command_type int>`), and profiling counters.
+## Test, telemetry & analysis tooling
+- **`util/autoplay-runes.py [timeout_s] [seeds_csv]`** — the PRIMARY harness now.
+  Runs the FIXED seed set (default 1–5) and reports per seed: deepest place
+  (branch-aware), max XL, runes held, outcome (RUNE!/died/trapped/alive), killer.
+  This is what we iterate against.
+- `util/autoplay-analyze.py [n] [timeout] [workers]` — death forensics over seeds
+  1..n: classifies deaths into tags (burst/attrition/surrounded/underleveled/
+  wasted-resources/poison), depth/killer/XL-vs-depth, non-died breakdown.
+  `AP_DUMP=<path>` writes per-seed JSON. Use for population-level diagnosis.
+- `util/autoplay-test.py [seed] [timeout_s]` — one run; depth + turns/s.
+- `util/autoplay-bench.py [n] [timeout]` — legacy depth-only benchmark.
+- **Structured telemetry (the key instrument): `CRAWL_AUTOPILOT_TELEMETRY=<path>`**
+  → JSONL, one object per line. Toggle on/off by setting/unsetting the env var.
+  - `{"k":"t",...}` per-turn snapshot: turn, place, branch, lvl, xl, runes, hp/mhp,
+    mp, ac/ev/sh, str/int/dex, poison, status flags, danger survey (nh/adj/near/
+    threat/mons list), the policy that fired + command int, escape-resource counts.
+  - `{"k":"death",...}` authoritative death record (cause via scorefile_entry,
+    final stats, HP window for burst-vs-attrition, monsters-in-view, resources).
+  - `{"k":"trapped",...}` watchdog give-up (reason, place, zot_turns).
+  - Parse the structured data — NOT the noisy morgue file.
+- Harnesses use headless fast mode + the prebuilt DB and feed **no** keystrokes;
+  the autopilot drives purely via APIs. `CRAWL_AUTOPILOT_LOG=/path` = lighter
+  place-change + decision-trace log (legacy).
 
 ## Performance (profiled with perf — needs `sudo sysctl kernel.perf_event_paranoid=1`)
 The autopilot's own logic is only ~9% of CPU (pathfinding ~3%). Two big wins:
@@ -73,55 +92,91 @@ The autopilot's own logic is only ~9% of CPU (pathfinding ~3%). Two big wins:
 
 ## Architecture
 `autopilot.cc` / `autopilot.h` is a self-contained brain. `autopilot_next_command()`
-runs a fixed **priority of policies**; each returns a `command_type`, or
-`CMD_NO_CMD` to pass to the next policy, or `CMD_NEXT_CMD` if it performed a
-direct API action (e.g. quaff/equip). Current order:
-1. **survival** — quaff a known heal/curing potion when HP < 40%.
-2. **retreat** — when HP < 30% with a reachable hostile, flee to and take stairs
-   (prefer down) instead of trading blows. *(Marginal so far; see Status.)*
-3. **combat** — single-step toward / attack the nearest **reachable** hostile
-   (via `travel_pathfind`). Unreachable monsters are ignored so they can't block
-   explore/descent.
-4. **gear** — when safe, equip armour into empty light aux slots (cloak/gloves/
-   boots/offhand). Body-armour swaps are intentionally skipped (encumbrance).
-   Armour is added to autopickup (`Options.autopickups`) so it reaches the pack.
-5. **rest** — when no hostile is in view and HP < max, `CMD_REST` to heal.
-6. **explore** — pathfinder frontier search (`travel_pathfind` floodfill), single-
-   step or autotravel toward nearest unexplored; autopickup fires on each step.
-   Frontier empty ⇒ level explored ⇒ fall through to descend. (We do NOT use
-   `CMD_EXPLORE`/autoexplore: it refuses/prompts when monsters are in view.)
-7. **descend** — head to the Lair entrance if known, else nearest down stair;
-   `CMD_GO_DOWNSTAIRS` on one. Autotravel when safe, single-step when travel
-   refuses (monster in view). Goal stop: disengages when the branch becomes Lair.
+runs a fixed **priority of policies**; each returns a `command_type`, `CMD_NO_CMD`
+to pass to the next, or `CMD_NEXT_CMD` if it performed a direct API action. Order:
+1. **survival** — layered emergency: known heal/curing potion (<40%) → known
+   teleport scroll (<30% + threat) → last-ditch quaff-ID an unidentified potion.
+2. **unstick (watchdog)** — only when stuck/doomed (see below): reroute off-level
+   via stairs/explore, else terminate the run cleanly.
+3. **retreat / disengage** — flee a *serious* threat (≥2 adjacent, or ranged/caster,
+   or nasty) to the stairs at <`AP_DISENGAGE_PCT`% (default 45), or any reachable
+   threat <30%. Reads teleport if known; else takes stairs (down resets the pack
+   AND progresses).
+4. **buff** — at ≥60% HP facing a pack (≥`AP_BUFF_PACK` within 2) or a tough/nasty
+   adjacent: drink Berserk (nasty) / Might / Haste.
+5. **combat** — attack the best reachable hostile: ranged/casters first
+   (`AP_FOCUS_RANGED`), then by threat, then proximity. Greedy step falls back when
+   the pathfinder can't route onto the monster's (occupied) tile; avoids illegal
+   diagonal squeezes.
+6. **gear** — when safe, equip armour into empty light aux slots (cloak/gloves/
+   boots/offhand). *(Body-armour/weapon/jewellery upgrades = TODO, high priority.)*
+7. **rest** — rest mid-level only when hurt (<50%); top off to full only on a stair
+   right before descending (resting after every scratch wasted ~45% of turns).
+8. **explore** — `travel_pathfind` floodfill frontier; autotravel when safe, single-
+   step when a hostile is in view; autopickup fires each step (incl. the rune).
+9. **descend / navigate toward the rune** — Dungeon → Lair entrance → a Lair
+   sub-branch (Swamp/Snake/Shoals/Spider, entered once XL ≥ `AP_BRANCH_XL`=11) →
+   its bottom, where explore+autopickup grabs the rune. Takes a branch transition
+   it's standing on; else travels to the priority objective; else nearest down stair.
+
+**Anti-stuck watchdog** (in `_decide`, guarantees no run ever loops/hangs):
+- `stuck` = confined to ~4 tiles AND no XP for `AP_STUCK_TURNS` (500), OR a
+  busy-spin (≥120 decisions with no game turn elapsed — catches silently-refused
+  commands the turn-delta can't see).
+- `doomed` = `bezotted()` (Zot clock, engine-authoritative "too slow"), or >8×
+  stuck_turns on one level, or ≥400 spin → `_unstick` once more then **terminate**
+  (`game_ended(leave)` in headless; disengage in interactive — never quits a real
+   player's game).
+- Hangs eliminated: yesno/`confirm_prompt` auto-answer under autopilot (prompts.cc),
+  never start synchronous autotravel with a hostile in view, avoid diagonal squeeze.
+
+**Tunable env knobs (read once):** `AP_DISENGAGE_PCT`(45), `AP_BUFF_PACK`(2),
+`AP_FOCUS_RANGED`(1), `AP_STUCK_TURNS`(500), `AP_BRANCH_XL`(11). Designed for sweeps.
 
 Hooks (stable, keep minimal):
-- `main.cc` `_get_next_cmd()` calls the autopilot when active and idle; Ctrl-A
-  handled in `_keycode_to_command`.
-- `initfile.cc` adds the `-autoplay` flag (`CLO_AUTOPLAY`, appended **last** in the
-  enum + `cmd_ops` to preserve the hard-coded `o==2/3` race/class indices) and the
+- `main.cc` `_get_next_cmd()` calls the autopilot when active and idle; Ctrl-A toggle.
+- `initfile.cc` adds the `-autoplay` flag (`CLO_AUTOPLAY`, appended **last**) and the
   `CRAWL_AUTOPILOT_FAST` headless trigger.
-- `player-stats.cc` `attribute_increase()` auto-picks Strength under autopilot
-  (the level-up S/I/D prompt would otherwise block).
+- `player-stats.cc` `attribute_increase()` auto-picks Strength under autopilot.
+- `end.cc` `end_game()` calls `autopilot_record_death(se)` (telemetry).
+- `prompt.cc` `yesno`/`confirm_prompt` auto-answer to proceed under autopilot.
 - `Makefile.obj` lists `autopilot.o`.
 
-**Principles:** no game-code hacking — only read published state (`you.*`, `env.*`)
-and issue ordinary commands / call player-action APIs (`drink`, `start_travel`,
-`try_equip_item`, `modify_stat`). No keystroke injection anywhere. The autopilot
-sets a few runtime settings for unattended play: `crawl_state.show_more_prompt=false`
-(no `--more--` stalls), travel/explore/rest delays, and gear autopickup.
-**Forced modal prompts** (like stat gain) are resolved via API at their call site,
-gated by `autopilot_active()` — add the same minimal treatment if new ones appear.
+**Principles:** no game-code hacking — only read published state and issue ordinary
+commands / player-action APIs (`drink`, `read`, `start_travel`, `try_equip_item`).
+No keystroke injection. Runtime settings for unattended play: `show_more_prompt=false`,
+`bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
+expanded autopickup (armour/weapons/jewellery/runes).
 
-## Status / next
-- **Working & fast:** boots MiFi war axe, explores, fights, rests, equips aux
-  armour, descends. Full short game ~3–6s (~500 turns/s). No keystroke injection.
-- **Current depth:** benchmark (20 seeds) ≈ median **D:4**, best ~**D:7**; **does
-  not yet reach Lair:1**. Dies mid-dungeon (D:3–D:6), often underleveled (e.g. XL4
-  at D:4), to uniques (Sigmund, Menkaure) and basic monsters / poison.
-- **Open problem = survival/tactics.** Tried rest (helps some seeds), retreat (at
-  30% — too late vs burst, marginal), and aux-gear (neutral). None broke past the
-  ~D:4 wall in aggregate; RNG variance is high. Promising next directions:
-  fight only at high HP and disengage *earlier* (≥50%) to a corridor/upstairs;
-  avoid OOD uniques; quaff/identify consumables; level up more before diving;
-  smarter target selection (kill casters/ranged first, don't get surrounded).
-- Use `util/autoplay-bench.py` to validate any change in aggregate before keeping.
+## Status (2026-06-03)
+- **No run ever hangs/loops** — every run ends in death/trapped/rune within seconds.
+- **Fixed seeds 1–5 baseline:** die D:1–D:6, **0 runes**. seed5 best (D:6 xl8).
+  seed3 trapped on D:1 (water-locked spawn — genuinely unwinnable). Far from a rune.
+- Dominant death causes (forensics): attrition (packs: gnolls/orcs), underleveled,
+  bursts (orc priest smiting, Ijyb bolt, orc wizard).
+- **Next levers toward a rune** = the roadmap below; start with gear + god + tactics.
+
+## Roadmap / ideas (from the user — implement incrementally, commit each)
+Gameplay:
+- **Gear**: pick & equip *proper* gear — body armour (big AC; MiFi can wear heavy),
+  upgrade weapon (stay in Axes), wear good rings/amulet. *(gear policy only fills
+  empty aux slots today.)*
+- **God**: join **Okawaru or Trog** (find altar / Temple); USE god abilities
+  (Trog Berserk/Trog's Hand/Brothers; Okawaru Heroism/Finesse). Big survival lever.
+- **Shopping**: decide to shop each level; travel back to a shop if worth it; buy
+  armour/weapons/consumables with gold.
+- **Explore near stairs first**: clear around each stair before venturing far, so a
+  retreat path to stairs always exists.
+- **Stairdancing**: take stairs to split monster packs (fight them a few at a time).
+- **Branch switcher / easiest-next-level**: prefer switching branch for 1–2 levels
+  rather than always going deeper in the current branch — always pick the easiest
+  reachable next level, not just the next level down.
+Tooling / technical (so we iterate fast and debug well):
+- **Blazingly fast runs** — keep optimizing so we can run often (telemetry toggle;
+  trim per-turn cost; headless fast mode already on).
+- **Rich, toggleable investigation tooling** — decision logs, inventory dumps, the
+  known-dungeon item list, the available shopping list, the exact visible map at
+  death / before each combat (to catch bad tactical moves), a dungeon + character
+  overview. All structured (NOT the noisy morgue), all on/off per run.
+
+Validate every change against `util/autoplay-runes.py` (seeds 1–5).

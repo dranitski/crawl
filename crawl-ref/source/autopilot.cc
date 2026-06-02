@@ -138,6 +138,7 @@ struct engage_cfg
     int  buff_pack;     // buff when this many hostiles are within 2 tiles
     bool focus_ranged;  // prefer attacking reachable casters/archers first
     int  stuck_turns;   // no-progress turns before the watchdog forces a reroute
+    int  branch_xl;     // min XL before diving into a Lair rune sub-branch
 };
 
 static const engage_cfg &cfg()
@@ -153,6 +154,7 @@ static const engage_cfg &cfg()
         c.buff_pack     = envi("AP_BUFF_PACK", 2);
         c.focus_ranged  = envi("AP_FOCUS_RANGED", 1) != 0;
         c.stuck_turns   = envi("AP_STUCK_TURNS", 500);
+        c.branch_xl     = envi("AP_BRANCH_XL", 11);
     }
     return c;
 }
@@ -669,25 +671,55 @@ static command_type _policy_explore()
     return _travel_to(target);
 }
 
+// Lair rune sub-branches: each holds a rune at its bottom and is the most
+// reachable first rune for a melee character.
+static bool _is_subbranch_entry(dungeon_feature_type f)
+{
+    return f == DNGN_ENTER_SWAMP || f == DNGN_ENTER_SNAKE
+        || f == DNGN_ENTER_SHOALS || f == DNGN_ENTER_SPIDER;
+}
+
+// Head toward the first rune: Dungeon -> Lair -> a Lair sub-branch -> its bottom,
+// where exploration + autopickup grabs the rune. We take a branch transition we
+// are standing on, otherwise travel to the highest-priority known objective for
+// the current branch, otherwise just descend.
 static command_type _policy_descend()
 {
-    const dungeon_feature_type here = env.grid(you.pos());
-    if (here == DNGN_ENTER_LAIR || _is_down_stair(here))
+    const branch_type br = level_id::current().branch;
+    const dungeon_feature_type hf = env.grid(you.pos());
+    const bool strong = you.experience_level >= cfg().branch_xl;
+
+    bool take = _is_down_stair(hf);
+    if (hf == DNGN_ENTER_LAIR && br == BRANCH_DUNGEON)
+        take = true;
+    if (_is_subbranch_entry(hf) && br == BRANCH_LAIR && strong)
+        take = true;
+    if (take)
     {
-        // Top off to full before diving into the unknown (at most once per
-        // level, and only when nothing is threatening us).
+        // Top off to full before diving into the unknown (only when safe).
         if (you.hp < you.hp_max && !_nearest_hostile())
             return CMD_REST;
         return CMD_GO_DOWNSTAIRS;
     }
 
-    // Prefer the Lair branch entrance if we have already seen it.
-    coord_def t = _nearest_feat([](dungeon_feature_type f)
-                                { return f == DNGN_ENTER_LAIR; });
-    if (!t.origin())
-        return _travel_to(t);
-
-    // Otherwise keep going deeper in the Dungeon.
+    coord_def t;
+    // In the Lair: dive into a rune sub-branch once we are strong enough.
+    if (br == BRANCH_LAIR && strong)
+    {
+        t = _nearest_feat(_is_subbranch_entry);
+        if (!t.origin())
+            return _travel_to(t);
+    }
+    // In the Dungeon: make for the Lair entrance once we have found it.
+    if (br == BRANCH_DUNGEON)
+    {
+        t = _nearest_feat([](dungeon_feature_type f)
+                          { return f == DNGN_ENTER_LAIR; });
+        if (!t.origin())
+            return _travel_to(t);
+    }
+    // Otherwise keep descending (deeper Dungeon, deeper Lair toward a sub-branch
+    // we have yet to find, or down a rune branch toward its rune).
     t = _nearest_feat(_is_down_stair);
     if (!t.origin())
         return _travel_to(t);
@@ -971,6 +1003,7 @@ static void _telemetry_tick(command_type chosen, const char *policy)
 
     fprintf(f,
         "{\"k\":\"t\",\"turn\":%d,\"place\":%s,\"br\":%d,\"lvl\":%d,\"xl\":%d,"
+        "\"runes\":%d,"
         "\"hp\":%d,\"mhp\":%d,\"mp\":%d,\"mmp\":%d,"
         "\"ac\":%d,\"ev\":%d,\"sh\":%d,\"str\":%d,\"int\":%d,\"dex\":%d,"
         "\"pois\":%d,\"psurv\":%d,\"st\":%s,"
@@ -978,6 +1011,7 @@ static void _telemetry_tick(command_type chosen, const char *policy)
         "\"pol\":%s,\"cmd\":%d,\"res\":%s}\n",
         turn, _json_str(here.describe()).c_str(),
         (int) here.branch, here.depth, you.experience_level,
+        runes_in_pack(),
         you.hp, you.hp_max, you.magic_points, you.max_magic_points,
         you.armour_class(), you.evasion(), player_shield_class(1, false),
         you.strength(), you.intel(), you.dex(),
@@ -1012,14 +1046,14 @@ void autopilot_record_death(const scorefile_entry &se)
 
     fprintf(f,
         "{\"k\":\"death\",\"turn\":%d,\"place\":%s,\"br\":%d,\"lvl\":%d,"
-        "\"xl\":%d,\"dtype\":%d,\"cause\":%s,"
+        "\"xl\":%d,\"runes\":%d,\"dtype\":%d,\"cause\":%s,"
         "\"hp\":%d,\"mhp\":%d,\"ac\":%d,\"ev\":%d,\"sh\":%d,"
         "\"str\":%d,\"int\":%d,\"dex\":%d,\"pois\":%d,\"psurv\":%d,\"st\":%s,"
         "\"nh\":%d,\"adj\":%d,\"near\":%d,\"mthr\":%d,\"sthr\":%d,\"mons\":%s,"
         "\"res\":%s,\"hpwin\":%s}\n",
         you.num_turns, _json_str(here.describe()).c_str(),
         (int) here.branch, here.depth,
-        you.experience_level, dtype, _json_str(cause).c_str(),
+        you.experience_level, runes_in_pack(), dtype, _json_str(cause).c_str(),
         you.hp, you.hp_max, you.armour_class(), you.evasion(),
         player_shield_class(1, false),
         you.strength(), you.intel(), you.dex(),
@@ -1084,9 +1118,12 @@ static command_type _decide()
         Options.travel_delay = _delay_ms();
         Options.explore_delay = _delay_ms();
         Options.rest_delay = _delay_ms();
-        // Pick up gear so the autopilot can equip upgrades (default autopickup
-        // ignores armour and weapons).
+        // Pick up gear and rewards so the autopilot can use upgrades and grab
+        // the rune (default autopickup ignores armour and weapons).
         Options.autopickups.set(OBJ_ARMOUR);
+        Options.autopickups.set(OBJ_WEAPONS);
+        Options.autopickups.set(OBJ_JEWELLERY);
+        Options.autopickups.set(OBJ_RUNES);
         // Unattended play must never block on a "Really quaff/read this
         // dangerous item?" confirmation; the consumable policies decide.
         Options.bad_item_prompt = false;
@@ -1104,11 +1141,11 @@ static command_type _decide()
 
     const level_id here = level_id::current();
 
-    // Goal reached: hand control back to the player.
-    if (here.branch == BRANCH_LAIR)
+    // Goal reached: a rune is in the pack. Hand control back to the player.
+    if (runes_in_pack() > 0)
     {
         if (crawl_state.io_inited)
-            mprf(MSGCH_PLAIN, "Autopilot reached the Lair. Disengaging.");
+            mprf(MSGCH_PLAIN, "Autopilot secured a rune. Disengaging.");
         s_active = false;
         return CMD_NEXT_CMD;
     }
