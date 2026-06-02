@@ -30,9 +30,12 @@
 #include "coord.h"
 #include "coordit.h"
 #include "env.h"
+#include "equipment-slot.h"
 #include "item-prop.h"
 #include "item-use.h"
+#include "items.h"
 #include "level-id.h"
+#include "player-equip.h"
 #include "message.h"
 #include "monster.h"
 #include "options.h"
@@ -141,6 +144,14 @@ static bool _is_down_stair(dungeon_feature_type f)
         || f == DNGN_ESCAPE_HATCH_DOWN;
 }
 
+static bool _is_up_stair(dungeon_feature_type f)
+{
+    return f == DNGN_STONE_STAIRS_UP_I
+        || f == DNGN_STONE_STAIRS_UP_II
+        || f == DNGN_STONE_STAIRS_UP_III
+        || f == DNGN_ESCAPE_HATCH_UP;
+}
+
 // Nearest map-known cell whose feature satisfies the predicate.
 template <typename Pred>
 static coord_def _nearest_feat(Pred pred)
@@ -246,6 +257,32 @@ static command_type _policy_survival()
     return CMD_NO_CMD;
 }
 
+// When critically wounded with a reachable threat, escape down (or up) the
+// stairs rather than trade blows to the death. Taking the stairs resets the
+// encounter; the rest policy then heals us on the next level.
+static command_type _policy_retreat()
+{
+    if (you.hp * 100 >= you.hp_max * 30)
+        return CMD_NO_CMD;
+    monster *m = _nearest_hostile();
+    if (!m || _step_toward(m->pos()) == CMD_NO_CMD)
+        return CMD_NO_CMD; // no reachable threat; let rest/heal handle it
+
+    const dungeon_feature_type f = env.grid(you.pos());
+    if (_is_down_stair(f))
+        return CMD_GO_DOWNSTAIRS;
+    if (_is_up_stair(f))
+        return CMD_GO_UPSTAIRS;
+
+    // Flee toward the nearest stairs (prefer down: escape and make progress).
+    coord_def s = _nearest_feat(_is_down_stair);
+    if (s.origin())
+        s = _nearest_feat(_is_up_stair);
+    if (!s.origin())
+        return _step_toward(s);
+    return CMD_NO_CMD; // nowhere to flee; stand and fight
+}
+
 static command_type _policy_combat()
 {
     monster *m = _nearest_hostile();
@@ -255,6 +292,49 @@ static command_type _policy_combat()
     // Unreachable hostile (across lava, behind a wall): _step_toward returns
     // CMD_NO_CMD; ignore it so it cannot block exploration or descent.
     return _step_toward(m->pos());
+}
+
+// Recover HP between fights and before descending. Only rests when no hostile
+// is in view (the engine would refuse/interrupt otherwise), so this runs after
+// the combat policy has already declined.
+static command_type _policy_rest()
+{
+    if (you.hp >= you.hp_max)
+        return CMD_NO_CMD;
+    if (_nearest_hostile())
+        return CMD_NO_CMD;
+    return CMD_REST;
+}
+
+// Equip armour upgrades from the pack when safe: fill empty slots and swap to
+// higher-AC pieces. Minotaurs can't wear helmets (can_equip_item handles that).
+static command_type _policy_gear()
+{
+    if (_nearest_hostile())
+        return CMD_NO_CMD;
+
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (!it.defined() || it.base_type != OBJ_ARMOUR || item_is_equipped(it))
+            continue;
+        if (!can_equip_item(it))
+            continue;
+        const equipment_slot slot = get_armour_slot(it);
+        // Light aux slots only: pure AC with negligible encumbrance. Avoid body
+        // armour swaps (encumbrance/skill penalties can be a net loss).
+        if (slot != SLOT_CLOAK && slot != SLOT_GLOVES && slot != SLOT_BOOTS
+            && slot != SLOT_OFFHAND)
+        {
+            continue;
+        }
+        // Only fill an empty slot (no risky swaps of already-worn aux gear).
+        if (you.equipment.get_first_slot_item(slot))
+            continue;
+        if (try_equip_item(it))
+            return CMD_NEXT_CMD;
+    }
+    return CMD_NO_CMD;
 }
 
 // Nearest reachable unexplored frontier square, or origin if the reachable part
@@ -332,6 +412,9 @@ static command_type _decide()
         Options.travel_delay = _delay_ms();
         Options.explore_delay = _delay_ms();
         Options.rest_delay = _delay_ms();
+        // Pick up gear so the autopilot can equip upgrades (default autopickup
+        // ignores armour and weapons).
+        Options.autopickups.set(OBJ_ARMOUR);
         // Speed/test mode: disable console rendering entirely. Normal watchable
         // play leaves this unset so rendering works as usual.
         if (getenv("CRAWL_AUTOPILOT_FAST") && !in_headless_mode())
@@ -355,7 +438,13 @@ static command_type _decide()
     command_type c;
     if ((c = _policy_survival()) != CMD_NO_CMD)
         result = c;
+    else if ((c = _policy_retreat()) != CMD_NO_CMD)
+        result = c;
     else if ((c = _policy_combat()) != CMD_NO_CMD)
+        result = c;
+    else if ((c = _policy_gear()) != CMD_NO_CMD)
+        result = c;
+    else if ((c = _policy_rest()) != CMD_NO_CMD)
         result = c;
     else if ((c = _policy_explore()) != CMD_NO_CMD)
         result = c;
