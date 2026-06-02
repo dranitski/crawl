@@ -55,6 +55,8 @@
 #include "player.h"
 #include "potion-type.h"
 #include "religion.h"
+#include "shopping.h"
+#include "shop-type.h"
 #include "state.h"
 #include "stringutil.h"
 #include "terrain.h"
@@ -866,6 +868,109 @@ static command_type _policy_gear()
     return CMD_NO_CMD;
 }
 
+// How much we want to buy a given shop item. Only items we can fully evaluate
+// (known consumables; armour/weapons by base type) score > 0, so we never gamble
+// gold on an unidentified scroll/potion. Reliable escape (teleport) ranks highest
+// because dying *surrounded* with no escape is the current death ceiling.
+static int _shop_value(const item_def &it)
+{
+    if (it.base_type == OBJ_SCROLLS && it.is_identified())
+    {
+        switch (it.sub_type)
+        {
+        case SCR_TELEPORTATION: return 100;
+        case SCR_BLINKING:      return 60;
+        case SCR_FEAR:          return 40;
+        case SCR_FOG:           return 30;
+        default:                return 0;
+        }
+    }
+    if (it.base_type == OBJ_POTIONS && it.is_identified())
+    {
+        switch (it.sub_type)
+        {
+        case POT_HEAL_WOUNDS:  return 90;
+        case POT_CURING:       return 70;
+        case POT_HASTE:        return 40;
+        case POT_MIGHT:        return 35;
+        case POT_BERSERK_RAGE: return 35;
+        case POT_RESISTANCE:   return 30;
+        default:               return 0;
+        }
+    }
+    if (it.base_type == OBJ_ARMOUR && get_armour_slot(it) == SLOT_BODY_ARMOUR
+        && can_equip_item(it))
+    {
+        item_def *cur = you.equipment.get_first_slot_item(SLOT_BODY_ARMOUR);
+        const int gain = _body_ac(it) - (cur ? _body_ac(*cur) : 0);
+        return gain > 0 ? 20 + gain * 3 : 0;
+    }
+    if (it.base_type == OBJ_WEAPONS && item_attack_skill(it) == SK_AXES
+        && can_equip_item(it)
+        && hands_reqd(&you, OBJ_WEAPONS, it.sub_type) == HANDS_ONE)
+    {
+        item_def *cur = you.weapon();
+        const int base = (cur && item_attack_skill(*cur) == SK_AXES)
+                         ? _weapon_value(*cur) : 0;
+        const int gain = _weapon_value(it) - base;
+        return gain > 0 ? 20 + gain * 2 : 0;
+    }
+    return 0;
+}
+
+// Buy useful gear and -- crucially -- escape/heal consumables from a shop on the
+// current level. We stand *adjacent* to the entrance and purchase via the API;
+// stepping onto the entrance would open the interactive (blocking) shop menu.
+static command_type _policy_shop()
+{
+    if (_nearest_hostile() || you.gold <= 0)
+        return CMD_NO_CMD;
+
+    const coord_def spos = _nearest_feat([](dungeon_feature_type f)
+                                         { return f == DNGN_ENTER_SHOP; });
+    if (spos.origin())
+        return CMD_NO_CMD;
+    shop_struct *shop = shop_at(spos);
+    if (!shop || shop->stock.empty())
+        return CMD_NO_CMD;
+
+    int best_i = -1, best_score = 0;
+    for (int i = 0; i < (int) shop->stock.size(); ++i)
+    {
+        if (item_price(shop->stock[i], *shop) > you.gold)
+            continue;
+        const int s = _shop_value(shop->stock[i]);
+        if (s > best_score) { best_score = s; best_i = i; }
+    }
+    if (best_i < 0)
+        return CMD_NO_CMD; // nothing here worth our gold
+
+    if (grid_distance(you.pos(), spos) > 1)
+    {
+        // Travel to the nearest walkable tile adjacent to the shop, never onto it.
+        coord_def goal;
+        int bd = INT_MAX;
+        for (adjacent_iterator ai(spos); ai; ++ai)
+        {
+            const coord_def p = *ai;
+            if (!in_bounds(p) || cell_is_solid(p)
+                || !you.can_pass_through_feat(env.grid(p)))
+            {
+                continue;
+            }
+            const int d = grid_distance(you.pos(), p);
+            if (d < bd) { bd = d; goal = p; }
+        }
+        if (goal.origin())
+            return CMD_NO_CMD;
+        return _travel_to(goal);
+    }
+
+    if (autopilot_buy(*shop, level_pos(level_id::current(), spos), best_i))
+        return CMD_NEXT_CMD;
+    return CMD_NO_CMD;
+}
+
 // Nearest reachable unexplored frontier square, or origin if the reachable part
 // of the level is fully explored. Mirrors the engine's autoexplore floodfill
 // but never refuses because a monster happens to be in view.
@@ -1464,6 +1569,8 @@ static command_type _decide()
         result = c, pol = "combat";
     else if ((c = _policy_gear()) != CMD_NO_CMD)
         result = c, pol = "gear";
+    else if ((c = _policy_shop()) != CMD_NO_CMD)
+        result = c, pol = "shop";
     else if ((c = _policy_god()) != CMD_NO_CMD)
         result = c, pol = "god";
     else if ((c = _policy_rest()) != CMD_NO_CMD)

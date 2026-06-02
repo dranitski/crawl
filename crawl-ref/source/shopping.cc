@@ -931,6 +931,18 @@ static bool _purchase(shop_struct& shop, const level_pos& pos, int index,
     return true;
 }
 
+// Non-interactive purchase used by the autopilot: buy stock[index] at its shop
+// price if affordable, via the same transaction the shop menu uses.
+bool autopilot_buy(shop_struct& shop, const level_pos& pos, int index)
+{
+    if (index < 0 || index >= (int) shop.stock.size())
+        return false;
+    const int cost = item_price(shop.stock[index], shop);
+    if (cost > you.gold)
+        return false;
+    return _purchase(shop, pos, index, cost, false);
+}
+
 enum shopping_order
 {
     ORDER_TYPE,

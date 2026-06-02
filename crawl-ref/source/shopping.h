@@ -30,6 +30,11 @@ bool is_worthless_consumable(const item_def &item);
 void shop();
 void shop(shop_struct& shop, const level_pos& pos);
 
+// Buy stock[index] from a shop non-interactively (used by the autopilot). Runs
+// the normal purchase transaction (deducts gold, identifies, moves to pack).
+// Returns true if the item ended up in inventory.
+bool autopilot_buy(shop_struct& shop, const level_pos& pos, int index);
+
 shop_struct *shop_at(const coord_def& where, bool force_lookup = false);
 
 void destroy_shop_at(coord_def p);
