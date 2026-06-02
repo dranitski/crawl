@@ -162,8 +162,22 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
-## Status / Conclusion (2026-06-03)
+## Status (2026-06-03) — BREAKTHROUGH: first Lair entry
 - **No run ever hangs/loops** — every run ends in death/trapped/rune within seconds.
+- **The D:8–9 Dungeon wall is BROKEN.** TRUE STAIRDANCING (`_policy_stairdance`:
+  vs a pack of ≥3 within 2 tiles at Dungeon D:6+, dance on an up-stair — ascend to
+  peel only the adjacent followers onto the cleared level above, kill+rest, descend
+  to re-engage a thinned pack) got **seed 30 into Lair:1** — the FIRST Lair entry
+  across the whole 48-seed population (was 0 for ~25 prior levers + an expert
+  workflow). This is the lever that crosses the deep-Dungeon gauntlet.
+- **Next wall = the Lair yak herd.** seed 30 died at Lair:1 to a yak, surrounded
+  (adj 6) — caught in the open by the herd before reaching a stair. Tuning the
+  stairdance trigger wider (within-4) REGRESSED (over-fires → lost the Lair entry);
+  within-2 is the sweet spot. Surviving the Lair needs: be near a stair when the
+  herd hits (explore-near-stairs), more XL (xl10 is low for the Lair), or avoidance.
+- **Fixed seeds 1–5 die EARLIER to CASTERS** (Jeremiah/orc-priest SMITING,
+  orc-wizard magic) at D:5–9 — a different death mode than packs, so stairdancing
+  doesn't help them; they need anti-caster tactics (rush/kill fast, break LOS, MR).
 - **Two PROVEN blockers to "first rune in ≥5 fixed seeds 1–5":**
   1. **seed 3 is mathematically unwinnable** — trapped-forensics: its D:1 has 3
      down-stairs and NO water/lava/runed-door barrier, but the legal explore reaches
