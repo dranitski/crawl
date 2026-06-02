@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <ctime>
 #include <vector>
 
@@ -1471,11 +1472,77 @@ static void _autopilot_terminate(const char *why)
     if (FILE *f = _telem_file())
     {
         const level_id here = level_id::current();
+        // Diagnostic: how much of the level we know and which stairs are known,
+        // so a "no-route" trap can be distinguished from a navigation bug.
+        int known = 0, down = 0, up = 0, hatch = 0, branch = 0;
+        int real_down = 0, real_up = 0, deep_water = 0, lava = 0; // from env.grid
+        int runed = 0, sealed = 0, transporter = 0, grate = 0;
+        for (rectangle_iterator ri(1); ri; ++ri)
+        {
+            const dungeon_feature_type rf = env.grid(*ri);
+            if (_is_stone_down(rf)) ++real_down;
+            if (rf == DNGN_STONE_STAIRS_UP_I || rf == DNGN_STONE_STAIRS_UP_II
+                || rf == DNGN_STONE_STAIRS_UP_III) ++real_up;
+            if (rf == DNGN_DEEP_WATER) ++deep_water;
+            if (rf == DNGN_LAVA) ++lava;
+            if (rf == DNGN_RUNED_DOOR || rf == DNGN_RUNED_CLEAR_DOOR) ++runed;
+            if (rf == DNGN_SEALED_DOOR || rf == DNGN_SEALED_CLEAR_DOOR
+                || rf == DNGN_BADLY_SEALED_DOOR) ++sealed;
+            if (rf == DNGN_TRANSPORTER) ++transporter;
+            if (rf == DNGN_GRATE) ++grate;
+            if (!env.map_knowledge(*ri).known())
+                continue;
+            ++known;
+            const dungeon_feature_type df = env.map_knowledge(*ri).feat();
+            if (_is_stone_down(df)) ++down;
+            else if (df == DNGN_STONE_STAIRS_UP_I || df == DNGN_STONE_STAIRS_UP_II
+                     || df == DNGN_STONE_STAIRS_UP_III) ++up;
+            else if (df == DNGN_ESCAPE_HATCH_DOWN || df == DNGN_ESCAPE_HATCH_UP) ++hatch;
+            else if (feat_is_branch_entrance(df)) ++branch;
+        }
+        // Definitive connectivity test: raw BFS from our position over walkable
+        // tiles (ignoring the autopilot's travel logic). If it reaches a stair the
+        // explore policy missed, that's an autopilot bug; if not, the level is
+        // genuinely disconnected for us.
+        int bfs_reach = 0, bfs_down = 0, bfs_up = 0;
+        {
+            set<coord_def> seen_set;
+            vector<coord_def> q{you.pos()};
+            seen_set.insert(you.pos());
+            for (size_t qi = 0; qi < q.size(); ++qi)
+            {
+                const coord_def c = q[qi];
+                ++bfs_reach;
+                const dungeon_feature_type cf = env.grid(c);
+                if (_is_stone_down(cf)) ++bfs_down;
+                if (cf == DNGN_STONE_STAIRS_UP_I || cf == DNGN_STONE_STAIRS_UP_II
+                    || cf == DNGN_STONE_STAIRS_UP_III) ++bfs_up;
+                for (adjacent_iterator ai(c); ai; ++ai)
+                {
+                    const coord_def n = *ai;
+                    if (!in_bounds(n) || seen_set.count(n))
+                        continue;
+                    const dungeon_feature_type nf = env.grid(n);
+                    if (cell_is_solid(n) || nf == DNGN_DEEP_WATER || nf == DNGN_LAVA)
+                        continue;
+                    seen_set.insert(n);
+                    q.push_back(n);
+                }
+            }
+        }
         fprintf(f, "{\"k\":\"trapped\",\"reason\":%s,\"turn\":%d,\"place\":%s,"
-                   "\"xl\":%d,\"hp\":%d,\"mhp\":%d,\"zot_turns\":%d}\n",
+                   "\"xl\":%d,\"hp\":%d,\"mhp\":%d,\"zot_turns\":%d,"
+                   "\"known_tiles\":%d,\"down\":%d,\"up\":%d,\"hatch\":%d,\"branch\":%d,"
+                   "\"real_down\":%d,\"real_up\":%d,\"deep_water\":%d,\"lava\":%d,"
+                   "\"runed\":%d,\"sealed\":%d,\"transporter\":%d,\"grate\":%d,"
+                   "\"bfs_reach\":%d,\"bfs_down\":%d,\"bfs_up\":%d}\n",
                 _json_str(why).c_str(), you.num_turns,
                 _json_str(here.describe()).c_str(), you.experience_level,
-                you.hp, you.hp_max, turns_until_zot());
+                you.hp, you.hp_max, turns_until_zot(),
+                known, down, up, hatch, branch,
+                real_down, real_up, deep_water, lava,
+                runed, sealed, transporter, grate,
+                bfs_reach, bfs_down, bfs_up);
         fflush(f);
     }
     if (in_headless_mode())
