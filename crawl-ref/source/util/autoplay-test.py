@@ -1,26 +1,46 @@
 #!/usr/bin/env python3
-"""Fast smoke test for the native autoplayer.
+"""Fast smoke test / benchmark for the native autoplayer.
 
-Runs crawl under a pty with the autopilot driving a Minotaur Fighter (war axe),
-zero action delay, and a hard wall-clock timeout. The autopilot drives entirely
-through in-game APIs, so the harness feeds NO keystrokes; it only reads the
-progress log to report how deep the character got. Meant to finish in seconds.
+Runs a Minotaur Fighter (war axe) under the autopilot at full speed and reports
+how deep it got and how fast. Two big speed measures make iteration quick:
+
+  * Headless fast mode (CRAWL_AUTOPILOT_FAST=1): no rendering, no terminal
+    needed, so we run as a plain subprocess (no pty) and read the progress log.
+  * Prebuilt DB reuse: a fresh -dir would make crawl rebuild its whole sqlite
+    database via Lua at startup (~7s). The repo's saves/db + saves/des (built
+    once by `crawl --builddb`) are the canonical DB; we symlink those subdirs
+    into <rundir>/saves, cutting startup to ~0.3s.
 
 Usage: util/autoplay-test.py [seed] [timeout_seconds]
 """
-import os, sys, pty, time, select, signal, tempfile, shutil, re
+import os, sys, time, subprocess, tempfile, shutil, re
 
 seed = sys.argv[1] if len(sys.argv) > 1 else "1"
-timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
+timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 30.0
 
 here = os.path.dirname(os.path.abspath(__file__))
 src = os.path.dirname(here)
 crawl = os.path.join(src, "crawl")
+saves = os.path.join(src, "saves")
+
+def ensure_db():
+    """Build the sqlite DB once into the repo's saves/ (db/ + des/)."""
+    if os.path.isdir(os.path.join(saves, "db")) and os.path.isdir(os.path.join(saves, "des")):
+        return
+    subprocess.run([crawl, "--builddb"], cwd=src, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+ensure_db()
 rundir = tempfile.mkdtemp(prefix="crawl-ap-")
+os.makedirs(os.path.join(rundir, "saves"))
+for sub in ("db", "des"):
+    s = os.path.join(saves, sub)
+    if os.path.isdir(s):
+        os.symlink(s, os.path.join(rundir, "saves", sub))
 log = os.path.join(rundir, "ap.log")
 
 env = dict(os.environ)
-env["TERM"] = "xterm"
+env["CRAWL_AUTOPILOT_FAST"] = "1"
 env["CRAWL_AUTOPILOT_DELAY"] = "0"
 env["CRAWL_AUTOPILOT_LOG"] = log
 
@@ -28,55 +48,29 @@ args = [crawl, "-name", "autotest", "-species", "Mi", "-background", "Fi",
         "-extra-opt-first", "weapon=war axe", "-autoplay",
         "-seed", seed, "-dir", rundir + "/"]
 
-pid, fd = pty.fork()
-if pid == 0:
-    os.execve(crawl, args, env)
-    os._exit(127)
-
-start = time.time()
-buf = b""
+t0 = time.time()
+p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
-    while time.time() - start < timeout:
-        r, _, _ = select.select([fd], [], [], 0.2)
-        if fd in r:
-            try:
-                data = os.read(fd, 65536)
-            except OSError:
-                break
-            if not data:
-                break
-            buf += data
-        if b"You die" in buf or b"Goodbye" in buf:
-            time.sleep(0.3)
-            break
-finally:
-    try:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-    except OSError:
-        pass
+    p.wait(timeout=timeout)
+    ended = "exited (death/goal)"
+except subprocess.TimeoutExpired:
+    p.kill(); p.wait()
+    ended = "timeout"
+wall = time.time() - t0
 
-elapsed = time.time() - start
-lines = []
+places, last_turns = [], 0
 if os.path.exists(log):
-    with open(log) as f:
-        lines = [l.strip() for l in f if l.strip()]
+    for l in open(log):
+        m = re.search(r"turns=(\d+) place=(\S+)", l)
+        if m:
+            last_turns = int(m.group(1))
+            if not places or places[-1][1] != m.group(2):
+                places.append((int(m.group(1)), m.group(2)))
 
-print(f"=== autoplay seed={seed} elapsed={elapsed:.1f}s ===")
-if lines:
-    for l in lines:
-        print("  " + l)
-    print("REACHED: " + lines[-1])
-else:
-    print("  (no progress logged)")
-
-# Readable tail of the final screen for debugging.
-txt = buf.decode("latin1")
-txt = re.sub(r"\x1b\][^\x07]*\x07", "", txt)
-txt = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", txt)
-txt = re.sub(r"\x1b[()][AB0]", "", txt)
-txt = re.sub(r"[\x00-\x08\x0b-\x1f]", "", txt)
-clean = [l.rstrip() for l in txt.split("\n") if len(l.strip()) > 2]
-print("=== screen tail ===")
-print("\n".join(clean[-25:]))
+print(f"=== autoplay seed={seed} {ended} wall={wall:.2f}s "
+      f"turns={last_turns} ({last_turns/wall:.0f}/s) ===")
+for t, pl in places:
+    print(f"  t={t} {pl}")
+print("REACHED:", places[-1][1] if places else "(none)")
 shutil.rmtree(rundir, ignore_errors=True)

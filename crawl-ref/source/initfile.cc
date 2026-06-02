@@ -6134,7 +6134,14 @@ bool parse_args(int argc, char **argv, bool rc_only)
 
         case CLO_AUTOPLAY:
             if (!rc_only)
+            {
                 autopilot_set_active(true);
+                // Speed/test mode: run with no rendering at all (no terminal
+                // needed), for maximum throughput. Normal play omits this and
+                // renders as usual.
+                if (getenv("CRAWL_AUTOPILOT_FAST"))
+                    enter_headless_mode();
+            }
             break;
 
         case CLO_SPRINT_MAP:

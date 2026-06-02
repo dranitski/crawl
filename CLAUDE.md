@@ -35,14 +35,30 @@ Design doc: `docs/superpowers/specs/2026-06-02-c-auto-player-design.md`.
   max speed). Also sets engine travel/explore step delay.
 
 ## Test (fast iteration)
-- `util/autoplay-test.py [seed] [timeout_s]` — runs under a pty, delay 0, reads
-  the progress log, prints depth reached + screen tail. The autopilot drives via
-  APIs only; the harness feeds **no** keystrokes.
-- Progress log: set env `CRAWL_AUTOPILOT_LOG=/path`. Logs place changes plus a
-  throttled decision trace (`t=<turns> <place> hp cmd=<command_type int> explored`).
-- Speed: ~80 turns/s over a pty (rendering-bound). Reaching Lair takes a longer
-  background run, not 10s. `-headless` does NOT work for normal play (it requires
-  `-test`/`-script`/`-builddb`).
+- `util/autoplay-test.py [seed] [timeout_s]` — runs the autopilot at full speed
+  and prints depth reached + turns/s. A full short game runs in **~3–6s**.
+  The autopilot drives via APIs only; the harness feeds **no** keystrokes.
+- Progress log: env `CRAWL_AUTOPILOT_LOG=/path`. Logs place changes plus a
+  throttled decision trace and profiling counters (decide_cpu/path_cpu).
+
+## Performance (profiled with perf — paranoid must be ≤1)
+Two big wins; the autopilot's own logic is only ~9% of CPU (pathfinding ~3%).
+1. **Startup DB rebuild was the killer.** With a fresh `-dir`, crawl rebuilds
+   its whole sqlite DB by parsing every `.des` through Lua: **~7s**, which was
+   `dgn_load_des_file` ≈ 67% of a short run. The DB lives at `<dir>/saves/db`
+   and `<dir>/saves/des`. Reusing a prebuilt copy → **~0.3s startup**. The test
+   harness symlinks the repo's `saves/db` + `saves/des` into each run dir. A
+   real user's DB persists, so only their first-ever launch pays this.
+2. **Headless fast mode.** Env `CRAWL_AUTOPILOT_FAST=1` makes `-autoplay` enter
+   `enter_headless_mode()` at startup (no rendering, no terminal needed) — for
+   speed/testing. Normal play omits it and renders as usual. Rendering is NOT
+   the real bottleneck; earlier "render is slow" was pty backpressure in the
+   test harness, not real terminal cost.
+- After those, gameplay is ~500 turns/s, spread across engine travel-pathfinding
+  (~11%), LOS/vision (~9%), view/feature lookup (~10%) — no single hog. Further
+  speedups would mean changing engine internals (out of scope: autoplayer only).
+- To profile: `perf record -F1999 -o /tmp/c.perf -- <crawl ... -autoplay>` then
+  `perf report -i /tmp/c.perf --stdio`. Needs `sudo sysctl kernel.perf_event_paranoid=1`.
 
 ## Architecture
 - `autopilot.cc` / `autopilot.h`: self-contained brain. `autopilot_next_command()`

@@ -23,6 +23,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 
 #include "act-iter.h"
 #include "cio.h"
@@ -47,12 +48,12 @@
 
 static bool s_active = false;
 
-// Per-level exploration bookkeeping: once autoexplore stops making progress on
-// a level we consider it explored and switch to descending.
-static command_type s_last_cmd = CMD_NO_CMD;
-static int s_last_turns = -1;
-static bool s_explore_done = false;
-static level_id s_explore_done_level;
+// --- profiling counters (gated by CRAWL_AUTOPILOT_LOG) ---
+static double s_decide_cpu = 0;  // CPU seconds inside autopilot_next_command
+static double s_path_cpu = 0;    // CPU seconds inside travel_pathfind helpers
+static long s_decide_calls = 0;
+static long s_path_calls = 0;
+static inline double _cpu() { return (double) clock() / CLOCKS_PER_SEC; }
 
 bool autopilot_active() { return s_active; }
 
@@ -82,8 +83,10 @@ static void _log_progress()
     last_place = place;
     if (FILE *f = fopen(path, "a"))
     {
-        fprintf(f, "turns=%d place=%s hp=%d/%d\n",
-                you.num_turns, place.c_str(), you.hp, you.hp_max);
+        fprintf(f, "turns=%d place=%s hp=%d/%d decide_cpu=%.2f path_cpu=%.2f "
+                   "calls=%ld pathcalls=%ld\n",
+                you.num_turns, place.c_str(), you.hp, you.hp_max,
+                s_decide_cpu, s_path_cpu, s_decide_calls, s_path_calls);
         fclose(f);
     }
 }
@@ -193,10 +196,13 @@ static command_type _step_toward(const coord_def &target)
         return direction_to_command(d.x, d.y);
     }
 
+    const double t0 = _cpu();
     travel_pathfind tp;
     tp.set_src_dst(you.pos(), target);
     tp.set_ignore_danger();
     const coord_def next = tp.pathfind(RMODE_TRAVEL);
+    s_path_cpu += _cpu() - t0;
+    ++s_path_calls;
     if (next.origin() || next == you.pos())
         return CMD_NO_CMD;
 
@@ -246,18 +252,33 @@ static command_type _policy_combat()
     if (!m)
         return CMD_NO_CMD;
 
-    const command_type c = _step_toward(m->pos());
-    if (c == CMD_NO_CMD)
-    {
-        // Unreachable hostile (across lava, behind a wall): do not engage and
-        // do not block. Leaving s_explore_done untouched lets exploration
-        // finish and descent proceed past it.
-        return CMD_NO_CMD;
-    }
+    // Unreachable hostile (across lava, behind a wall): _step_toward returns
+    // CMD_NO_CMD; ignore it so it cannot block exploration or descent.
+    return _step_toward(m->pos());
+}
 
-    // Engaging a reachable hostile may move us and reveal new terrain.
-    s_explore_done = false;
-    return c;
+// Nearest reachable unexplored frontier square, or origin if the reachable part
+// of the level is fully explored. Mirrors the engine's autoexplore floodfill
+// but never refuses because a monster happens to be in view.
+static coord_def _explore_target()
+{
+    const double t0 = _cpu();
+    travel_pathfind tp;
+    tp.set_floodseed(you.pos(), true);
+    const coord_def whereto = tp.pathfind(RMODE_EXPLORE);
+    s_path_cpu += _cpu() - t0;
+    ++s_path_calls;
+    if (whereto.origin() || whereto == you.pos())
+        return coord_def();
+    return whereto;
+}
+
+static command_type _policy_explore()
+{
+    const coord_def target = _explore_target();
+    if (target.origin())
+        return CMD_NO_CMD;
+    return _travel_to(target);
 }
 
 static command_type _policy_descend()
@@ -284,7 +305,18 @@ static command_type _policy_descend()
 // Dispatcher
 // ----------------------------------------------------------------------------
 
+static command_type _decide();
+
 command_type autopilot_next_command()
+{
+    const double t0 = _cpu();
+    ++s_decide_calls;
+    const command_type r = _decide();
+    s_decide_cpu += _cpu() - t0;
+    return r;
+}
+
+static command_type _decide()
 {
     // Never block on a --more-- prompt while driving unattended. This engine
     // flag gates every more prompt (see message.cc more_enabled()); set it each
@@ -300,6 +332,10 @@ command_type autopilot_next_command()
         Options.travel_delay = _delay_ms();
         Options.explore_delay = _delay_ms();
         Options.rest_delay = _delay_ms();
+        // Speed/test mode: disable console rendering entirely. Normal watchable
+        // play leaves this unset so rendering works as usual.
+        if (getenv("CRAWL_AUTOPILOT_FAST") && !in_headless_mode())
+            enter_headless_mode();
     }
 
     _log_progress();
@@ -315,23 +351,14 @@ command_type autopilot_next_command()
         return CMD_NEXT_CMD;
     }
 
-    // If the previous autoexplore made no progress, the level is explored.
-    if (s_last_cmd == CMD_EXPLORE && you.num_turns == s_last_turns)
-    {
-        s_explore_done = true;
-        s_explore_done_level = here;
-    }
-    if (!(s_explore_done_level == here))
-        s_explore_done = false;
-
     command_type result;
     command_type c;
     if ((c = _policy_survival()) != CMD_NO_CMD)
         result = c;
     else if ((c = _policy_combat()) != CMD_NO_CMD)
         result = c;
-    else if (!s_explore_done)
-        result = CMD_EXPLORE;
+    else if ((c = _policy_explore()) != CMD_NO_CMD)
+        result = c;
     else if ((c = _policy_descend()) != CMD_NO_CMD)
         result = c;
     else
@@ -348,15 +375,13 @@ command_type autopilot_next_command()
             last_logged_turn = you.num_turns;
             if (FILE *f = fopen(dbg, "a"))
             {
-                fprintf(f, "  t=%d %s hp=%d/%d cmd=%d explored=%d\n",
+                fprintf(f, "  t=%d %s hp=%d/%d cmd=%d\n",
                         you.num_turns, here.describe().c_str(),
-                        you.hp, you.hp_max, (int) result, s_explore_done);
+                        you.hp, you.hp_max, (int) result);
                 fclose(f);
             }
         }
     }
 
-    s_last_cmd = result;
-    s_last_turns = you.num_turns;
     return result;
 }

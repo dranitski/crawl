@@ -3,6 +3,7 @@
 #include "player-stats.h"
 
 #include "artefact.h"
+#include "autopilot.h"
 #include "clua.h"
 #include "delay.h"
 #include "duration-type.h"
@@ -97,6 +98,15 @@ bool attribute_increase()
         ? "Increase (S)trength, (I)ntelligence, or (D)exterity? "
         : "Increase (s)trength, (i)ntelligence, or (d)exterity? ");
     mouse_control mc(MOUSE_MODE_PROMPT);
+
+    // Under the auto-player, resolve the choice via the API rather than
+    // blocking on input. Strength suits the melee build we drive.
+    if (autopilot_active())
+    {
+        for (int i = 0; i < statgain; i++)
+            modify_stat(STAT_STR, 1, false);
+        return true;
+    }
 
     bool tried_lua = false;
     int keyin;
