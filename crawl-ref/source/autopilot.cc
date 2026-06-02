@@ -473,6 +473,14 @@ static command_type _policy_god()
 // runs; this is the single biggest lever found in the death telemetry.
 static command_type _policy_survival()
 {
+    // Cure serious poison before it ticks us to death -- this can happen from a
+    // high HP bar (killer bees, adders), so it is checked before the HP gate.
+    // poison_survival() is the HP we'd be left with after all queued poison.
+    if (get_player_poisoning() > 0 && poison_survival() <= you.hp_max / 3)
+        if (item_def *p = _find_potion(POT_CURING))
+            if (drink(p))
+                return CMD_NEXT_CMD;
+
     const bool hurt = you.hp * 100 < you.hp_max * 40;
     const bool crit = you.hp * 100 < you.hp_max * 30;
     if (!hurt)

@@ -94,30 +94,35 @@ The autopilot's own logic is only ~9% of CPU (pathfinding ~3%). Two big wins:
 `autopilot.cc` / `autopilot.h` is a self-contained brain. `autopilot_next_command()`
 runs a fixed **priority of policies**; each returns a `command_type`, `CMD_NO_CMD`
 to pass to the next, or `CMD_NEXT_CMD` if it performed a direct API action. Order:
-1. **survival** — layered emergency: known heal/curing potion (<40%) → known
-   teleport scroll (<30% + threat) → last-ditch quaff-ID an unidentified potion.
-2. **unstick (watchdog)** — only when stuck/doomed (see below): reroute off-level
-   via stairs/explore, else terminate the run cleanly.
-3. **retreat / disengage** — flee a *serious* threat (≥2 adjacent, or ranged/caster,
-   or nasty) to the stairs at <`AP_DISENGAGE_PCT`% (default 45), or any reachable
-   threat <30%. Reads teleport if known; else takes stairs (down resets the pack
-   AND progresses).
-4. **buff** — at ≥60% HP facing a pack (≥`AP_BUFF_PACK` within 2) or a tough/nasty
-   adjacent: drink Berserk (nasty) / Might / Haste.
-5. **combat** — attack the best reachable hostile: ranged/casters first
-   (`AP_FOCUS_RANGED`), then by threat, then proximity. Greedy step falls back when
-   the pathfinder can't route onto the monster's (occupied) tile; avoids illegal
-   diagonal squeezes.
-6. **gear** — when safe, equip armour into empty light aux slots (cloak/gloves/
-   boots/offhand). *(Body-armour/weapon/jewellery upgrades = TODO, high priority.)*
-7. **rest** — rest mid-level only when hurt (<50%); top off to full only on a stair
+1. **survival** — cure lethal poison (poison_survival ≤ mhp/3) → known heal/curing
+   (<40%) → Trog's Hand regen → known teleport (<30%) → last-ditch quaff-ID a potion.
+2. **unstick (watchdog)** — only when stuck/doomed (below): reroute off-level via
+   stairs/explore, else terminate the run cleanly.
+3. **retreat / disengage** — flee a *serious* threat (≥2 adjacent / ranged / nasty)
+   at <`AP_DISENGAGE_PCT`% (45), or any threat <30% — but only when escape is viable
+   (have teleport, or threat not yet adjacent, since same-speed monsters follow
+   through stairs); else fight. Flees *up* to a cleared level to rest and retry.
+4. **position** — when ≥2 hostiles within 2 tiles and we're in the open (and not
+   surrounded/critical), back into a corridor/corner (lower open-neighbour count,
+   never toward the pack) so fewer monsters hit us at once.
+5. **buff** — at ≥60% HP vs a pack (≥`AP_BUFF_PACK` within 2) or tough/nasty adjacent:
+   Trog's Berserk (free) → Berserk/Might/Haste potion.
+6. **combat** — attack the best reachable hostile: ranged/casters first
+   (`AP_FOCUS_RANGED`), then threat, then proximity; greedy step + no diagonal squeeze.
+7. **gear** — when safe: upgrade body armour (highest known AC) and weapon (best
+   1-handed axe, keeps a shield), then fill empty aux slots. Compares known
+   enchantments only.
+8. **god** — join Trog/Okawaru on a reached altar, else a one-time Temple detour
+   (enter, join, leave via the branch exit). Then abilities are used in survival/buff.
+9. **rest** — rest mid-level only when hurt (<50%); top off to full only on a stair
    right before descending (resting after every scratch wasted ~45% of turns).
-8. **explore** — `travel_pathfind` floodfill frontier; autotravel when safe, single-
-   step when a hostile is in view; autopickup fires each step (incl. the rune).
-9. **descend / navigate toward the rune** — Dungeon → Lair entrance → a Lair
-   sub-branch (Swamp/Snake/Shoals/Spider, entered once XL ≥ `AP_BRANCH_XL`=11) →
-   its bottom, where explore+autopickup grabs the rune. Takes a branch transition
-   it's standing on; else travels to the priority objective; else nearest down stair.
+10. **explore** — `travel_pathfind` floodfill frontier; autotravel when safe, single-
+    step when a hostile is in view; autopickup fires each step (incl. the rune).
+11. **descend / navigate toward the rune** — Dungeon → Lair entrance → a Lair
+    sub-branch (Swamp/Snake/Shoals/Spider, entered once XL ≥ `AP_BRANCH_XL`=11) →
+    its bottom, where explore+autopickup grabs the rune. Stone stairs only (no
+    level-skipping hatches). *(Cross-level routing back to a passed sub-branch
+    entrance still TODO — needs reliable interlevel travel.)*
 
 **Anti-stuck watchdog** (in `_decide`, guarantees no run ever loops/hangs):
 - `stuck` = confined to ~4 tiles AND no XP for `AP_STUCK_TURNS` (500), OR a
@@ -150,11 +155,24 @@ expanded autopickup (armour/weapons/jewellery/runes).
 
 ## Status (2026-06-03)
 - **No run ever hangs/loops** — every run ends in death/trapped/rune within seconds.
-- **Fixed seeds 1–5 baseline:** die D:1–D:6, **0 runes**. seed5 best (D:6 xl8).
-  seed3 trapped on D:1 (water-locked spawn — genuinely unwinnable). Far from a rune.
-- Dominant death causes (forensics): attrition (packs: gnolls/orcs), underleveled,
-  bursts (orc priest smiting, Ijyb bolt, orc wizard).
-- **Next levers toward a rune** = the roadmap below; start with gear + god + tactics.
+- **Fixed seeds 1–5 progress (0 runes yet; rune is very deep = a Lair sub-branch):**
+  after gear + Trog + tactics: seed2 **D:9/xl10** (joins Trog via the Temple, near
+  the Lair entrance), seed1 **D:8/xl9**, seed5 **D:6/xl8**, seed4 ~D:3–5, seed3
+  trapped D:1 (water-locked spawn — genuinely unwinnable). Baseline was D:1–D:6.
+- **Systems built this session** (all in `autopilot.cc`): structured telemetry +
+  analyzers; consumable emergency/buff ladder; gear upgrades (body armour + 1-h
+  axe); **Trog worship via a one-time Temple detour** + Berserk/Trog's Hand;
+  corridor positioning (back into a choke vs packs); flee only when escape is
+  viable (don't oscillate vs adjacent same-speed monsters); descend via stone
+  stairs only (no level-skipping hatches); cure lethal poison; bulletproof
+  anti-stuck watchdog.
+- **Recurring death causes now**: Lair-tier packs (yaks, gnoll-bouda packs),
+  poison (killer bees), unique smiters (Jeremiah), and dying before reaching the
+  Temple/Trog (seeds 4/5 around D:3–5).
+- **Next levers toward a rune**: reliable interlevel navigation (return to passed
+  sub-branch entrances; branch-switch to easiest next level; shaft recovery by
+  grinding skipped levels), skill focus, shopping, jewellery/rPois gear, and
+  surviving the Lair → sub-branch dive. See roadmap below.
 
 ## Roadmap / ideas (from the user — implement incrementally, commit each)
 Gameplay:
