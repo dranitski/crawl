@@ -258,6 +258,17 @@ expanded autopickup (armour/weapons/jewellery/runes).
   "don't-chase-far-tough-pack" guard (combat→explore, but explore walks the same way into the nest
   — net byte-identical). Both confirm the nest blocks the only unexplored frontier; tactics can't
   route around it from where the bot stands.
+- **PORTAL VAULTS implemented but OPT-IN (`AP_PORTAL`, default OFF) — regresses seed 30 for now.**
+  Morgue winners clear Sewer/Ossuary/etc. for XP+loot; seed 30 has an **Ossuary on D:4** it walked
+  past. New `_policy_portal` (between explore and descend): detour into a known XP portal entrance
+  (Sewer/Ossuary/Bailey/Gauntlet/IceCave/Volcano/Necropolis) when safe+healthy, clear it with the
+  normal explore/combat/autopickup, then leave via the exit; `s_portals_done` stops re-entry.
+  **It works** (enters the Ossuary, levels xl5→7, lifts piety 34→48 = nearly Trog's Hand). BUT on
+  seed 30 it nets WORSE: ~1660 turns inside for ~2 XL it'd get anyway, it does NOT route to the
+  loot chamber (resources stay heal=cure=tele=0), and the RNG fork lands a **Menkaure** (smiting
+  unique) death at **D:6** — shallower than the D:7 reached without it. To make it net-positive:
+  (a) route to + grab the loot chamber (the real prize), (b) anti-smiter tactics for Menkaure. Left
+  off by default; flip `AP_PORTAL=1` to resume tuning it. New env knobs: `AP_NO_LURE`, `AP_PORTAL`.
 
 ## Status (2026-06-03 NIGHT-4) — GAMEPLAY-COVERAGE pass (user: "everywhere, no silly guards, only seed 30")
 - **User redirective (BOLDED at top): the ONLY goal is seed 30 → runes; seeds 1-5 & byte-

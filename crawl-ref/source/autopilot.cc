@@ -2552,6 +2552,98 @@ static coord_def _nearest_down_avoiding()
     return best.origin() ? any_best : best;
 }
 
+// --- portal vaults (Sewer/Ossuary/Bailey/...) --------------------------------
+// XP + a guaranteed loot chamber. The MiFi winning morgues cleared Sewer/Ossuary/
+// Gauntlet/Necropolis BEFORE diving -- exactly the levels + consumables seed 30
+// lacks (it reaches D:7 at xl8 with heal=cure=tele=0 and dies to packs). seed 30
+// has an Ossuary on D:4 it walked straight past. We detour into known XP portals
+// when safe, clear them with the normal explore/combat/autopickup, then leave.
+static bool _is_xp_portal_entry(dungeon_feature_type f)
+{
+    // Skip Trove (costs gold), Labyrinth/Wizlab (hazardous), Bazaar (a shop,
+    // handled elsewhere): take the straight XP/loot vaults a melee MiFi can clear.
+    return f == DNGN_ENTER_SEWER || f == DNGN_ENTER_OSSUARY
+        || f == DNGN_ENTER_BAILEY || f == DNGN_ENTER_GAUNTLET
+        || f == DNGN_ENTER_ICE_CAVE || f == DNGN_ENTER_VOLCANO
+        || f == DNGN_ENTER_NECROPOLIS;
+}
+
+static bool _in_portal_branch()
+{
+    switch (level_id::current().branch)
+    {
+    case BRANCH_SEWER: case BRANCH_OSSUARY: case BRANCH_BAILEY:
+    case BRANCH_GAUNTLET: case BRANCH_ICE_CAVE: case BRANCH_VOLCANO:
+    case BRANCH_NECROPOLIS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Portal entrances we've already taken, so we don't re-enter after leaving.
+static set<level_pos> s_portals_done;
+
+static command_type _policy_portal()
+{
+    // OPT-IN (AP_PORTAL): the capability is correct and morgue-endorsed, but on
+    // seed 30 it currently REGRESSES depth -- entering the D:4 Ossuary levels
+    // xl5->7 and lifts piety 34->48 (near Trog's Hand), yet the bot doesn't route
+    // to the loot chamber (resources stay heal=cure=tele=0) and the RNG fork lands
+    // it in a Menkaure (smiting unique) death at D:6, SHALLOWER than the D:7 it
+    // reaches without the detour. Needs loot-chamber routing + anti-smiter to be
+    // net-positive; left off by default until then.
+    if (!getenv("AP_PORTAL"))
+        return CMD_NO_CMD;
+    const dungeon_feature_type hf = env.grid(you.pos());
+
+    // Inside a portal vault: explore/combat (above this policy) clear and loot it;
+    // once it runs dry (the level is marked cleared), leave via the portal exit.
+    if (_in_portal_branch())
+    {
+        if (!s_cleared_levels.count(level_id::current()))
+            return CMD_NO_CMD;                   // still clearing/looting
+        auto is_exit = [](dungeon_feature_type f)
+                       { return feat_is_portal_exit(f) || feat_is_branch_exit(f); };
+        if (is_exit(hf))
+            return CMD_GO_UPSTAIRS;
+        const coord_def ex = _nearest_feat(is_exit);
+        if (!ex.origin())
+            return _travel_to(ex);
+        return CMD_NO_CMD;
+    }
+
+    // In the Dungeon, after the level is explored: detour into a known, not-yet-
+    // taken XP portal before descending deeper. Only when safe and healthy (a
+    // portal is a one-way commit until cleared).
+    if (level_id::current().branch != BRANCH_DUNGEON)
+        return CMD_NO_CMD;
+    if (_nearest_hostile() || you.hp * 100 < you.hp_max * 80)
+        return CMD_NO_CMD;
+
+    const level_id cur = level_id::current();
+    if (_is_xp_portal_entry(hf) && !s_portals_done.count(level_pos(cur, you.pos())))
+    {
+        s_portals_done.insert(level_pos(cur, you.pos()));
+        return CMD_GO_DOWNSTAIRS;                // '>' enters the portal
+    }
+    coord_def best; int bd = INT_MAX;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        if (!env.map_knowledge(*ri).known()
+            || !_is_xp_portal_entry(env.map_knowledge(*ri).feat())
+            || s_portals_done.count(level_pos(cur, *ri)))
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), *ri);
+        if (d < bd) { bd = d; best = *ri; }
+    }
+    if (!best.origin())
+        return _travel_to(best);
+    return CMD_NO_CMD;
+}
+
 static command_type _policy_descend()
 {
     const branch_type br = level_id::current().branch;
@@ -3732,6 +3824,8 @@ static command_type _decide()
         result = c, pol = "explore";
     else if ((c = _policy_shop_return()) != CMD_NO_CMD)
         result = c, pol = "shop_return";   // current level cleared: revisit a shop
+    else if ((c = _policy_portal()) != CMD_NO_CMD)
+        result = c, pol = "portal";        // detour into / clear / leave an XP portal
     else if ((c = _policy_descend()) != CMD_NO_CMD)
         result = c, pol = "descend";
     else
