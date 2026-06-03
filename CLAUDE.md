@@ -118,11 +118,25 @@ The autopilot's own logic is only ~9% of CPU (pathfinding ~3%). Two big wins:
    `enter_headless_mode()` at startup (no rendering, no terminal needed) — for
    speed/testing only; normal play renders as usual. Rendering is NOT the real
    bottleneck; the earlier "render is slow" was pty backpressure in the harness.
-- After those, gameplay is ~500 turns/s, spread across engine travel-pathfinding
-  (~11%), LOS (~9%), view/feature lookup (~10%) — no single hog. Going faster
-  would mean editing engine internals (out of scope: autopilot logic only).
+3. **Skip per-step view draw + faster save compression (2026-06-03, ~22% faster run).**
+   In headless fast mode the autopilot sets travel/explore/rest delays to **-1** so the
+   run loop's `run_dont_draw` SKIPS `viewwindow` during autotravel/rest (most turns) --
+   re-profiling confirms NO view/show/render functions remain in the hot path, so
+   "rendering clutters CPU in fast mode" is fixed. `package.cc` save/level compression
+   is `Z_BEST_SPEED` (1) not default (6). A full 0->Swamp:1 run: **~13.7s -> ~10.7s**,
+   behaviour-IDENTICAL. **Normal watchable play is untouched** (delay>=0 → renders); run
+   it with rendering + a step delay via `CRAWL_AUTOPILOT_DELAY=<ms>` and NO
+   `CRAWL_AUTOPILOT_FAST`.
+- After all that, the run is engine-bound and SPREAD (post-no-draw profile): travel
+  pathfinding `path_flood`+`is_travelsafe` ~9%, LOS `cell_see_cell`/vision ~7%,
+  pathfinding's per-cell map/trap checks ~6%. No single hog → a true 2x needs engine
+  internals (out of scope). **Build:** already `-O2` + auto-selected `-fuse-ld=gold`;
+  the link (~2.4s) halves with **mold** and the Makefile now prefers it — `apt install
+  mold`. Optional: a faster malloc for the allocation-heavy engine — `apt install
+  libtcmalloc-minimal4` then run with `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4`.
+  `ccache` helps full rebuilds but NOT the autopilot.cc-edit loop (that file changes).
 - Profile: `perf record -F1999 -o /tmp/c.perf -- env CRAWL_AUTOPILOT_FAST=1 ./crawl … -autopilot`
-  then `perf report -i /tmp/c.perf --stdio` (and `-g graph,…,caller` for callers).
+  then `perf report -i /tmp/c.perf --stdio --no-children` (self-time) / `-g caller`.
 
 ## Architecture
 `autopilot.cc` / `autopilot.h` is a self-contained brain. `autopilot_next_command()`
