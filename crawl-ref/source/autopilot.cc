@@ -1401,6 +1401,150 @@ static int _shop_value(const item_def &it)
 
 // Buy useful gear and -- crucially -- escape/heal consumables from a shop on the
 // current level. We stand *adjacent* to the entrance and purchase via the API;
+// How much an in-shop item is worth as an ESCAPE for the Lair surround. A BOUGHT
+// scroll is already IDENTIFIED, so it sidesteps seed 30's read-ID/immolation trap.
+// Fear is best (the whole herd flees, instantly); teleport/blink also break a surround.
+static int _escape_value(const item_def &it)
+{
+    if (it.base_type != OBJ_SCROLLS)
+        return 0;
+    switch (it.sub_type)
+    {
+    case SCR_FEAR:          return 100;
+    case SCR_TELEPORTATION: return 90;
+    case SCR_BLINKING:      return 70;
+    default:                return 0;
+    }
+}
+
+// On the current level, find a known shop selling an AFFORDABLE escape scroll.
+static bool _find_escape_shop(coord_def &shop_pos, int &item_idx)
+{
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        if (!env.map_knowledge(*ri).known()
+            || env.map_knowledge(*ri).feat() != DNGN_ENTER_SHOP)
+        {
+            continue;
+        }
+        shop_struct *shop = shop_at(*ri);
+        if (!shop)
+            continue;
+        for (int i = 0; i < (int) shop->stock.size(); ++i)
+        {
+            if (_escape_value(shop->stock[i]) > 0
+                && item_price(shop->stock[i], *shop) <= you.gold)
+            {
+                shop_pos = *ri;
+                item_idx = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Remembered escape-selling shop (across levels). s_esc_pos = a walkable tile
+// ADJACENT to the shop (interlevel travel needs a valid in-bounds position; a
+// level-only target silently fails, and travelling ONTO the shop opens its menu).
+static level_id s_esc_lev;
+static coord_def s_esc_pos;
+static int s_esc_price = 99999;
+
+// Return to a known shop to BUY an identified escape (fear/teleport/blink) before
+// diving into the Lair -- the deployable answer to the Lair surround that seed 30's
+// own (unidentified, immolation-diluted) scrolls can't provide. seed 30's D:2 shop
+// sells fear@28 + teleport@28 but it had only 24g there; it reaches 82g by D:4.
+// The user's "travel back to a shop if worth it; buy consumables" rule.
+static command_type _policy_buy_escape()
+{
+    // OFF by default (env-gated): the interlevel return-to-shop + buy chain still
+    // loops (autopilot_buy doesn't complete on arrival -> oscillates -> bezotted at
+    // D:2/D:3). Preserved for debugging the breakthrough path (buyable IDENTIFIED
+    // fear/teleport at seed 30's D:2 shop @28g). TODO: fix autopilot_buy completion,
+    // then wire fear-usage in the Lair surround.
+    if (!getenv("AP_BUY_ESCAPE"))
+        return CMD_NO_CMD;
+    if (_nearest_hostile())
+        return CMD_NO_CMD;
+    // Remember the cheapest escape shop seen anywhere, even if we can't yet afford
+    // it, so we can come back when we have the gold. Re-scan each call (cheap feat
+    // check) -- a once-per-level gate missed the shop, which becomes KNOWN only
+    // after we've explored over to it (not at level arrival).
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        if (!env.map_knowledge(*ri).known()
+            || env.map_knowledge(*ri).feat() != DNGN_ENTER_SHOP)
+        {
+            continue;
+        }
+        shop_struct *shop = shop_at(*ri);
+        if (!shop)
+            continue;
+        for (const item_def &it : shop->stock)
+        {
+            const int pr = item_price(it, *shop);
+            if (_escape_value(it) > 0 && pr < s_esc_price)
+            {
+                // Record a walkable tile adjacent to the shop as the travel target.
+                coord_def adj;
+                for (adjacent_iterator ai(*ri); ai; ++ai)
+                {
+                    if (in_bounds(*ai) && !cell_is_solid(*ai)
+                        && you.can_pass_through_feat(env.grid(*ai)))
+                    {
+                        adj = *ai;
+                        break;
+                    }
+                }
+                if (adj.origin())
+                    continue;              // no reachable adjacent tile; skip
+                s_esc_lev = level_id::current();
+                s_esc_pos = adj;
+                s_esc_price = pr;
+            }
+        }
+    }
+    if (_find_scroll(SCR_TELEPORTATION) || _find_scroll(SCR_FEAR)
+        || _find_scroll(SCR_BLINKING))
+    {
+        return CMD_NO_CMD;                 // already own an escape
+    }
+    if (!s_esc_lev.is_valid() || you.gold < s_esc_price)
+        return CMD_NO_CMD;                 // none known / can't afford yet
+    if (level_id::current() == s_esc_lev)
+    {
+        coord_def sp; int idx;
+        if (!_find_escape_shop(sp, idx))
+            return CMD_NO_CMD;
+        if (grid_distance(you.pos(), sp) > 1)
+        {
+            coord_def goal; int bd = INT_MAX;
+            for (adjacent_iterator ai(sp); ai; ++ai)
+            {
+                if (!in_bounds(*ai) || cell_is_solid(*ai)
+                    || !you.can_pass_through_feat(env.grid(*ai)))
+                {
+                    continue;
+                }
+                const int d = grid_distance(you.pos(), *ai);
+                if (d < bd) { bd = d; goal = *ai; }
+            }
+            if (!goal.origin())
+                return _travel_to(goal);
+            return CMD_NO_CMD;
+        }
+        if (autopilot_buy(*shop_at(sp), level_pos(level_id::current(), sp), idx))
+            return CMD_NEXT_CMD;
+        return CMD_NO_CMD;
+    }
+    // Escape shop is on another level -> interlevel-travel back to a tile adjacent
+    // to it (a valid in-bounds position, NOT a level-only target which silently
+    // fails and would loop us up/down forever -- that bezotted seed 30 at D:3).
+    start_translevel_travel(level_pos(s_esc_lev, s_esc_pos));
+    return you.running ? CMD_NEXT_CMD : CMD_NO_CMD;
+}
+
 // stepping onto the entrance would open the interactive (blocking) shop menu.
 static command_type _policy_shop()
 {
@@ -1939,6 +2083,7 @@ static string _hp_window_json()
 static void _emit_connectivity(FILE *f)
 {
     int real_down = 0, real_up = 0, real_branch = 0, deep_water = 0, lava = 0;
+    int shops = 0, orc = 0;
     for (rectangle_iterator ri(1); ri; ++ri)
     {
         const dungeon_feature_type rf = env.grid(*ri);
@@ -1948,6 +2093,8 @@ static void _emit_connectivity(FILE *f)
         if (_is_subbranch_entry(rf)) ++real_branch;
         if (rf == DNGN_DEEP_WATER) ++deep_water;
         if (rf == DNGN_LAVA) ++lava;
+        if (rf == DNGN_ENTER_SHOP) ++shops;
+        if (rf == DNGN_ENTER_ORC) ++orc;
     }
     int bfs_reach = 0, bfs_down = 0, bfs_up = 0, bfs_branch = 0;
     set<coord_def> seen;
@@ -1974,10 +2121,12 @@ static void _emit_connectivity(FILE *f)
             q.push_back(n);
         }
     }
-    fprintf(f, "{\"k\":\"conn\",\"turn\":%d,\"place\":%s,\"real_down\":%d,"
+    fprintf(f, "{\"k\":\"conn\",\"turn\":%d,\"place\":%s,\"gold\":%d,\"shops\":%d,"
+               "\"orc\":%d,\"real_down\":%d,"
                "\"real_up\":%d,\"real_branch\":%d,\"deep_water\":%d,\"lava\":%d,"
                "\"bfs_reach\":%d,\"bfs_down\":%d,\"bfs_up\":%d,\"bfs_branch\":%d}\n",
             you.num_turns, _json_str(level_id::current().describe()).c_str(),
+            you.gold, shops, orc,
             real_down, real_up, real_branch, deep_water, lava,
             bfs_reach, bfs_down, bfs_up, bfs_branch);
     fflush(f);
@@ -2007,20 +2156,57 @@ static void _emit_consumables(FILE *f)
     fflush(f);
 }
 
+// Investigative shop-stock dump: for each KNOWN shop on the level, log its stock
+// with prices (true identities). Shows whether a teleport/heal scroll is BUYABLE --
+// a bought escape is already IDENTIFIED, so it sidesteps the read-ID/immolation trap.
+static void _emit_shops(FILE *f)
+{
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        if (!env.map_knowledge(*ri).known()
+            || env.map_knowledge(*ri).feat() != DNGN_ENTER_SHOP)
+        {
+            continue;
+        }
+        shop_struct *shop = shop_at(*ri);
+        if (!shop)
+            continue;
+        string st;
+        for (const item_def &it : shop->stock)
+        {
+            if (!st.empty())
+                st += " ; ";
+            st += it.name(DESC_PLAIN, false, true)
+                  + make_stringf(" (%d)", item_price(it, *shop));
+        }
+        fprintf(f, "{\"k\":\"shop\",\"turn\":%d,\"place\":%s,\"gold\":%d,\"stock\":%s}\n",
+                you.num_turns, _json_str(level_id::current().describe()).c_str(),
+                you.gold, _json_str(st).c_str());
+    }
+    fflush(f);
+}
+
 static void _telemetry_tick(command_type chosen, const char *policy)
 {
     FILE *f = _telem_file();
     if (!f)
         return;
 
-    // One connectivity + consumables dump per level (investigation: are this level's
-    // stairs reachable, and does the bot own a teleport/escape?).
+    // One connectivity + consumables + shop dump per level (investigation), plus a
+    // periodic shop re-dump (shops become KNOWN during exploration, after arrival).
     static level_id s_conn_level;
+    static int s_shop_turn = -9999;
     if (level_id::current() != s_conn_level)
     {
         s_conn_level = level_id::current();
         _emit_connectivity(f);
         _emit_consumables(f);
+        _emit_shops(f);
+    }
+    if (you.num_turns - s_shop_turn >= 100)
+    {
+        s_shop_turn = you.num_turns;
+        _emit_shops(f);
     }
 
     const int turn = you.num_turns;
@@ -2444,6 +2630,8 @@ static command_type _decide()
         result = c, pol = "god";
     else if ((c = _policy_rest()) != CMD_NO_CMD)
         result = c, pol = "rest";
+    else if ((c = _policy_buy_escape()) != CMD_NO_CMD)  // env-gated (AP_BUY_ESCAPE)
+        result = c, pol = "buy_escape";
     else if ((c = _policy_seek_lair()) != CMD_NO_CMD)
         result = c, pol = "seek_lair";
     else if ((c = _policy_stair_sweep()) != CMD_NO_CMD)
