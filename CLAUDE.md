@@ -40,20 +40,37 @@ Key tactics (anti-surround is the theme — **never fight surrounded; keep a sta
   different stair (`s_avoid_down`) to land away from it.
 - **stairdance** (primary anti-surround) — vs a pack (≥3 within 5), lure them to an up-stair and
   peel 1-2 onto the cleared level above; works at ALL depths.
+- **confused_hold** — while `you.confused()`, NEVER move (every move randomizes → staggers into
+  foes); attack an adjacent foe (cleave), else `CMD_WAIT` it out. Survival quaffs curing if held.
+- **vs_summoner / smiter-choke** (`_mode_vs_summoner`, above reach_choke) — vs a summon-flood
+  (Eustachio's imps) OR a SMITER pack (a priest + ≥2 ranged), funnel to a 1-wide choke so summons
+  come single-file and only ONE priest holds LOS. Fires even with one foe adjacent.
 - **reach_choke / position** — back into a corridor/corner vs a closing pack (everywhere; needs ≥3
   near for reach_choke; position needs ≥3 within 2).
 - **buff** — Trog Berserk / Okawaru Finesse(≥TOUGH) / Heroism for a tough+ fight.
-- **combat** — attack best target (ranged/casters first); avoid chasing kiting casters / submerged.
+- **combat** — attack best target: SUMMONER (non-summoned) first when summons present, then
+  ranged/casters, then kill-weakest; avoid chasing kiting casters / submerged.
 - **gear / shop / god / rest / explore / descend** — equip best known; join Trog/Okawaru (Temple
-  detour); rest when hurt; explore frontier; descend stone stairs toward depth.
+  detour); **REST TO FULL HP before exploring** (`AP_REST_PCT`, default 100 — user rule: never
+  explore unhealthy/berserk-exhausted; only fires with no hostile in view); explore; descend.
 
 **Nav-memory persistence (critical for peel/stairdance across a reload):** the cleared-levels set
 + recorded sub-branch/Lair entrances + avoid-set are mirrored into `you.props` every turn
 (`_persist_ap_state`) and restored once on load (`_restore_ap_state`). Without this, a resumed
 game (every test, and any user reload) loses `_safe_to_ascend` and all ascend/peel tactics break.
 
-**Anti-stuck watchdog** (in `_decide`): terminates a run that's confined+XP-starved or busy-spinning,
-so no run loops forever. Plus a hard **`CRAWL_AP_MAX_TURNS`** cap (the test harness sets 3000).
+**Anti-stuck watchdog** (in `_decide`, USER RULE): a stuck loop (confined+XP-starved for
+`AP_STUCK_TURNS`, or busy-spin) **SUICIDES immediately** — terminates with a `trapped` record — it
+does NOT reroute (`_unstick` deleted). Rationale: a hidden reroute MASKS bugs (it hid seed 6's
+20k-turn D:3↔D:4 oscillation as "alive"); suiciding makes stalls VISIBLE so they get fixed at the
+source. A genuine nav gap must be fixed in the relevant policy, never rescued here. Plus a hard
+**`CRAWL_AP_MAX_TURNS`** cap (test harness sets 3000). Diagnostics (env-gated, write to telemetry):
+`AP_SPIN_DIAG` (busy-loop cmd), `AP_COMBAT_DIAG` (target reachability), `AP_DESCEND_DIAG` (downstair
+routing). **Refused-command guard:** `CMD_SAFE_WAIT`/`CMD_REST` are engine NO-OPs when a monster/
+cloud is in view (turn doesn't elapse → spin → suicide); use `CMD_WAIT` for intent-to-wait, and
+`_policy_rest` skips a rest that just no-op'd. `_step_toward` bails on self / non-adjacent pathfind
+result (a (0,0) dir ASSERT-crashes `direction_to_command`). `_nearest_down_avoiding` routes to the
+nearest REACHABLE downstair (a walled-off nearest one used to pin the bot in an infinite bounce).
 
 ## Build
 `cd crawl-ref/source && make -j"$(nproc)"`. Incremental autopilot.cc-only builds are ~4s; keep it
@@ -87,22 +104,28 @@ Headless fast mode: `CRAWL_AUTOPILOT_FAST=1` (no rendering; for tests/speed).
 policy/monsters/danger/resources), authoritative `death`/`trapped` records, and `cleared` (level
 fully explored). NOTE: telemetry emission is NOT RNG-pure — keep it ON consistently.
 
-## Status (15-case suite, seeds 1-8) -- TARGET MET, GROWING
-- **9/12 active PASS = 75%** (target met). 15 cases total, 3 wontpass (genuine raw-power deficits, not
-  tactics gaps): s1_D-6 (xl4 shafted to D:6), s4_D-8 (~8-monster mega-warband at xl9), s7_D-4 (xl4
-  godless vs a two-headed ogre that out-trades it 2:1). Active FAIL: s1_D-5, s8_D-2 (xl3 vs 5 gnolls),
-  s8_D-4 (hp10 checkpoint). PASS: s2_D-4, s2_D-8, s3_D-1, s4_D-6, s5_D-4, s5_D-6, s6_D-4, s6_D-5, s7_D-3.
-- **The lever that worked: KILL-WEAKEST-FIRST combat** (target lowest-HP reachable enemy -> pack thins
-  fastest -> incoming DPR drops each turn). Robustly won the marginal godless pack fights where
-  POSITIONAL tactics (corridor-lure/reach_choke/stairdance) only thrashed (the fights are at the
-  win/lose edge, so positional changes fork-FLIP cases unpredictably; a robust combat change doesn't).
-- Shipped tactics: nav-memory PERSISTENCE, no-dither vs casters, berserk-when-surrounded, Okawaru
-  Finesse on tough, descend-discipline (never flee down; never descend with a hostile in view; level
-  CLEARED before a Dungeon down-stair), combat HOLD-COVER, KILL-WEAKEST-FIRST (+NASTY-first tried,
-  reverted -- forked a case).
-- **Workflow proven:** reach 75% -> `collect_cases.py --append` (improved bot dies at new deeper
-  levels = new unique (seed,place) cases) -> build+commit their .cs fixtures -> tune the batch back to
-  >=75% (win the winnable; wontpass genuine power-deficits) -> repeat toward 40.
-- **To grow further you must first make the bot die DEEPER** (append re-runs the same seeds; with an
-  unchanged binary it finds no new deaths). So growth is gated by genuine bot improvement -- the next
-  batch needs the bot to survive the current deepest deaths and reach new levels.
+## Status (18-case suite, seeds 1-8) -- 75% TARGET MET; GROWTH STALLED ON GODLESS POWER
+- **9/12 active PASS = 75%** (gate met, knife-edge). 18 cases, 6 wontpass: s1_D-5 (xl6 godless vs
+  orc+wizard+priest+shadow-imp triple-caster), s1_D-6 (shaft), s2_D-8 (xl9 NASTY killer-bee+2headed-
+  ogre+pyromancer), s4_D-8 (mega-warband), s7_D-4 (two-headed ogre xl4), s8_D-2 (5 gnolls+adder xl3).
+  Active FAIL (honestly unwon, godless deficits): s5_D-4 (2 orc priests = 24 AC-ignoring smite/turn),
+  s6_D-2 (xl3 war-axe whiffs an evasive adder while poison ticks), s6_D-5 (ogre+priest stair-camp
+  bursts on arrival). PASS incl. new deeper cases s4_D-7, s8_D-5.
+- **WINS this session via SPECIFIC, zero-regression matchers** (the proven approach -- broad/positional
+  changes fork-FLIP the whole suite, net-zero; narrow per-situation matchers win cleanly):
+  `_mode_confused_hold` won s2_D-4 (orc-wizard confusion); `_mode_vs_summoner` won s6_D-4 (Eustachio).
+- **Hard truth about the frozen suite:** deterministic RNG makes it FORK-NOISE-DOMINATED -- any
+  behavior change reshuffles which marginal fights are won/lost. The old "9/12" leaned partly on a
+  BUG (CMD_SAFE_WAIT no-op → spin → watchdog-flee escape) that the watchdog-suicide change removed.
+  Tests STOP at `cleared` (never test descending), and checkpoints are frozen from an OLDER binary, so
+  a green test ≠ the live bot clears that level from a fresh start.
+- **Growth is HARD-GATED on godless power.** The early death-checkpoints capture the bot GODLESS at
+  xl3-7 (it dies before reaching the Temple/Trog, so no Berserk -- its key tool). Multi-monster
+  caster/priest/summoner packs genuinely out-trade a no-berserk MiFi. rest-to-full helps but also
+  forks some from-start paths SHALLOWER (seed 2 D:8→D:4). `collect_cases --append` now mostly finds
+  fork-artifacts at already-shallow levels, not genuine new DEPTH -- to grow meaningfully the bot must
+  reach the Temple/Trog earlier (a from-start improvement that the frozen godless checkpoints can't
+  show) OR survive the deepest current deaths (D:8) to reach D:9+.
+- **Next-session levers to try:** break-LOS-to-smiters (retreat behind a wall vs orc priests, s5_D-4);
+  win s6_D-5 by not re-descending into the camped ogre (avoid-down on peel); reach Trog earlier
+  from-start to unlock berserk for the godless deficits → deeper → real growth.

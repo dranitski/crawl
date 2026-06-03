@@ -1078,7 +1078,7 @@ static command_type _mode_vs_summoner()
     if (you.hp * 100 < you.hp_max * 45)
         return CMD_NO_CMD;                  // too hurt; survival/retreat own it
     bool any_summoned = false;
-    int cnt = 0;
+    int cnt = 0, ranged = 0, priests = 0;
     coord_def sum;
     for (monster_near_iterator mi(&you); mi; ++mi)
     {
@@ -1090,10 +1090,20 @@ static command_type _mode_vs_summoner()
         }
         if (m->is_summoned())
             any_summoned = true;
-        if (grid_distance(you.pos(), m->pos()) <= 6) { sum += m->pos(); ++cnt; }
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d <= 7 && _ranged_threat(m)) ++ranged;
+        if (d <= 7 && m->is_priest())    ++priests;   // SMITER (AC-ignoring)
+        if (d <= 6) { sum += m->pos(); ++cnt; }
     }
-    if (!any_summoned || cnt == 0)
-        return CMD_NO_CMD;                  // no summon-flood in play
+    // Funnel to a 1-wide choke against EITHER a summon-flood OR a SMITER pack (a priest
+    // present AND >=2 ranged threats): 2 orc priests SMITE (~12 each, AC-ignoring) at
+    // once in the open and grind a godless MiFi down (s5_D-4, s1_D-5). A corridor lets
+    // only ONE priest hold LOS+front at a time and funnels the melee into our cleave.
+    // Requiring a PRIEST (not just any caster) keeps this off the lone-orc-wizard fight
+    // (s2_D-4), which _mode_confused_hold already handles -- so no regression there.
+    const bool smiter_pack = priests >= 1 && ranged >= 2;
+    if ((!any_summoned && !smiter_pack) || cnt == 0)
+        return CMD_NO_CMD;                  // no summon-flood / smiter pack in play
     if (_open_neighbors(you.pos()) <= 2)
         return CMD_NO_CMD;                  // already in a 1-wide choke; hold and cleave
     const coord_def cen(sum.x / cnt, sum.y / cnt);
