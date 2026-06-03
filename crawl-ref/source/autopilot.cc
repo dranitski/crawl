@@ -1593,8 +1593,10 @@ static int _armour_score(const item_def &it)
     // AC gap the base number hides. So a +8 rPois bonus flipped the choice to the
     // rPois leather artefact "Hoiqol" -- seed 30 dropped from AC 18 to AC 7 on diving
     // the Swamp and was demolished by ordinary (non-poisonous) swamp worms. rPois is
-    // not worth ~10 AC for a melee Minotaur; take it from a RING/amulet (no AC cost)
-    // instead -- handled in the jewellery step, not by downgrading body armour.
+    // not worth ~10 AC for a melee Minotaur. Even in the DEEP Swamp (poison gas) the AC
+    // loss dominates: A/B from a Swamp:1 checkpoint, the rPois leather (AC 18->7) got
+    // seed 30 killed by a physical alligator on Swamp:1 BEFORE it could use the poison
+    // immunity. rPois must come from a RING/amulet (no AC cost), never body armour.
     return _body_ac(it);
 }
 static int _weapon_value(const item_def &it)
@@ -2134,6 +2136,32 @@ static bool _is_subbranch_entry(dungeon_feature_type f)
 {
     return f == DNGN_ENTER_SWAMP || f == DNGN_ENTER_SNAKE
         || f == DNGN_ENTER_SHOALS || f == DNGN_ENTER_SPIDER;
+}
+
+// Rune rush (env AP_RUNE_RUSH): in a Lair sub-branch, head straight for the bottom
+// (where the rune lies) instead of grinding the ENTRY level to death. seed 30
+// reaches Swamp:1 at xl11 with THREE reachable down stairs (conn real_down=3) yet
+// never descends -- it loops explore<->combat on Swamp:1 until a pack bursts it. We
+// explore only until a down stair is SEEN, then B-line to it and descend, racing
+// toward the rune. On the bottom level (no down stair) we yield so explore +
+// autopickup grab the rune. Placed above explore/combat (pre-empts the grind) but
+// below survival/retreat/avoid_hydra (still escape lethal spots). Sub-branch only.
+static command_type _mode_rune_rush()
+{
+    if (getenv("AP_NO_RUNE_RUSH"))     // off-switch for A/B
+        return CMD_NO_CMD;
+    if (parent_branch(level_id::current().branch) != BRANCH_LAIR)
+        return CMD_NO_CMD;
+    if (_is_stone_down(env.grid(you.pos())))
+    {
+        if (you.hp * 100 >= you.hp_max * 60 || !_nearest_hostile())
+            return CMD_GO_DOWNSTAIRS;   // descend when reasonably safe / topped
+        return CMD_NO_CMD;              // too hurt mid-fight: let survival/combat run
+    }
+    const coord_def d = _nearest_feat(_is_stone_down);
+    if (d.origin())
+        return CMD_NO_CMD;              // no down stair seen yet -> explore finds one
+    return _travel_to(d);               // race to it (single-steps when a hostile's near)
 }
 
 // The instant the Lair entrance is known (and we are leveled enough to dive),
@@ -3269,6 +3297,8 @@ static command_type _decide()
         result = c, pol = "retreat";
     else if ((c = _mode_avoid_hydra()) != CMD_NO_CMD)
         result = c, pol = "avoid_hydra";
+    else if ((c = _mode_rune_rush()) != CMD_NO_CMD)
+        result = c, pol = "rune_rush";
     else if ((c = _policy_lair_test()) != CMD_NO_CMD)
         result = c, pol = "lair_test";
     // peel_herd runs ABOVE position so that in open Lair terrain it wins over
