@@ -966,6 +966,9 @@ static command_type _mode_peel_herd()
     // out of the Dungeon so it composes instead of disturbing tuned situations.
     if (level_id::current().branch == BRANCH_DUNGEON)
         return CMD_NO_CMD;
+    if (const char *t = getenv("AP_T"))     // A/B knob: "nopeel" disables peeling
+        if (string(t).find("nopeel") != string::npos)
+            return CMD_NO_CMD;
 
     monster *prim = _nearest_hostile();
     if (!prim)
@@ -2179,6 +2182,43 @@ static void _autopilot_terminate(const char *why)
 // Dispatcher
 // ----------------------------------------------------------------------------
 
+// Env-gated Lair survival tactics, for FIXED-STATE A/B from the Lair:2 checkpoint
+// (CRAWL_AP_SAVE_AT). Set AP_T to a combination of: "bsk" (Berserk when surrounded),
+// "bline" (B-line to the nearest reachable down-stair = escape + progress). "nopeel"
+// (handled in _mode_peel_herd) disables peeling so we fight/escape instead. Runs
+// high (above peel_herd). Lair-chain only.
+static command_type _policy_lair_test()
+{
+    const char *t = getenv("AP_T");
+    if (!t)
+        return CMD_NO_CMD;
+    const branch_type br = level_id::current().branch;
+    if (br == BRANCH_DUNGEON || br == BRANCH_TEMPLE)
+        return CMD_NO_CMD;
+    const string mode = t;
+    const threat_survey s = _survey();
+    if (mode.find("bsk") != string::npos && s.adjacent >= 3
+        && you.hp * 100 >= you.hp_max * 50 && !you.berserk()
+        && !you.duration[DUR_EXHAUSTED] && _invoke(ABIL_TROG_BERSERK))
+    {
+        return CMD_NEXT_CMD;
+    }
+    if (mode.find("bline") != string::npos)
+    {
+        const dungeon_feature_type hf = env.grid(you.pos());
+        if (_is_stone_down(hf))
+            return CMD_GO_DOWNSTAIRS;
+        const coord_def d = _nearest_feat(_is_stone_down);
+        if (!d.origin())
+        {
+            const command_type c = _travel_to(d);
+            if (c != CMD_NO_CMD)
+                return c;
+        }
+    }
+    return CMD_NO_CMD;
+}
+
 static command_type _decide();
 
 command_type autopilot_next_command()
@@ -2324,6 +2364,8 @@ static command_type _decide()
     }
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
+    else if ((c = _policy_lair_test()) != CMD_NO_CMD)
+        result = c, pol = "lair_test";
     // peel_herd runs ABOVE position so that in open Lair terrain it wins over
     // `position` (which finds no corner there and would oscillate against it). It
     // is Dungeon-gated (no-op in the Dungeon), so inserting it here leaves the
