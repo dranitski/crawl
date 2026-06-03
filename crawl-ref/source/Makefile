@@ -1101,9 +1101,18 @@ CFWARN_L :=
 endif
 
 LINKER_LDFLAG=
+# Prefer mold (fastest), then lld, then gold. (Autopilot dev: a faster linker
+# roughly halves the ~2.4s link of the 19MB binary; install with `apt install mold`.)
+ifndef NO_TRY_MOLD
+ifeq (,$(shell echo 'int main(){return 1;}'|$(GXX) -x c++ - -o /dev/null -fuse-ld=mold 2>&1))
+ LINKER_LDFLAG = -fuse-ld=mold
+endif
+endif
+ifeq ($(LINKER_LDFLAG),)
 ifndef NO_TRY_LLD
 ifeq (,$(shell echo 'int main(){return 1;}'|$(GXX) -x c++ - -o /dev/null -fuse-ld=lld 2>&1))
  LINKER_LDFLAG = -fuse-ld=lld
+endif
 endif
 endif
 ifeq ($(LINKER_LDFLAG),)
