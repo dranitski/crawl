@@ -32,7 +32,8 @@
  {
   "seed": 1,
   "place": "D:6",
-  "outcome": "died"
+  "outcome": "died",
+  "wontpass": "xl4 shafted to D:6 (3+ levels underleveled, godless) vs a Jeremiah-led pack -- unwinnable bad luck, not a tactics gap"
  },
  {
   "seed": 4,

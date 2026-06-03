@@ -1406,7 +1406,8 @@ static command_type _policy_stairdance()
     // still CLOSING, not once they've surrounded us. Note ranged attackers (waiting
     // on the stair under fire is futile).
     int pack = 0, adj = 0;
-    bool ranged = false;
+    bool ranged = false;   // a real CASTER (spell/smite) -- walking to a stair past it
+                           // is futile; a mundane thrower (dart slug) doesn't count.
     for (monster_near_iterator mi(&you); mi; ++mi)
     {
         monster *m = *mi;
@@ -1418,7 +1419,8 @@ static command_type _policy_stairdance()
         const int d = grid_distance(you.pos(), m->pos());
         if (d <= 5) ++pack;
         if (d <= 1) ++adj;
-        if (_ranged_threat(m)) ranged = true;
+        if (m->has_spells() || m->is_actual_spellcaster() || m->is_priest())
+            ranged = true;
     }
     if (pack < 3)
         return CMD_NO_CMD; // not a pressing pack -- let combat/position handle it
@@ -1432,8 +1434,13 @@ static command_type _policy_stairdance()
             return CMD_NO_CMD;           // don't stall on the stair under ranged fire
         return CMD_SAFE_WAIT;            // melee pack closing -> lure them to the stair
     }
-    // Not on a stair: fall back to the nearest up-stair (lead the pack to it). Don't
-    // march THROUGH the pack to reach a stair behind them.
+    // Not on a stair, and already engaged (adj>=1): walking to a far stair only
+    // helps vs a MELEE pack (they follow single-file -> peel). Vs a CASTER warband it
+    // is futile -- they blast/confuse us the whole walk -- and wobbling toward a stair
+    // dithered seed 4 to death on D:8. So when engaged AND a caster is present, stop:
+    // fight in place (buff + combat focus-kill the casters). Melee packs still peel.
+    if (adj >= 1 && ranged)
+        return CMD_NO_CMD;
     const coord_def t = _nearest_feat(_is_up_stair);
     if (t.origin())
         return CMD_NO_CMD;
