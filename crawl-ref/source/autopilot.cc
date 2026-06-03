@@ -166,7 +166,7 @@ static const engage_cfg &cfg()
         c.focus_ranged   = envi("AP_FOCUS_RANGED", 1) != 0;
         c.stuck_turns    = envi("AP_STUCK_TURNS", 500);
         c.branch_xl      = envi("AP_BRANCH_XL", 10);
-        c.prefer_okawaru = envi("AP_PREFER_OKAWARU", 0) != 0;
+        c.prefer_okawaru = envi("AP_PREFER_OKAWARU", 1) != 0;
         // Detour to the Temple as soon as it is found: these seeds rarely have an
         // early overflow altar, so the Temple is the only god source and joining
         // ASAP banks the most kill-piety (gating it deeper measurably regressed).
@@ -737,34 +737,62 @@ static bool _wants_god(god_type g) { return g == GOD_TROG || g == GOD_OKAWARU; }
 // it if it had no melee-god altar). Reset per game when we re-enter D:1.
 static bool s_temple_done = false;
 
-// Join a melee god: take a Trog/Okawaru altar we are on or that is known on this
-// level; otherwise make a one-time detour into the Ecumenical Temple, whose
-// altars are guaranteed. Only runs when safe (placed after combat).
+// Join a melee god, per the user's rule: prefer **Okawaru over Trog** when BOTH
+// are available; otherwise join whichever is seen FIRST. At the Ecumenical Temple,
+// explore the WHOLE temple before deciding (so all altars are known, then apply the
+// preference). NO god switching once joined (this only runs while godless). Okawaru
+// Heroism is rank-1 (piety 30, reachable); Trog's Hand is rank-2 (piety 50).
 static command_type _policy_god()
 {
     if (!you_worship(GOD_NO_GOD) || _nearest_hostile())
         return CMD_NO_CMD;
 
+    const god_type pref = cfg().prefer_okawaru ? GOD_OKAWARU : GOD_TROG;
+    const god_type alt  = cfg().prefer_okawaru ? GOD_TROG : GOD_OKAWARU;
+    auto altar_of = [](god_type g)
+    {
+        return _nearest_feat([g](dungeon_feature_type f)
+                             { return feat_altar_god(f) == g; });
+    };
+
+    // In the Ecumenical Temple: explore it FULLY first so every altar is known,
+    // THEN walk to the preferred god's altar and join (don't grab the first altar
+    // we happen to step onto).
+    if (level_id::current().branch == BRANCH_TEMPLE)
+    {
+        const coord_def frontier = _explore_target();
+        if (!frontier.origin())
+            return _travel_to(frontier);   // keep exploring the temple
+        coord_def t = altar_of(pref);
+        if (t.origin())
+            t = altar_of(alt);
+        if (!t.origin())
+        {
+            if (you.pos() == t)
+            {
+                join_religion(feat_altar_god(env.grid(you.pos())));
+                return CMD_NEXT_CMD;
+            }
+            return _travel_to(t);
+        }
+        s_temple_done = true;              // no melee-god altar here; leave
+        return CMD_NO_CMD;
+    }
+
+    // Outside the temple (overflow altar): first-seen -- join a wanted altar we are
+    // standing on or that is known on this level (prefer Okawaru if both somehow).
     if (_wants_god(feat_altar_god(env.grid(you.pos()))))
     {
         join_religion(feat_altar_god(env.grid(you.pos())));
         return CMD_NEXT_CMD;
     }
-    // Prefer the configured melee god's altar, then any wanted altar, on this
-    // level. Okawaru's Heroism is usable at rank 1 (piety 30) -- far earlier than
-    // Trog's Hand (rank 2, piety 50) -- so Okawaru can be the better default.
-    const god_type first = cfg().prefer_okawaru ? GOD_OKAWARU : GOD_TROG;
-    coord_def t = _nearest_feat([first](dungeon_feature_type f)
-                                { return feat_altar_god(f) == first; });
+    coord_def t = altar_of(pref);
     if (t.origin())
-        t = _nearest_feat([](dungeon_feature_type f)
-                          { return _wants_god(feat_altar_god(f)); });
+        t = altar_of(alt);
     if (!t.origin())
         return _travel_to(t);
 
-    // No altar here: detour into the Temple, but only once we're deep enough that
-    // an early overflow altar is unlikely -- joining ASAP banks more kill-piety,
-    // which is what unlocks the god's payload before the Lair.
+    // No altar here: detour into the Temple (its altars are guaranteed).
     if (!s_temple_done && level_id::current().branch == BRANCH_DUNGEON
         && level_id::current().depth >= cfg().temple_depth)
     {
@@ -1472,8 +1500,8 @@ static bool _is_any_stair(dungeon_feature_type f)
 static command_type _policy_stair_sweep()
 {
     static const int R = []{
-        const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 6;
-        return v > 0 ? v : 6;
+        const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 35;
+        return v > 0 ? v : 35;
     }();
     static level_id        sweep_lvl;
     static vector<coord_def> swept;       // anchors whose radius is done
