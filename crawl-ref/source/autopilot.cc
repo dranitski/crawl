@@ -149,6 +149,8 @@ struct engage_cfg
     bool focus_ranged;  // prefer attacking reachable casters/archers first
     int  stuck_turns;   // no-progress turns before the watchdog forces a reroute
     int  branch_xl;     // min XL before diving into a Lair rune sub-branch
+    int  dive_xl;       // XL at which we dive a sub-branch even before the Lair is
+                        // fully cleared (else we clear the whole Lair first)
     bool prefer_okawaru;// prefer an Okawaru altar over Trog (Heroism is rank-1)
     int  temple_depth;  // only detour to the Temple at/after this Dungeon depth
 };
@@ -167,6 +169,16 @@ static const engage_cfg &cfg()
         c.focus_ranged   = envi("AP_FOCUS_RANGED", 1) != 0;
         c.stuck_turns    = envi("AP_STUCK_TURNS", 500);
         c.branch_xl      = envi("AP_BRANCH_XL", 10);
+        // Dive a rune sub-branch once we are this strong, OR once the whole Lair is
+        // cleared (no deeper stone stairs). The morgue of a winning MiFi first-runed
+        // at XL16 after clearing the full Lair -- BUT this bot cannot yet survive
+        // clearing the Lair at XL10 (forked into wolf/hydra packs it dies to), so
+        // deferring just relocates the death EARLIER (Lair:2) and SHALLOWER than
+        // diving straight to Swamp:1. Default therefore dives immediately (=branch_xl,
+        // baseline behaviour, reaches the deeper rune branch); raise AP_DIVE_XL to
+        // re-enable deferral once the bot can clear the Lair. The cross-level return
+        // machinery (s_subbranch) stays active regardless.
+        c.dive_xl        = envi("AP_DIVE_XL", c.branch_xl);
         // Default Trog: empirically the bot reaches deeper with Trog than Okawaru
         // (free on-demand Berserk >> Heroism for a low-XL fighter). Seeds 2 & 30
         // have Okawaru altars and REGRESS under prefer-Okawaru (seed30 Lair:1->D:7,
@@ -831,6 +843,33 @@ static command_type _policy_survival()
     if (_nearest_hostile() && _invoke(ABIL_TROG_HAND))
         return CMD_NEXT_CMD;
 
+    // Losing a fight with no known escape: gamble an unidentified scroll (~1/3 of
+    // early scrolls escape: teleport/blink/fear/fog). Fires while merely HURT (not
+    // only when surrounded/crit) when the damage model says we are NOT winning this
+    // safely, OR poison will kill us and we have no cure -- a lone tough poisoner is
+    // as lethal as a pack. seed 30 died to one cane toad at Lair:3 with 13 unread
+    // scrolls because the previous gate required >=2 adjacent AND crit.
+    // Lair SUB-BRANCHES only: any change earlier (Dungeon/Lair) forks the fragile,
+    // deterministic route to the rune branch (reading a scroll in the Dungeon
+    // regressed seed 30 to an early D:7 death). This matcher targets sub-branch (rune
+    // zone) deaths, where the bunyip/hydra/poison bursts are, and leaves the whole
+    // pre-dive path byte-identical to baseline.
+    {
+        const bool in_lair = parent_branch(level_id::current().branch) == BRANCH_LAIR;
+        monster *lm = in_lair ? _nearest_hostile() : nullptr;
+        const bool pois_lethal = get_player_poisoning() > 0
+            && poison_survival() <= you.hp_max / 3 && !_find_potion(POT_CURING);
+        if (lm && !you.confused() && !you.duration[DUR_TELEPORT]
+            && !_find_scroll(SCR_TELEPORTATION))
+        {
+            const fight_eval fe = _eval_fight(lm);
+            if (!fe.winnable || pois_lethal)
+                if (item_def *s = _find_unid_scroll())
+                    if (read(s))
+                        return CMD_NEXT_CMD;
+        }
+    }
+
     if (!crit)
         return CMD_NO_CMD;
 
@@ -1067,6 +1106,13 @@ static command_type _policy_position()
 // _policy_explore the moment a level runs out of reachable frontier while safe.
 static set<level_id> s_cleared_levels;
 
+// The first rune sub-branch entrance (Swamp/Snake/Shoals/Spider) we have ever seen,
+// recorded as a level_pos so we can interlevel-travel back to it. The entrance can
+// sit on an upper Lair level (seed 30's Swamp entry is on Lair:2) while we descend
+// PAST it to clear the rest of the Lair for XP; once strong / the Lair is exhausted
+// we translevel-travel back here and dive. Empty until an entry is seen.
+static level_pos s_subbranch;
+
 // True if ASCENDING from the current level lands us somewhere safe to fight: either
 // we leave the branch (depth<=1, onto the already-explored parent level) or the
 // level directly above has been CLEARED. Ascending into an UNCLEARED level merges
@@ -1255,6 +1301,13 @@ static command_type _policy_buff()
     // must clear the engaged pack comfortably before it could drop us. And raise
     // Trog's Hand FIRST so its regen sustains us through the rage and speeds the
     // post-berserk recovery (we then rest off the exhaustion -- see _policy_rest).
+    // Berserk discipline applies ONLY in a Lair sub-branch (Swamp etc.) -- where
+    // back-to-back hard monsters + post-berserk exhaustion is the killer, and where
+    // the entire pre-dive path stays byte-identical to baseline (any change in the
+    // Dungeon/Lair forks the fragile, deterministic route that reaches the rune
+    // branch). Two parts: (1) conserve berserk on a fight we already win comfortably
+    // unbuffed (>2x time margin) so it is off cooldown -- and we are not exhausted --
+    // for the next harder monster; (2) raise Trog's Hand first to sustain the rage.
     const bool subbr = (parent_branch(level_id::current().branch) == BRANCH_LAIR);
     monster *bprim = _nearest_hostile();
     bool do_berserk = true;
@@ -1262,7 +1315,9 @@ static command_type _policy_buff()
     {
         const fight_eval fe = _eval_fight(bprim);
         const double margin = 1.5 + 0.25 * max(0, fe.pack - 2);
-        do_berserk = (fe.clear_rounds * 0.5) * margin < fe.die_rounds * 1.5;
+        const bool sure_kill = (fe.clear_rounds * 0.5) * margin < fe.die_rounds * 1.5;
+        const bool risky = fe.die_rounds < fe.clear_rounds * 2.0;
+        do_berserk = risky && sure_kill;
     }
     if (do_berserk)
     {
@@ -1345,6 +1400,53 @@ static command_type _policy_retreat()
     if (!st.origin())
         return _step_toward(st);
     return CMD_NO_CMD; // nowhere to flee; stand and fight
+}
+
+// Monsters a fire-less war-axe Minotaur must NOT melee. A many-headed hydra
+// regrows two heads per head we cut (no fire/acid to cauterise), so the fight
+// never shortens while its many bites grind us down -- an 11-headed hydra killed
+// seed 30 at Lair:2. Heads start at 4-8; >=6 is already a death trap at our XL.
+static bool _is_do_not_melee(const monster *m)
+{
+    return m && mons_genus(m->type) == MONS_HYDRA
+        && const_cast<monster *>(m)->heads() >= 6;
+}
+
+// When a do-not-melee monster is in view but NOT yet adjacent, skip the level past
+// it (down stair = progress; else an up stair onto a CLEARED level) instead of
+// engaging. Once it is adjacent we are committed -- yield to retreat/combat. Gated
+// to the Lair + sub-branches so the deterministic Dungeon path stays unchanged.
+static command_type _mode_avoid_hydra()
+{
+    // Sub-branches only -- keep the deterministic pre-dive path byte-identical.
+    if (parent_branch(level_id::current().branch) != BRANCH_LAIR)
+        return CMD_NO_CMD;
+    monster *bad = nullptr;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
+            && _is_do_not_melee(m))
+        {
+            bad = m;
+            break;
+        }
+    }
+    if (!bad || grid_distance(you.pos(), bad->pos()) <= 1)
+        return CMD_NO_CMD; // none, or already adjacent (committed -- let combat run)
+
+    const dungeon_feature_type hf = env.grid(you.pos());
+    const bool asc = _safe_to_ascend();
+    if (_is_stone_down(hf))
+        return CMD_GO_DOWNSTAIRS;
+    if (asc && _is_up_stair(hf))
+        return CMD_GO_UPSTAIRS;
+    coord_def st = _nearest_feat(_is_stone_down);
+    if (st.origin() && asc)
+        st = _nearest_feat(_is_up_stair);
+    if (!st.origin())
+        return _travel_to(st);
+    return CMD_NO_CMD; // can't route past it; fall through to combat
 }
 
 // Step toward a hostile to attack it. Tries the travel pathfinder first (good
@@ -1475,6 +1577,26 @@ static int _body_ac(const item_def &it)
 {
     return armour_prop(it.sub_type, PARM_AC) + (it.is_identified() ? it.plus : 0);
 }
+// Body-armour value = AC plus the resistances that matter, but the resist bonuses
+// are added ONLY in the Lair + its sub-branches. There, poison is the dominant
+// killer (cane toads, adders, killer bees, the whole Swamp) so poison resistance is
+// worth far more than a few AC -- seed 30 owns an rPois artefact (the leather
+// "Hoiqol") yet wore plain scale mail for +3 AC and died to cane-toad poison. In the
+// Dungeon we keep pure-AC scoring so the deterministic D:1->Lair path is byte-for-
+// byte unchanged (only the value, not the equip, differs). Resists are counted only
+// when known (identified) so we never act on a hidden artefact property.
+static int _armour_score(const item_def &it)
+{
+    // Body armour is scored by AC alone. Weighting resistances here was a trap: the
+    // score uses BASE armour AC (armour_prop PARM_AC: leather 3, scale mail 6) but the
+    // WORN AC is Armour-skill-amplified (scale ~18 vs leather ~8 at our skill), a ~10
+    // AC gap the base number hides. So a +8 rPois bonus flipped the choice to the
+    // rPois leather artefact "Hoiqol" -- seed 30 dropped from AC 18 to AC 7 on diving
+    // the Swamp and was demolished by ordinary (non-poisonous) swamp worms. rPois is
+    // not worth ~10 AC for a melee Minotaur; take it from a RING/amulet (no AC cost)
+    // instead -- handled in the jewellery step, not by downgrading body armour.
+    return _body_ac(it);
+}
 static int _weapon_value(const item_def &it)
 {
     return property(it, PWPN_DAMAGE) + (it.is_identified() ? 2 * it.plus : 0);
@@ -1492,7 +1614,7 @@ static command_type _policy_gear()
     //    currently worn piece (single-candidate slot, no prompt).
     {
         item_def *cur = you.equipment.get_first_slot_item(SLOT_BODY_ARMOUR);
-        int best_v = cur ? _body_ac(*cur) : -1;
+        int best_v = cur ? _armour_score(*cur) : -1;
         item_def *best = nullptr;
         for (int i = 0; i < ENDOFPACK; ++i)
         {
@@ -1501,7 +1623,7 @@ static command_type _policy_gear()
                 continue;
             if (get_armour_slot(it) != SLOT_BODY_ARMOUR || !can_equip_item(it))
                 continue;
-            if (_body_ac(it) > best_v) { best_v = _body_ac(it); best = &it; }
+            if (_armour_score(it) > best_v) { best_v = _armour_score(it); best = &it; }
         }
         if (best && try_equip_item(*best))
             return CMD_NEXT_CMD;
@@ -2049,7 +2171,6 @@ static command_type _policy_descend()
 {
     const branch_type br = level_id::current().branch;
     const dungeon_feature_type hf = env.grid(you.pos());
-    const bool strong = you.experience_level >= cfg().branch_xl;
 
     // The Temple holds no rune and only goes up: once we've explored it (joined a
     // god or confirmed it has none), leave via the branch exit (DNGN_EXIT_TEMPLE,
@@ -2067,11 +2188,56 @@ static command_type _policy_descend()
         return CMD_NO_CMD;
     }
 
+    // Standing on a plain descent we always want (deeper Dungeon, or the Lair
+    // entrance from the Dungeon). Sub-branch entries are handled below, gated.
     bool take = _is_stone_down(hf);
     if (hf == DNGN_ENTER_LAIR && br == BRANCH_DUNGEON)
-        take = true;
-    if (_is_subbranch_entry(hf) && br == BRANCH_LAIR && strong)
-        take = true;
+        take = true; // entering the Lair from the Dungeon is always good here
+
+    // --- Lair: clear the WHOLE Lair for XP, then dive a rune sub-branch. ---
+    // Diving the instant the entry was found (old behaviour) sent an XL10-11
+    // character with no consumables into Lair-tier monsters (bunyips/hydras) and it
+    // got worn down (seed 30 died at Swamp:1, xl11). A winning MiFi morgue first-
+    // runed at XL16 after clearing the full Lair. So here we keep descending and
+    // clearing the Lair, recording the sub-branch entrance (it can be on an upper
+    // level), and only dive once we are strong (dive_xl) OR the Lair is exhausted.
+    if (br == BRANCH_LAIR && !take)
+    {
+        if (!s_subbranch.is_valid())
+        {
+            const coord_def se = _nearest_feat(_is_subbranch_entry);
+            if (!se.origin())
+                s_subbranch = level_pos(level_id::current(), se);
+        }
+        const bool cleared_here = s_cleared_levels.count(level_id::current()) > 0;
+        const coord_def down = _nearest_feat(_is_stone_down);
+        const bool lair_bottom = cleared_here && down.origin(); // no deeper stairs
+        const bool dive = you.experience_level >= cfg().dive_xl || lair_bottom;
+
+        if (dive && s_subbranch.is_valid())
+        {
+            if (_is_subbranch_entry(hf)) // standing on the entry: dive it
+            {
+                if (you.hp < you.hp_max && !_nearest_hostile())
+                    return CMD_REST;
+                return CMD_GO_DOWNSTAIRS;
+            }
+            const coord_def se = _nearest_feat(_is_subbranch_entry);
+            if (!se.origin())
+                return _travel_to(se);            // entry on this level
+            if (s_subbranch.id != level_id::current() && !_nearest_hostile())
+            {
+                start_translevel_travel(s_subbranch); // entry on another Lair level
+                if (you.running)
+                    return CMD_NEXT_CMD;
+            }
+        }
+        // Not diving yet: descend the next stone stairs to clear more Lair.
+        if (!down.origin())
+            return _travel_to(down);
+        // Lair exhausted but no entry recorded (shouldn't happen): fall through.
+    }
+
     if (take)
     {
         // Top off to full before diving into the unknown (only when safe).
@@ -2081,13 +2247,6 @@ static command_type _policy_descend()
     }
 
     coord_def t;
-    // In the Lair: dive into a rune sub-branch once we are strong enough.
-    if (br == BRANCH_LAIR && strong)
-    {
-        t = _nearest_feat(_is_subbranch_entry);
-        if (!t.origin())
-            return _travel_to(t);
-    }
     // In the Dungeon: make for the Lair entrance once we have found it.
     if (br == BRANCH_DUNGEON)
     {
@@ -2096,9 +2255,8 @@ static command_type _policy_descend()
         if (!t.origin())
             return _travel_to(t);
     }
-    // Otherwise keep descending (deeper Dungeon, deeper Lair toward a sub-branch
-    // we have yet to find, or down a rune branch toward its rune). Stone stairs
-    // only -- never hatches, which skip levels and underlevel us.
+    // Otherwise keep descending (deeper Dungeon, or down a rune branch toward its
+    // rune). Stone stairs only -- never hatches, which skip levels and underlevel us.
     t = _nearest_feat(_is_stone_down);
     if (!t.origin())
         return _travel_to(t);
@@ -3109,6 +3267,8 @@ static command_type _decide()
     }
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
+    else if ((c = _mode_avoid_hydra()) != CMD_NO_CMD)
+        result = c, pol = "avoid_hydra";
     else if ((c = _policy_lair_test()) != CMD_NO_CMD)
         result = c, pol = "lair_test";
     // peel_herd runs ABOVE position so that in open Lair terrain it wins over
