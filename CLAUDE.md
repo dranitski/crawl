@@ -162,7 +162,34 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
-## Status (2026-06-03) — BREAKTHROUGH: first Lair entry
+## Status (2026-06-03) — STRATEGY-LAYER rearchitecture; seed 30 → Lair:2
+- **NEW ARCHITECTURE (user-directed): a strategy/MODE layer + a damage model, on
+  top of the tactical policies.** Tuning ONE promising seed (**seed 30**) to a rune
+  via SPECIFIC, composable matchers (a growing knowledge base), not general tweaks.
+  - **Damage model** (`_eval_fight` etc., RNG-PURE — verified ON==OFF via
+    CRAWL_AP_NOMODEL): our cleave DPR vs incoming DPR; smite/pain/agony tracked as
+    AC/EV-ignoring. MUST stay RNG-free (it runs every decision) — use the *_scaled
+    AC/EV accessors (you.armour_class()/evasion() random-round!), get_monster_data
+    (NOT mons_attack_spec, which rolls AT_RANDOM). Logged per-turn (odpr/idpr/unav/
+    kr/pk/win/opn).
+  - **Matchers built:** `_mode_peel_herd` (open Lair herds → peel at the nearest
+    stair of EITHER direction; down-peel splits the herd AND progresses; runs above
+    `position`, Dungeon-gated so it never disturbs the tuned Dungeon); stair-radius
+    exploration `_policy_stair_sweep` (explore each non-Dungeon level in escape-
+    anchored parts, radius AP_SWEEP_R=35, stateful+resumable).
+  - **seed 30 progression via successive matchers: Lair:1 (yak) → Lair:2** (deepest
+    ever). Now dies at **Lair:2** when peeling UP into an UNCLEARED Lair:1 MERGES the
+    two levels' packs into a 9-monster surround + black-mamba poison. Next: peel
+    must not merge uncleared levels (prefer down/fresh, or hold at a choke); better
+    poison handling; more power.
+  - **God: default Trog** (knob AP_PREFER_OKAWARU). The user prefers Okawaru, but it
+    REGRESSES (seed30 Lair:1→D:7, seed2 D:9→D:8) because the bot underuses Heroism
+    vs Trog's free Berserk — needs Okawaru-ability-use work before defaulting to it.
+  - **COMPOSABILITY confirmed:** these changes keep fixed seeds 1/2/4/5 byte-
+    identical to baseline (matchers are non-Dungeon-gated / the model is RNG-pure).
+  - **LESSON:** always confirm a build actually COMPILED before trusting a "no
+    change" result (a god-rule commit shipped non-compiling code, so its validation
+    silently ran the old binary).
 - **No run ever hangs/loops** — every run ends in death/trapped/rune within seconds.
 - **The D:8–9 Dungeon wall is BROKEN.** TRUE STAIRDANCING (`_policy_stairdance`:
   vs a pack of ≥3 within 2 tiles at Dungeon D:6+, dance on an up-stair — ascend to
