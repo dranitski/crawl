@@ -1926,11 +1926,73 @@ static string _hp_window_json()
 
 // Emit one per-turn snapshot. Throttled to one record per game turn, plus an
 // extra record on any sharp HP drop within a turn (to catch intra-turn bursts).
+// Investigative connectivity dump (one per level). env.grid is the REAL level
+// layout (even unexplored), so a raw walkable BFS from our position shows whether
+// the level's stairs are REACHABLE regardless of how much we've explored. This
+// distinguishes "down-stairs unreachable (water-locked)" from "down-stairs simply
+// not explored yet (we die first)". real_* = total features on the level;
+// bfs_* = reachable from us over non-solid, non-deep-water, non-lava tiles.
+static void _emit_connectivity(FILE *f)
+{
+    int real_down = 0, real_up = 0, real_branch = 0, deep_water = 0, lava = 0;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        const dungeon_feature_type rf = env.grid(*ri);
+        if (_is_stone_down(rf)) ++real_down;
+        else if (rf == DNGN_STONE_STAIRS_UP_I || rf == DNGN_STONE_STAIRS_UP_II
+                 || rf == DNGN_STONE_STAIRS_UP_III) ++real_up;
+        if (_is_subbranch_entry(rf)) ++real_branch;
+        if (rf == DNGN_DEEP_WATER) ++deep_water;
+        if (rf == DNGN_LAVA) ++lava;
+    }
+    int bfs_reach = 0, bfs_down = 0, bfs_up = 0, bfs_branch = 0;
+    set<coord_def> seen;
+    vector<coord_def> q{you.pos()};
+    seen.insert(you.pos());
+    for (size_t qi = 0; qi < q.size(); ++qi)
+    {
+        const coord_def c = q[qi];
+        ++bfs_reach;
+        const dungeon_feature_type cf = env.grid(c);
+        if (_is_stone_down(cf)) ++bfs_down;
+        if (cf == DNGN_STONE_STAIRS_UP_I || cf == DNGN_STONE_STAIRS_UP_II
+            || cf == DNGN_STONE_STAIRS_UP_III) ++bfs_up;
+        if (_is_subbranch_entry(cf)) ++bfs_branch;
+        for (adjacent_iterator ai(c); ai; ++ai)
+        {
+            const coord_def n = *ai;
+            if (!in_bounds(n) || seen.count(n))
+                continue;
+            const dungeon_feature_type nf = env.grid(n);
+            if (cell_is_solid(n) || nf == DNGN_DEEP_WATER || nf == DNGN_LAVA)
+                continue;
+            seen.insert(n);
+            q.push_back(n);
+        }
+    }
+    fprintf(f, "{\"k\":\"conn\",\"turn\":%d,\"place\":%s,\"real_down\":%d,"
+               "\"real_up\":%d,\"real_branch\":%d,\"deep_water\":%d,\"lava\":%d,"
+               "\"bfs_reach\":%d,\"bfs_down\":%d,\"bfs_up\":%d,\"bfs_branch\":%d}\n",
+            you.num_turns, _json_str(level_id::current().describe()).c_str(),
+            real_down, real_up, real_branch, deep_water, lava,
+            bfs_reach, bfs_down, bfs_up, bfs_branch);
+    fflush(f);
+}
+
 static void _telemetry_tick(command_type chosen, const char *policy)
 {
     FILE *f = _telem_file();
     if (!f)
         return;
+
+    // One connectivity dump per level (investigation: are this level's stairs
+    // reachable, or just unexplored?).
+    static level_id s_conn_level;
+    if (level_id::current() != s_conn_level)
+    {
+        s_conn_level = level_id::current();
+        _emit_connectivity(f);
+    }
 
     const int turn = you.num_turns;
     const bool turn_changed = (turn != s_last_telem_turn);
