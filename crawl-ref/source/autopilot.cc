@@ -1318,20 +1318,30 @@ static command_type _policy_buff()
     // branch). Two parts: (1) conserve berserk on a fight we already win comfortably
     // unbuffed (>2x time margin) so it is off cooldown -- and we are not exhausted --
     // for the next harder monster; (2) raise Trog's Hand first to sustain the rage.
-    const bool subbr = (parent_branch(level_id::current().branch) == BRANCH_LAIR);
+    // Berserk discipline EVERYWHERE now (was sub-branch-only): conserve berserk on a
+    // fight we already win comfortably unbuffed (>2x time margin), so it is OFF COOLDOWN
+    // -- and we are not left exhausted -- for the next genuinely dangerous monster. seed
+    // 30 died at D:7 because it had wasted berserk on minor Dungeon fights and a
+    // two-headed ogre then bursted it with berserk unavailable. We still berserk any
+    // risky fight that berserk turns into a sure kill (packs, ogres) -- only TRIVIAL
+    // fights are skipped, so this strictly improves berserk timing.
     monster *bprim = _nearest_hostile();
     bool do_berserk = true;
-    if (subbr && bprim)
+    if (bprim)
     {
         const fight_eval fe = _eval_fight(bprim);
-        const double margin = 1.5 + 0.25 * max(0, fe.pack - 2);
-        const bool sure_kill = (fe.clear_rounds * 0.5) * margin < fe.die_rounds * 1.5;
-        const bool risky = fe.die_rounds < fe.clear_rounds * 2.0;
-        do_berserk = risky && sure_kill;
+        // Berserk when EITHER (a) a NASTY-threat monster is in play -- the damage model
+        // UNDER-estimates these (it rated the two-headed ogre that bursted seed 30 at
+        // D:7 a "comfortable win", so it fought unbuffed and died), so trust the engine
+        // threat level over the model; OR (b) the model itself says we don't win with a
+        // >2x time margin. Otherwise conserve (comfortable non-nasty fight) so berserk
+        // is off cooldown for the next real threat.
+        do_berserk = s.max_threat >= MTHRT_NASTY
+                  || fe.die_rounds < fe.clear_rounds * 2.0;
     }
     if (do_berserk)
     {
-        if (subbr && !you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
+        if (!you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
             return CMD_NEXT_CMD;
         if (_invoke(ABIL_TROG_BERSERK))
             return CMD_NEXT_CMD;
@@ -2140,12 +2150,13 @@ static bool _is_any_stair(dungeon_feature_type f)
 // of it (fighting/peeling near the escape), then move to the next stair, and only
 // when every known stair's radius is swept fall through to normal full-explore.
 // Stateful + resumable: a combat/retreat/peel interruption returns control to the
-// higher policies and the sweep resumes from its saved anchor afterwards. Runs in
-// EVERY branch now (the only goal is seed 30 to the rune; staying near a stair so a
-// pack can be stairdanced/escaped helps in the Dungeon too -- the bot died at D:7
-// surrounded in the open far from any stair). A REAL radius (AP_SWEEP_R, default 12)
-// segments the level into stair-neighbourhoods, instead of the old 35 that covered a
-// whole level from the first anchor (making the staging a no-op).
+// higher policies and the sweep resumes from its saved anchor afterwards. NON-DUNGEON
+// only: full stair-anchored exploration matters in the open Lair/Swamp (where the bot
+// gets surrounded far from a stair), but in the Dungeon it OVER-explores -- which let
+// Trog piety DECAY below 30 (sparse kills over many wander turns), disabling Berserk
+// the whole run and getting seed 30 bursted at D:7 with no berserk available. The
+// Dungeon's corridor exploration already keeps it near stairs. A REAL radius
+// (AP_SWEEP_R, default 12) segments the level instead of the old 35 (a no-op).
 static command_type _policy_stair_sweep()
 {
     if (getenv("AP_NOSWEEP"))
@@ -2158,6 +2169,9 @@ static command_type _policy_stair_sweep()
     static vector<coord_def> swept;       // anchors whose radius is done
     static coord_def       anchor;        // current anchor (origin = none chosen)
     static bool            finished = false;
+
+    if (level_id::current().branch == BRANCH_DUNGEON)
+        return CMD_NO_CMD;                 // Dungeon: corridor explore, preserve piety
 
     const level_id here = level_id::current();
     if (here != sweep_lvl)                 // new level: restart the sweep
