@@ -34,12 +34,17 @@ Branch: `auto-player` (from tag `0.34.1`).
 - Build (console): `cd crawl-ref/source && make -j"$(nproc)"`.
 - First-ever launch builds the sqlite game DBs (slow ~7s). Pre-build once:
   `./crawl --builddb` (writes `saves/db` + `saves/des`).
-- **Incremental builds are ~2.4s** because the autopilot logic lives entirely in
-  `autopilot.cc`. KEEP IT THAT WAY: do NOT move autopilot config/state into
-  widely-included headers (`state.h`, `options.h`, `command-type.h`) or add new
-  `command_type` values — that triggers a near-full rebuild. Editing `main.cc`,
-  `initfile.cc`, or `player-stats.cc` costs ~30–70s each (big TUs); only touch
-  them for the stable hooks, not for tuning.
+- **Incremental builds are FAST (~4s wall, measured) for an `autopilot.cc`-only edit**
+  (compile autopilot.o + build.h/version.o + link). KEEP IT THAT WAY: do NOT move
+  autopilot config/state into widely-included headers (`state.h`, `options.h`,
+  `command-type.h`) or add new `command_type` values — that triggers a near-full
+  rebuild. Editing `main.cc`, `initfile.cc`, `player-stats.cc`, or `autopilot.h`
+  costs ~19s (measured, big/widely-included TUs); only touch them for the stable
+  hooks, not for tuning.
+- **Iteration speed (measured, headless fast mode):** a full run from turn 0 to death
+  is **~14s wall** (seed 30 currently dies at Swamp:1, ~turn 7100). So the
+  edit→build→run loop is ≈ 4s + 14s ≈ **under 20s**; deeper runs scale up (~500
+  game-turns/s).
 
 ## Run (real play, with rendering)
 ```
