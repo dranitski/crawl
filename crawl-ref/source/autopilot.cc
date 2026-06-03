@@ -1109,6 +1109,11 @@ static command_type _policy_position()
 }
 
 // ----------------------------------------------------------------------------
+// Forward decls for telemetry helpers used by the explore policy above (defined
+// far below with the rest of the telemetry code).
+static FILE *_telem_file();
+static string _json_str(const string &s);
+
 // Strategy / mode layer: specific, composable, multi-turn situation handlers
 // that sit ABOVE the general tactical policies. Each mode is a precise matcher +
 // a multi-turn action; a mode stays in control while its situation persists. New
@@ -2358,8 +2363,17 @@ static command_type _policy_explore()
         if (fs != CMD_NO_CMD)
             return fs;
         // Nothing unseen reachable at all: the level is CLEARED. Record it so
-        // peel_herd may safely retreat onto it (s_cleared_levels).
-        s_cleared_levels.insert(level_id::current());
+        // peel_herd may safely retreat onto it (s_cleared_levels). Emit a one-shot
+        // telemetry event the first time each level is cleared -- the PASS signal for
+        // the death-checkpoint test harness ("level fully explored").
+        const level_id cl = level_id::current();
+        if (!s_cleared_levels.count(cl))
+        {
+            s_cleared_levels.insert(cl);
+            if (FILE *f = _telem_file())
+                fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s}\n",
+                        you.num_turns, _json_str(cl.describe()).c_str());
+        }
     }
     return CMD_NO_CMD;
 }

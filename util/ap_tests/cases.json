@@ -1,0 +1,102 @@
+[
+ {
+  "seed": 3,
+  "place": "D:1",
+  "outcome": "trapped"
+ },
+ {
+  "seed": 8,
+  "place": "D:2",
+  "outcome": "died"
+ },
+ {
+  "seed": 11,
+  "place": "D:2",
+  "outcome": "died"
+ },
+ {
+  "seed": 13,
+  "place": "D:2",
+  "outcome": "trapped"
+ },
+ {
+  "seed": 12,
+  "place": "D:3",
+  "outcome": "died"
+ },
+ {
+  "seed": 17,
+  "place": "D:3",
+  "outcome": "died"
+ },
+ {
+  "seed": 18,
+  "place": "D:3",
+  "outcome": "died"
+ },
+ {
+  "seed": 5,
+  "place": "D:4",
+  "outcome": "died"
+ },
+ {
+  "seed": 6,
+  "place": "D:4",
+  "outcome": "trapped"
+ },
+ {
+  "seed": 7,
+  "place": "D:4",
+  "outcome": "died"
+ },
+ {
+  "seed": 9,
+  "place": "D:4",
+  "outcome": "trapped"
+ },
+ {
+  "seed": 16,
+  "place": "D:5",
+  "outcome": "died"
+ },
+ {
+  "seed": 20,
+  "place": "D:5",
+  "outcome": "died"
+ },
+ {
+  "seed": 1,
+  "place": "D:6",
+  "outcome": "died"
+ },
+ {
+  "seed": 19,
+  "place": "D:6",
+  "outcome": "died"
+ },
+ {
+  "seed": 14,
+  "place": "D:7",
+  "outcome": "died"
+ },
+ {
+  "seed": 52,
+  "place": "D:8",
+  "outcome": "died"
+ },
+ {
+  "seed": 2,
+  "place": "D:9",
+  "outcome": "died"
+ },
+ {
+  "seed": 4,
+  "place": "Lair:2",
+  "outcome": "died"
+ },
+ {
+  "seed": 15,
+  "place": "Sewer",
+  "outcome": "trapped"
+ }
+]
