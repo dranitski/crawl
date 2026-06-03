@@ -1630,8 +1630,9 @@ static command_type _policy_retreat()
     const bool asc = _safe_to_ascend();
     if (asc && _is_up_stair(f))
         return CMD_GO_UPSTAIRS;
-    if (_is_stone_down(f))
-        return CMD_GO_DOWNSTAIRS;
+    // NEVER flee DOWN: descending abandons the current level (which we must fully
+    // explore before leaving) and dives a losing character deeper -- seed 2 fled down
+    // at low HP and died on D:5 with D:4 uncleared. Flee UP to a cleared level, or fight.
 
     // Fleeing on FOOT from a ranged attacker is futile -- its bolts/orbs travel and
     // grind us down while we run for a distant stair (an orb spider's orb of
@@ -1642,11 +1643,12 @@ static command_type _policy_retreat()
     if (_ranged_threat(m))
         return CMD_NO_CMD;
 
-    coord_def st = asc ? _nearest_feat(_is_up_stair) : coord_def();
-    if (st.origin())
-        st = _nearest_feat(_is_stone_down);
-    if (!st.origin())
-        return _step_toward(st);
+    if (asc)
+    {
+        const coord_def st = _nearest_feat(_is_up_stair);
+        if (!st.origin())
+            return _step_toward(st);
+    }
     return CMD_NO_CMD; // nowhere to flee; stand and fight
 }
 
@@ -2782,6 +2784,14 @@ static command_type _policy_descend()
 {
     const branch_type br = level_id::current().branch;
     const dungeon_feature_type hf = env.grid(you.pos());
+
+    // Never DESCEND while a hostile is in view: fully CLEAR the level first. Descending
+    // mid-fight abandons the level un-cleared (and dives a possibly-losing character
+    // deeper) -- seed 2 walked off D:4 onto a down-stair with orc wizards still up and
+    // died on D:5, never clearing D:4. Handle the monsters (combat/wait), then descend.
+    // Temple is exempt (no rune/monsters; leaving it is pure navigation).
+    if (br != BRANCH_TEMPLE && _nearest_hostile())
+        return CMD_NO_CMD;
 
     // The Temple holds no rune and only goes up: once we've explored it (joined a
     // god or confirmed it has none), leave via the branch exit (DNGN_EXIT_TEMPLE,
