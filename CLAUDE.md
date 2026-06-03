@@ -92,6 +92,20 @@ Branch: `auto-player` (from tag `0.34.1`).
   the autopilot drives purely via APIs. `CRAWL_AUTOPILOT_LOG=/path` = lighter
   place-change + decision-trace log (legacy).
 
+## Winning-morgue reference (how strong players actually play)
+- **Tool: `tools/morgues/fetch-morgues.py`** — downloads DCSS 0.34 tournament winning
+  morgues (stdlib only). The curated URL list `tools/morgues/0-34-winning-morgues.txt`
+  (one per Mi background) and any fetched `morgue-*.txt` are **gitignored — do NOT commit
+  them**. Fetch one directly with `curl <url> -o /tmp/x.txt`; to discover more:
+  `python3 tools/morgues/fetch-morgues.py --runes 3 -o /tmp/morgues`.
+- **Read the morgue NOTES timeline** (`grep -E "^ *[0-9]+ \| "`) for milestone XL/turn:
+  when they entered the Lair, found sub-branch entrances, and **got each rune**.
+- **KEY LESSON from the MiFi 15-rune winner (Mneme):** first rune at **XL16** (Shoals:4).
+  They found sub-branch entrances at XL13 but did **NOT** dive — they cleared the FULL
+  Lair + portal vaults (Sewer/Ossuary/Gauntlet/Necropolis) + deeper Dungeon to ~XL15-16
+  FIRST, then dove. **Our bot dives the Swamp at XL11 — ~5 XL too early.** So: level up
+  (full Lair + portals) before any sub-branch dive; do portal vaults for XP/gear.
+
 ## Performance (profiled with perf — needs `sudo sysctl kernel.perf_event_paranoid=1`)
 The autopilot's own logic is only ~9% of CPU (pathfinding ~3%). Two big wins:
 1. **Startup DB rebuild was the killer.** A fresh `-dir` makes crawl rebuild its
