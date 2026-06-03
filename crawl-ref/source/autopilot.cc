@@ -998,29 +998,28 @@ static command_type _mode_peel_herd()
     if (herd < herd_min)
         return CMD_NO_CMD;                 // not a herd: let normal combat handle it
 
-    // Peel at the NEAREST stair of EITHER direction. The single branch exit can be
-    // far across an open Lair level (seed 30 got surrounded ~35 tiles from it and
-    // couldn't reach it); the scattered DOWN stairs are usually closer, and peeling
-    // DOWN both splits the herd and progresses toward the rune. HOLD on the stair
-    // and take it the instant 1-2 are adjacent so only those few follow.
-    const dungeon_feature_type hf = env.grid(you.pos());
-    if (_is_up_or_exit(hf))
-        return s.adjacent >= 1 ? CMD_GO_UPSTAIRS : CMD_WAIT;
-    if (_is_down_stair(hf))
-        return s.adjacent >= 1 ? CMD_GO_DOWNSTAIRS : CMD_WAIT;
-    const coord_def up = _nearest_feat(_is_up_or_exit);
+    // Prefer peeling DOWN to a fresh, deeper level: it splits the herd AND
+    // progresses toward the rune, and AVOIDS peeling UP into an uncleared level --
+    // which MERGES the two levels' packs (a 9-monster surround killed seed 30 at
+    // Lair:2 when it danced up into an uncleared Lair:1). Fall back to the up/exit
+    // only if no down stair is reachable. HOLD on the stair and take it the instant
+    // 1-2 are adjacent so only those few follow.
     const coord_def dn = _nearest_feat(_is_down_stair);
-    coord_def t;
-    if (up.origin())        t = dn;
-    else if (dn.origin())   t = up;
-    else t = grid_distance(you.pos(), up) <= grid_distance(you.pos(), dn) ? up : dn;
-    if (!t.origin())
+    const coord_def up = _nearest_feat(_is_up_or_exit);
+    const bool go_down = !dn.origin();
+    const coord_def t = go_down ? dn : up;
+    if (t.origin())
+        return CMD_NO_CMD;                  // no reachable stair: fall through
+    if (you.pos() == t)
     {
-        const command_type step = _step_toward(t);
-        if (step != CMD_NO_CMD)
-            return step;                   // move to the nearest stair
+        if (s.adjacent < 1)
+            return CMD_WAIT;                // hold; let the herd come to the stair
+        return go_down ? CMD_GO_DOWNSTAIRS : CMD_GO_UPSTAIRS;
     }
-    return CMD_NO_CMD;                      // no reachable stair: fall through
+    const command_type step = _step_toward(t);
+    if (step != CMD_NO_CMD)
+        return step;                       // move to the chosen stair
+    return CMD_NO_CMD;                      // unreachable: fall through
 }
 
 // True stairdancing: against a pack too big to fight head-on at a dangerous depth,
