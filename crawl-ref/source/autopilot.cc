@@ -33,6 +33,7 @@
 #include "ability.h"
 #include "ability-type.h"
 #include "act-iter.h"
+#include "branch.h"
 #include "cio.h"
 #include "coord.h"
 #include "god-type.h"
@@ -1237,24 +1238,47 @@ static command_type _policy_buff()
     // EV and damage on every swing -- and is reachable at the piety we actually
     // reach, unlike Trog's higher-rank payload. _invoke no-ops if not worshipped
     // or below rank, so both gods' buff paths are safe to list unconditionally.
+    // Heroism/Finesse (Okawaru) cost no exhaustion -- always fine.
     if (_invoke(ABIL_OKAWARU_HEROISM))
         return CMD_NEXT_CMD;
     if (s.max_threat >= MTHRT_NASTY && _invoke(ABIL_OKAWARU_FINESSE))
         return CMD_NEXT_CMD;
-    // Trog's Berserk is free and on demand -- the strongest melee buff we have.
-    if (_invoke(ABIL_TROG_BERSERK))
-        return CMD_NEXT_CMD;
-    // Against a genuinely nasty pack, summon Brothers in Arms: berserk allies that
-    // absorb the pack's attacks and add damage -- the best answer to the surround-
-    // bursts that otherwise cap us at the Lair entrance.
+
+    // BERSERK math (user guidance) -- applied ONLY in Lair sub-branches (Swamp etc.),
+    // where back-to-back hard monsters + the post-berserk exhaustion is the killer.
+    // Outside sub-branches we berserk unconditionally as before, so the (fragile,
+    // deterministic) D:1->Lair path that reliably reaches the Swamp is UNCHANGED --
+    // gating berserk in the Dungeon/Lair forks that path to an earlier death.
+    // In a sub-branch: berserk only for a DECISIVE kill (berserking a fight we won't
+    // surely win just leaves us EXHAUSTED + slowed mid-fight = a death sentence).
+    // Project berserk (~2x cleave DPR via +damage & faster swings, +50% max HP): we
+    // must clear the engaged pack comfortably before it could drop us. And raise
+    // Trog's Hand FIRST so its regen sustains us through the rage and speeds the
+    // post-berserk recovery (we then rest off the exhaustion -- see _policy_rest).
+    const bool subbr = (parent_branch(level_id::current().branch) == BRANCH_LAIR);
+    monster *bprim = _nearest_hostile();
+    bool do_berserk = true;
+    if (subbr && bprim)
+    {
+        const fight_eval fe = _eval_fight(bprim);
+        const double margin = 1.5 + 0.25 * max(0, fe.pack - 2);
+        do_berserk = (fe.clear_rounds * 0.5) * margin < fe.die_rounds * 1.5;
+    }
+    if (do_berserk)
+    {
+        if (subbr && !you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
+            return CMD_NEXT_CMD;
+        if (_invoke(ABIL_TROG_BERSERK))
+            return CMD_NEXT_CMD;
+        if (s.max_threat >= MTHRT_NASTY)
+            if (item_def *p = _find_potion(POT_BERSERK_RAGE))
+                if (you.can_go_berserk(true, true) && drink(p))
+                    return CMD_NEXT_CMD;
+    }
+    // Brothers in Arms (no exhaustion): berserk allies that absorb a nasty pack's
+    // attacks -- worth it even when our own melee isn't a sure kill.
     if (s.max_threat >= MTHRT_NASTY && _invoke(ABIL_TROG_BROTHERS_IN_ARMS))
         return CMD_NEXT_CMD;
-    // Berserk potion for the truly nasty fights (huge for a Minotaur); otherwise
-    // Might (pure upside, no exhaustion) to crush packs faster.
-    if (s.max_threat >= MTHRT_NASTY)
-        if (item_def *p = _find_potion(POT_BERSERK_RAGE))
-            if (you.can_go_berserk(true, true) && drink(p))
-                return CMD_NEXT_CMD;
     if (item_def *p = _find_potion(POT_MIGHT))
         if (drink(p))
             return CMD_NEXT_CMD;
@@ -1424,10 +1448,19 @@ static command_type _policy_rest()
 {
     if (_nearest_hostile())
         return CMD_NO_CMD;
-    // Recover only when meaningfully hurt. Topping off after every scratch used
-    // to burn ~45% of all turns (rest-to-full fires once per call); that both
-    // wasted the time budget and multiplied monster exposure. We rest to full
-    // separately just before descending (see _policy_descend).
+    // In a Lair sub-branch, after a BERSERK recover FULLY before doing anything else:
+    // rest off the exhaustion/slow and back to full HP, so we never walk into the
+    // next fight slowed or low -- the death sentence the user flagged. (CMD_REST
+    // heals to full; the ~15-20 turn exhaustion/slow expires during that rest. At
+    // full HP but still slowed, wait it out so we don't engage at reduced speed.)
+    // Sub-branch-gated so the deterministic pre-Swamp path stays unchanged.
+    if (parent_branch(level_id::current().branch) == BRANCH_LAIR
+        && (you.duration[DUR_EXHAUSTED] || you.duration[DUR_SLOW]))
+    {
+        return you.hp < you.hp_max ? CMD_REST : CMD_SAFE_WAIT;
+    }
+    // Otherwise recover only when meaningfully hurt. Topping off after every scratch
+    // used to burn ~45% of all turns; we also rest to full just before descending.
     if (you.hp * 100 < you.hp_max * 50)
         return CMD_REST;
     return CMD_NO_CMD;
