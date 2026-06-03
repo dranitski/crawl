@@ -873,6 +873,30 @@ static int _open_neighbors(const coord_def &p)
     return n;
 }
 
+// A swarm dominated by blink frogs. Peeling to a stair or backing into a choke is
+// FUTILE against teleporters -- they blink straight to us regardless of corners or
+// stairs -- so those repositioning matchers just burn turns we should spend
+// attacking (seed 30 thrashed peel_herd<->reach_choke<->combat against a 4-7 blink
+// frog swarm at Lair:2 and bled out). When this holds, the repositioning modes
+// stand down and let combat (with the buff policy's berserk) cleave them in place.
+static bool _blinker_swarm()
+{
+    int blink = 0, tot = 0;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood() || grid_distance(you.pos(), m->pos()) > 5)
+        {
+            continue;
+        }
+        ++tot;
+        if (m->type == MONS_BLINK_FROG)
+            ++blink;
+    }
+    return tot > 0 && blink * 2 >= tot;     // half or more are blinkers
+}
+
 // Reach a choke against a herd we can't out-trade in the open. In open Lair terrain
 // a fast herd (wolves) closes before `position`'s within-2 trigger reacts, so the bot
 // gets enveloped and worn down (open-terrain attrition killed seed 30 at Lair:2 even
@@ -885,6 +909,8 @@ static command_type _mode_reach_choke()
 {
     if (level_id::current().branch == BRANCH_DUNGEON)
         return CMD_NO_CMD;
+    if (_blinker_swarm())
+        return CMD_NO_CMD;                  // can't choke teleporters; fight in place
     if (you.hp * 100 < you.hp_max * 40)
         return CMD_NO_CMD;                  // too hurt; survival/retreat own it
     if (_open_neighbors(you.pos()) <= 3)
@@ -1057,6 +1083,8 @@ static command_type _mode_peel_herd()
     if (const char *t = getenv("AP_T"))     // A/B knob: "nopeel" disables peeling
         if (string(t).find("nopeel") != string::npos)
             return CMD_NO_CMD;
+    if (_blinker_swarm())
+        return CMD_NO_CMD;                  // can't peel teleporters; fight in place
 
     monster *prim = _nearest_hostile();
     if (!prim)
