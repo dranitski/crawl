@@ -897,6 +897,32 @@ static bool _blinker_swarm()
     return tot > 0 && blink * 2 >= tot;     // half or more are blinkers
 }
 
+// True if every hostile within striking range is a TRIVIAL monster we kill without
+// help. Used to CONSERVE berserk: spending it (and its exhaustion cooldown) on
+// swamp worms leaves us unable to re-berserk when the real Swamp burst threat
+// (bunyip / goliath frog / bog body) lands a few turns later -- which is how seed 30
+// keeps dying on Swamp:1. This is a per-MONSTER-TYPE list, NOT the damage model
+// (which mis-gated berserk in BOTH directions: clear_rounds<2 suppressed a needed
+// berserk vs Edmund+gnolls, incoming-DPR<10 vs a komodo dragon). The Lair has no
+// swamp worms, so this never disturbs the tuned Lair fights.
+static bool _only_trivial_near()
+{
+    int n = 0;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood() || grid_distance(you.pos(), m->pos()) > 2)
+        {
+            continue;
+        }
+        ++n;
+        if (m->type != MONS_SWAMP_WORM)
+            return false;
+    }
+    return n > 0;
+}
+
 // Reach a choke against a herd we can't out-trade in the open. In open Lair terrain
 // a fast herd (wolves) closes before `position`'s within-2 trigger reacts, so the bot
 // gets enveloped and worn down (open-terrain attrition killed seed 30 at Lair:2 even
@@ -1200,6 +1226,12 @@ static command_type _policy_buff()
     const bool pack  = s.within2 >= cfg().buff_pack;
     const bool tough = s.adjacent >= 1 && s.max_threat >= MTHRT_TOUGH;
     if (!pack && !tough)
+        return CMD_NO_CMD;
+
+    // Conserve berserk vs a trivial-only fight (swamp worms) so it is off cooldown
+    // for the Swamp's real burst threats (bunyip/goliath frog/bog body). See
+    // _only_trivial_near -- per-monster-type, so the Lair is untouched.
+    if (_only_trivial_near())
         return CMD_NO_CMD;
 
     // Okawaru's Heroism (rank 1, piety>=30) is a flat skill boost -- +to-hit, AC,
