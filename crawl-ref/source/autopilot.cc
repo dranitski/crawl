@@ -37,8 +37,10 @@
 #include "cio.h"
 #include "coord.h"
 #include "god-type.h"
+#include "cloud.h"
 #include "coordit.h"
 #include "disable-type.h"
+#include "nearby-danger.h"
 #include "end.h"
 #include "files.h"
 #include "env.h"
@@ -680,6 +682,10 @@ static item_def *_find_unid_scroll()
 // is no reachable next step. Moving into a hostile resolves as an attack.
 static command_type _step_toward(const coord_def &target)
 {
+    if (target == you.pos())
+        return CMD_NO_CMD;          // already here: a (0,0) "step" ASSERTs in
+                                    // direction_to_command (crashed seed 4 when
+                                    // _nearest_down_avoiding probed the stair we stood on)
     if (grid_distance(you.pos(), target) <= 1)
     {
         const coord_def d = target - you.pos();
@@ -705,6 +711,13 @@ static command_type _step_toward(const coord_def &target)
         return CMD_NO_CMD;
 
     const coord_def d = next - you.pos();
+    // pathfind(RMODE_TRAVEL) usually returns the next ADJACENT step, but for some
+    // far / awkward-to-reach targets it returns a non-adjacent waypoint; feeding that
+    // to direction_to_command ASSERTs (travel.cc:1280) and crashes the game (seed 4
+    // crashed routing to a far down-stair once _nearest_down_avoiding probed every
+    // stair). Treat a non-unit step as "can't step there" instead of asserting.
+    if (abs(d.x) > 1 || abs(d.y) > 1)
+        return CMD_NO_CMD;
     return direction_to_command(d.x, d.y);
 }
 
@@ -765,6 +778,16 @@ static bool s_temple_done = false;
 // monsters we keep missing, smiters, inner flame).
 static int s_hp_drop_last_turn = 0;
 
+// STANDOFF flag (set in _decide once per game turn): true when a hostile is in view
+// but for many turns we've made NO combat progress -- not closing on it, dealing it no
+// damage, taking none, and never adjacent. That means the in-view foes are effectively
+// UNREACHABLE (walled off / across terrain we can't path; a troll behind a wall on D:8,
+// a zombie across a gap on D:4). Such foes can neither be attacked nor reach us, so the
+// bot must STOP staring at them: explore/clear/descend treat them as non-blocking and
+// finish the level. Visible in telemetry (pol becomes explore/descend), not a hidden
+// reroute -- the OLD watchdog masked exactly this as 20k "alive" turns.
+static bool s_standoff = false;
+
 // Join a melee god, per the user's rule: prefer **Okawaru over Trog** when BOTH
 // are available; otherwise join whichever is seen FIRST. At the Ecumenical Temple,
 // explore the WHOLE temple before deciding (so all altars are known, then apply the
@@ -818,6 +841,13 @@ static command_type _policy_god()
 // runs; this is the single biggest lever found in the death telemetry.
 static command_type _policy_survival()
 {
+    // Cure CONFUSION immediately if we can (curing removes it): being confused in a
+    // fight is lethal -- every move randomizes -- so a curing potion is well spent
+    // even at high HP. Checked before the HP gate.
+    if (you.confused())
+        if (item_def *p = _find_potion(POT_CURING))
+            if (drink(p))
+                return CMD_NEXT_CMD;
     // Cure serious poison before it ticks us to death -- this can happen from a
     // high HP bar (killer bees, adders), so it is checked before the HP gate.
     // poison_survival() is the HP we'd be left with after all queued poison.
@@ -929,6 +959,40 @@ static command_type _policy_survival()
     return CMD_NO_CMD;
 }
 
+// CONFUSED: do not MOVE. The engine randomizes every move/attack direction while
+// confused (_adjust_confused_movement), so trying to reposition, flee, or close
+// distance staggers us into more enemies / hazards -- exactly how an orc wizard's
+// confusion ground seed 2 (D:4) and seed 1 (D:5) to death. The right play is to STAND:
+// if a foe is adjacent, swing (a confused war-axe swing still lands on a random
+// adjacent tile, and CLEAVE hits the rest); otherwise WAIT the confusion out (it is
+// short) while regen ticks. A SPECIFIC matcher gated on you.confused(): fires in zero
+// already-passing cases. Runs just below survival (which can quaff curing to cure it)
+// and ABOVE every repositioning policy (all of which move = lethal while confused).
+static command_type _mode_confused_hold()
+{
+    if (!you.confused())
+        return CMD_NO_CMD;
+    monster *nm = _nearest_hostile();
+    if (!nm)
+        return CMD_NO_CMD;              // no fight: let rest/explore (engine blocks
+                                        // confused travel anyway); don't force a wait
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        if (grid_distance(you.pos(), m->pos()) <= 1)
+        {
+            const coord_def d = m->pos() - you.pos();
+            return direction_to_command(d.x, d.y);   // swing (randomized, but cleaves)
+        }
+    }
+    return CMD_WAIT;                     // foe near but not adjacent: hold, don't stagger
+}
+
 // Number of non-solid (steppable-into for a monster) tiles around a cell -- a
 // proxy for how many enemies can attack something standing there. A corridor is
 // 2, a doorway/corner ~3, an open room 5-8.
@@ -1001,6 +1065,66 @@ static bool _only_trivial_near()
 // narrower `position`. Non-Dungeon only: in the Dungeon's corridors/rooms,
 // repositioning is counterproductive (stairdance + corridor fighting already handle
 // packs) -- firing it there made seed 30 dance around a winnable D:6 gnoll and die.
+// VS A SUMMONER: when summoned monsters are in view, a summoner (Eustachio etc.) is
+// flooding the field; fighting in the OPEN lets the summons surround us faster than we
+// can kill them (Eustachio's imps swarmed xl5 seed 6 at D:4). Back to a 1-wide
+// chokepoint so the summons funnel single-file (we cleave them as they arrive) and the
+// summoner can only be reached through the same throat. Fires EVEN once a summon is
+// adjacent (unlike reach_choke), because against an ever-replenishing flood the choke
+// matters more than the one adjacent minion. SPECIFIC: gated on a summon being present,
+// so it never disturbs an ordinary fight.
+static command_type _mode_vs_summoner()
+{
+    if (you.hp * 100 < you.hp_max * 45)
+        return CMD_NO_CMD;                  // too hurt; survival/retreat own it
+    bool any_summoned = false;
+    int cnt = 0;
+    coord_def sum;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        if (m->is_summoned())
+            any_summoned = true;
+        if (grid_distance(you.pos(), m->pos()) <= 6) { sum += m->pos(); ++cnt; }
+    }
+    if (!any_summoned || cnt == 0)
+        return CMD_NO_CMD;                  // no summon-flood in play
+    if (_open_neighbors(you.pos()) <= 2)
+        return CMD_NO_CMD;                  // already in a 1-wide choke; hold and cleave
+    const coord_def cen(sum.x / cnt, sum.y / cnt);
+    const int here_cen = grid_distance(you.pos(), cen);
+    int best_exp = _open_neighbors(you.pos());
+    coord_def best;
+    bool found = false;
+    for (adjacent_iterator ai(you.pos()); ai; ++ai)
+    {
+        const coord_def p = *ai;
+        if (!in_bounds(p))
+            continue;
+        const dungeon_feature_type f = env.grid(p);
+        if (!you.can_pass_through_feat(f) || !you.is_habitable_feat(f)
+            || is_feat_dangerous(f) || feat_is_trap(f) || monster_at(p))
+        {
+            continue;
+        }
+        if (grid_distance(p, cen) < here_cen)
+            continue;                       // never step toward the flood
+        const int e = _open_neighbors(p);
+        if (e < best_exp) { best_exp = e; best = p; found = true; }
+    }
+    if (found)
+    {
+        const coord_def d = best - you.pos();
+        return direction_to_command(d.x, d.y);
+    }
+    return CMD_NO_CMD;
+}
+
 static command_type _mode_reach_choke()
 {
     // Runs EVERYWHERE now (was non-Dungeon): a real pack (>=3 within 6) in the open
@@ -1432,7 +1556,9 @@ static command_type _policy_stairdance()
             return CMD_GO_UPSTAIRS;      // followers adjacent -> peel them up
         if (ranged)
             return CMD_NO_CMD;           // don't stall on the stair under ranged fire
-        return CMD_SAFE_WAIT;            // melee pack closing -> lure them to the stair
+        return CMD_WAIT;                 // melee pack closing -> lure them to the stair
+                                         // (CMD_WAIT, not CMD_SAFE_WAIT: the latter is a
+                                         //  NO-OP with a monster in view -> busy-loop)
     }
     // Not on a stair, and already engaged (adj>=1): walking to a far stair only
     // helps vs a MELEE pack (they follow single-file -> peel). Vs a CASTER warband it
@@ -1768,9 +1894,19 @@ static command_type _policy_combat()
         return CMD_NO_CMD;
 
     const bool focus = cfg().focus_ranged;
+    // SUMMONER FIRST: if any visible hostile is a SUMMON, the real threat is whatever
+    // summoned it -- a summoner out-produces our kills if we chew on its disposable
+    // minions (Eustachio's iron/crimson imps swarmed seed 6 at D:4). Target the
+    // NON-summoned monster(s) first so the flood stops at the source. Gated on a summon
+    // actually being present, so it never reorders an ordinary fight.
+    bool any_summoned = false;
+    for (const monster *m : hostiles)
+        if (m->is_summoned()) { any_summoned = true; break; }
     stable_sort(hostiles.begin(), hostiles.end(),
-        [focus](const monster *a, const monster *b)
+        [focus, any_summoned](const monster *a, const monster *b)
         {
+            if (any_summoned && a->is_summoned() != b->is_summoned())
+                return !a->is_summoned(); // the summoner / real monster first
             if (focus && _ranged_threat(a) != _ranged_threat(b))
                 return _ranged_threat(a); // ranged threats first
             // Then KILL THE WEAKEST first: fewest HP -> dies soonest -> removes an
@@ -1821,6 +1957,13 @@ static command_type _policy_combat()
         if (m->has_ench(ENCH_INNER_FLAME) && hostiles.size() > 1)
             continue;
         const int md = grid_distance(you.pos(), m->pos());
+        // STANDOFF: we've made no progress for many turns -> the non-adjacent foes are
+        // unreachable (we can't path to them, they can't reach us). Don't chase the
+        // pathfinder's misleading closest-approach step (it ping-pongs us against a wall
+        // -- seed 6 D:4 zombie) or hold cover forever (seed 2 D:8 troll). Skip them so
+        // explore/clear/descend finish the level; still attack anything ADJACENT.
+        if (s_standoff && md > 1)
+            continue;
         if (group && in_cover && md > 1 && md <= 3 && !_ranged_threat(m))
         {
             held_for_cover = true;   // a melee foe closing -> hold cover, don't chase
@@ -1831,7 +1974,10 @@ static command_type _policy_combat()
             return c;
     }
     if (held_for_cover)
-        return CMD_SAFE_WAIT;        // hold the chokepoint; they come single-file
+        return CMD_WAIT;             // hold the chokepoint; they come single-file
+                                     // (CMD_WAIT, not CMD_SAFE_WAIT: the latter does
+                                     //  NOTHING with a monster in view -> busy-loop that
+                                     //  the spin watchdog now (correctly) suicides on)
     return CMD_NO_CMD;
 }
 
@@ -1842,16 +1988,47 @@ static command_type _policy_rest()
 {
     if (_nearest_hostile())
         return CMD_NO_CMD;
+    // CMD_REST only elapses a turn if the engine ACTUALLY rests. Two ways it no-ops
+    // (and busy-loops -> now suicides): (1) a regeneration-inhibiting monster in LOS,
+    // incl. invisible/sensed ones _nearest_hostile() misses; can_rest_here() catches
+    // that. (2) a lingering damaging CLOUD in LOS (a bombardier beetle's gas) aborts
+    // rest with ZERO turns even when can_rest_here()/i_feel_safe() are true and the
+    // cloud isn't on our tile -- undetectable up front, so we OBSERVE it: if our last
+    // CMD_REST did not advance the game turn, don't re-issue it. Falling through to
+    // explore/descend then MOVES us (regen happens passively each step, and we walk
+    // clear of the cloud / inhibitor), which both heals us and breaks the loop.
+    static int s_last_rest_turn = -1;       // num_turns at which we last RETURNED rest
+    auto rest = [&]() -> command_type
+    {
+        if (you.num_turns == s_last_rest_turn)
+            return CMD_NO_CMD;              // it just no-op'd this turn: don't loop
+        s_last_rest_turn = you.num_turns;
+        return CMD_REST;
+    };
+    const bool restable = can_rest_here(false);
     // After a BERSERK, recover FULLY before doing anything else (EVERYWHERE): rest off
     // the exhaustion/slow and back to full HP so we never walk into the next fight
     // slowed or low. CMD_REST heals to full and the ~15-20 turn exhaustion/slow expires
     // during it; at full HP but still slowed, wait it out so we don't engage slowed.
     if (you.duration[DUR_EXHAUSTED] || you.duration[DUR_SLOW])
-        return you.hp < you.hp_max ? CMD_REST : CMD_SAFE_WAIT;
-    // Otherwise recover only when meaningfully hurt. Topping off after every scratch
-    // used to burn ~45% of all turns; we also rest to full just before descending.
-    if (you.hp * 100 < you.hp_max * 50)
-        return CMD_REST;
+    {
+        if (you.hp < you.hp_max && restable)
+            return rest();
+        return CMD_WAIT;             // wait out exhaustion/slow (always elapses a turn)
+    }
+    // REST TO FULL after every fight before doing anything else (user rule: "rest to
+    // 100% HP after each fight; never explore unhealthy or un-recovered from berserk
+    // exhaustion -- that's the basics of playing the game"). Resting only fires with
+    // NOTHING hostile in view, so this never top-offs mid-fight; the turn cost is
+    // bounded by the 3000-turn test cap. Default 100% (rest to full); tunable via
+    // AP_REST_PCT for A/B. Because _policy_rest sits ABOVE explore/descend, the bot
+    // cannot explore or dive while below the threshold.
+    static const int rest_pct = []{
+        const char *e = getenv("AP_REST_PCT"); int v = e ? atoi(e) : 100;
+        return (v > 0 && v <= 100) ? v : 100;
+    }();
+    if (you.hp * 100 < you.hp_max * rest_pct)
+        return restable ? rest() : CMD_NO_CMD;
     return CMD_NO_CMD;
 }
 
@@ -2451,13 +2628,16 @@ static command_type _policy_explore()
     // Either the engine gave up, or its target is unreachable via safe travel. Push
     // toward the nearest unseen tile ourselves, but only when safe so crossing a
     // trap/shallow tile is survivable.
-    if (!_nearest_hostile())
+    // Explore/clear is normally gated on "no hostile in view", but a STANDOFF (only
+    // unreachable foes left -- they can't be fought and can't reach us) must not block
+    // finishing the level: push the frontier and mark CLEARED past them.
+    if (!_nearest_hostile() || s_standoff)
     {
         const command_type fs = _frontier_step();
         if (fs != CMD_NO_CMD)
             return fs;
-        // Nothing unseen reachable: the level is CLEARED (explored, nothing in view).
-        // Record it (safe to peel/ascend onto) + emit the test PASS signal once.
+        // Nothing unseen reachable: the level is CLEARED (explored, nothing reachable in
+        // view). Record it (safe to peel/ascend onto) + emit the test PASS signal once.
         const level_id cl = level_id::current();
         if (!s_cleared_levels.count(cl))
         {
@@ -2697,8 +2877,15 @@ static command_type _policy_seek_lair()
 static coord_def _nearest_down_avoiding()
 {
     const level_id cur = level_id::current();
-    coord_def best;     int best_dist = INT_MAX;
-    coord_def any_best; int any_dist  = INT_MAX;
+    // Pick the nearest REACHABLE stone down-stair (a walled-off NEAREST stair must not
+    // block descent when a farther reachable one exists -- seed 6 cleared D:4 but its
+    // closest down-stair was unreachable, so descend kept failing and it oscillated
+    // D:3<->D:4 forever). Within reachable, prefer one we have NOT fled a pack through.
+    // Reachability (_step_toward = a pathfind) is the dominant filter; the unreachable
+    // tallies are only a last-resort fallback so the contract (return a known down if
+    // any exists) is preserved.
+    coord_def reach, reach_avoid, any, any_avoid;
+    int rd = INT_MAX, rad = INT_MAX, ad = INT_MAX, aad = INT_MAX;
     for (rectangle_iterator ri(1); ri; ++ri)
     {
         if (!env.map_knowledge(*ri).known()
@@ -2707,12 +2894,18 @@ static coord_def _nearest_down_avoiding()
             continue;
         }
         const int d = grid_distance(you.pos(), *ri);
-        if (d < any_dist) { any_dist = d; any_best = *ri; }
-        if (s_avoid_down.count(level_pos(cur, *ri)))
-            continue;
-        if (d < best_dist) { best_dist = d; best = *ri; }
+        const bool avoid = s_avoid_down.count(level_pos(cur, *ri)) > 0;
+        if (avoid) { if (d < aad) { aad = d; any_avoid = *ri; } }
+        else       { if (d < ad)  { ad  = d; any       = *ri; } }
+        if (_step_toward(*ri) == CMD_NO_CMD)
+            continue;                       // known but not pathable -> skip
+        if (avoid) { if (d < rad) { rad = d; reach_avoid = *ri; } }
+        else       { if (d < rd)  { rd  = d; reach       = *ri; } }
     }
-    return best.origin() ? any_best : best;
+    if (!reach.origin())       return reach;        // nearest reachable, not avoided
+    if (!reach_avoid.origin()) return reach_avoid;  // nearest reachable (avoided)
+    if (!any.origin())         return any;          // none reachable: nearest known
+    return any_avoid;                               // last resort
 }
 
 // --- portal vaults (Sewer/Ossuary/Bailey/...) --------------------------------
@@ -2974,44 +3167,41 @@ static command_type _policy_descend()
     // Prefer a down-stair we have NOT fled a nasty pack through (lands us elsewhere).
     t = _nearest_down_avoiding();
     if (!t.origin())
-        return _travel_to(t);
+    {
+        const command_type c = _travel_to(t);
+        if (c != CMD_NO_CMD)
+            return c;
+    }
+
+    // DIAGNOSTIC (AP_DESCEND_DIAG): we are about to give up descending. Log what
+    // down-routes exist on this level and whether they are pathable, so the
+    // cleared-but-can't-descend oscillation (seeds 3/6) can be root-caused.
+    if (getenv("AP_DESCEND_DIAG"))
+    {
+        int stone_known = 0, stone_reach = 0, hatch_known = 0, hatch_reach = 0;
+        for (rectangle_iterator ri(1); ri; ++ri)
+        {
+            if (!env.map_knowledge(*ri).known())
+                continue;
+            const dungeon_feature_type f = env.map_knowledge(*ri).feat();
+            const bool stone = _is_stone_down(f);
+            const bool hatch = (f == DNGN_ESCAPE_HATCH_DOWN);
+            if (!stone && !hatch)
+                continue;
+            const bool reach = _step_toward(*ri) != CMD_NO_CMD;
+            if (stone) { ++stone_known; stone_reach += reach; }
+            if (hatch) { ++hatch_known; hatch_reach += reach; }
+        }
+        if (FILE *f = _telem_file())
+            fprintf(f, "{\"k\":\"descdiag\",\"turn\":%d,\"place\":%s,\"cleared\":%d,"
+                       "\"stone_known\":%d,\"stone_reach\":%d,"
+                       "\"hatch_known\":%d,\"hatch_reach\":%d}\n",
+                    you.num_turns, _json_str(level_id::current().describe()).c_str(),
+                    (int) (s_cleared_levels.count(level_id::current()) > 0),
+                    stone_known, stone_reach, hatch_known, hatch_reach);
+    }
 
     return CMD_NO_CMD;
-}
-
-// Watchdog escape. Triggered only when we've made no progress for a long time
-// (chasing erratic monsters that never close, or stranded on a level whose down
-// stairs we can't reach). Abandons the current behaviour and leaves the level:
-// descend if we can (also progress), else go up to reroute connectivity, else
-// push exploration to discover a way out. Converts what used to be tens of
-// thousands of wasted turns into either progress or a clean death.
-static command_type _unstick()
-{
-    const dungeon_feature_type here = env.grid(you.pos());
-    if (here == DNGN_ENTER_LAIR || _is_down_stair(here))
-        return CMD_GO_DOWNSTAIRS;
-    if (_is_up_stair(here))
-        return CMD_GO_UPSTAIRS;
-
-    coord_def t = _nearest_feat(_is_down_stair);
-    if (!t.origin())
-    {
-        const command_type c = _travel_to(t);
-        if (c != CMD_NO_CMD)
-            return c;
-    }
-    t = _nearest_feat(_is_up_stair);
-    if (!t.origin())
-    {
-        const command_type c = _travel_to(t);
-        if (c != CMD_NO_CMD)
-            return c;
-    }
-    const coord_def e = _explore_target();
-    if (!e.origin())
-        return _travel_to(e);
-
-    return CMD_NO_CMD; // no route off this level: caller escalates to terminate
 }
 
 // ----------------------------------------------------------------------------
@@ -3944,6 +4134,53 @@ static command_type _decide()
         }
     }
 
+    // STANDOFF detection (once per game turn): a fight makes "progress" if we have no
+    // hostile, one is adjacent, we dealt it damage, we took damage, or we CLOSED on the
+    // nearest one. None of those for ~8 turns while a hostile is in view = a stalemate
+    // against unreachable foes -> set s_standoff so explore/clear/descend stop treating
+    // them as blockers. Resets the instant any real progress resumes.
+    {
+        static int sg = -1, progress_turn = 0;
+        static int prev_hp = -1, best_nd = INT_MAX;
+        static unsigned int prev_xp = 0;
+        if (you.num_turns != sg)
+        {
+            sg = you.num_turns;
+            int ecnt = 0, adj = 0, nd = INT_MAX;
+            for (monster_near_iterator mi(&you); mi; ++mi)
+            {
+                monster *m = *mi;
+                if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+                    || m->is_firewood())
+                {
+                    continue;
+                }
+                ++ecnt;
+                const int d = grid_distance(you.pos(), m->pos());
+                if (d <= 1) ++adj;
+                if (d < nd) nd = d;
+            }
+            // Progress signals chosen to be IMMUNE to LOS churn (monsters bobbing in and
+            // out of view as we oscillate one tile must NOT read as progress -- that
+            // never let the standoff latch on seed 2 D:8): a KILL (XP up), taking damage
+            // (real fight), being adjacent, or reaching a NEW closest distance ever
+            // (genuine approach -- an unreachable-foe oscillation never beats its min).
+            bool progress = false;
+            if (ecnt == 0)                          { progress = true; best_nd = INT_MAX; }
+            else
+            {
+                if (adj > 0)                          progress = true;  // engaged
+                if (prev_hp >= 0 && you.hp < prev_hp) progress = true;  // took damage
+                if (you.experience > prev_xp)       { progress = true; best_nd = INT_MAX; } // a KILL
+                if (nd < best_nd)                   { progress = true; best_nd = nd; }      // closing
+            }
+            if (progress)
+                progress_turn = you.num_turns;
+            prev_hp = you.hp; prev_xp = you.experience;
+            s_standoff = (you.num_turns - progress_turn) > 8;
+        }
+    }
+
     // SKILL INVESTMENT (MiFi war-axe): the engine's default auto-training spreads XP
     // across everything we incidentally use, so Axes never reaches its min-delay
     // breakpoint -- the bot's swings stay slow and weak and it can't END fights (8
@@ -4127,19 +4364,19 @@ static command_type _decide()
         result = c, pol = "survival";
     else if (stuck || doomed)
     {
-        // Try to reroute off this level; if there is genuinely no way out, or a
-        // backstop has fired, terminate so the run never loops forever.
-        c = _unstick();
-        if (c != CMD_NO_CMD && !doomed)
-            result = c, pol = "unstick";
-        else
-        {
-            _autopilot_terminate(doomed ? (bezotted() ? "bezotted" : "level-cap")
-                                        : "no-route");
-            result = (c != CMD_NO_CMD) ? c : CMD_SAFE_WAIT;
-            pol = "unstick";
-        }
+        // USER DIRECTIVE: a stuck loop must SUICIDE immediately -- never paper over it
+        // with a reroute (which hid the seed-6 D:3<->D:4 oscillation as 20k "alive"
+        // turns). Terminating at the stuck level makes the stall VISIBLE: it records a
+        // trapped event right where progress died, so the death-checkpoint harness and
+        // collect_cases surface it instead of masking it. Any genuine navigation gap
+        // (e.g. a downstair we can't route to) must be fixed in the relevant policy,
+        // not rescued here.
+        _autopilot_terminate(doomed ? (bezotted() ? "bezotted" : "level-cap")
+                                    : "stuck");
+        result = CMD_SAFE_WAIT, pol = "stuck";
     }
+    else if ((c = _mode_confused_hold()) != CMD_NO_CMD)
+        result = c, pol = "confused";
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
     else if ((c = _mode_avoid_hydra()) != CMD_NO_CMD)
@@ -4162,6 +4399,8 @@ static command_type _decide()
     // Dungeon's tuned order (position, buff, stairdance, combat) UNCHANGED.
     else if ((c = _mode_peel_herd()) != CMD_NO_CMD)
         result = c, pol = "peel_herd";
+    else if ((c = _mode_vs_summoner()) != CMD_NO_CMD)
+        result = c, pol = "vs_summoner";
     else if ((c = _mode_reach_choke()) != CMD_NO_CMD)
         result = c, pol = "reach_choke";
     else if ((c = _policy_position()) != CMD_NO_CMD)
@@ -4193,9 +4432,51 @@ static command_type _decide()
     else if ((c = _policy_descend()) != CMD_NO_CMD)
         result = c, pol = "descend";
     else
-        result = CMD_SAFE_WAIT, pol = "wait";
+        result = CMD_WAIT, pol = "wait";  // CMD_WAIT elapses a turn even with a hostile
+                                          // in view; CMD_SAFE_WAIT would no-op -> spin
 
     _telemetry_tick(result, pol);
+
+    // SPIN DIAGNOSTIC (AP_SPIN_DIAG): when the busy-loop counter climbs, dump the
+    // exact refused command + situation so the wedge can be root-caused.
+    if (getenv("AP_SPIN_DIAG") && wd_spin > 20)
+    {
+        const monster *nm = _nearest_hostile();
+        if (FILE *f = _telem_file())
+            fprintf(f, "{\"k\":\"spindiag\",\"turn\":%d,\"spin\":%d,\"pol\":\"%s\","
+                       "\"cmd\":%d,\"pos\":\"%d,%d\",\"mon\":\"%s\","
+                       "\"mdist\":%d,\"open\":%d,\"hp\":%d,\"mhp\":%d,"
+                       "\"safe\":%d,\"zot\":%d,\"cloud\":%d}\n",
+                    you.num_turns, wd_spin, pol, (int) result,
+                    you.pos().x, you.pos().y,
+                    nm ? nm->name(DESC_PLAIN).c_str() : "none",
+                    nm ? grid_distance(you.pos(), nm->pos()) : -1,
+                    _open_neighbors(you.pos()), you.hp, you.hp_max,
+                    (int) i_feel_safe(false), (int) should_fear_zot(),
+                    (int) (cloud_at(you.pos()) != nullptr));
+    }
+
+    // COMBAT DIAGNOSTIC (AP_COMBAT_DIAG): per turn with a non-adjacent hostile in
+    // view, dump whether the nearest hostile is reachable (can _combat_step approach
+    // it) -- to root-cause standoffs/oscillations where the bot can't close a fight.
+    if (getenv("AP_COMBAT_DIAG"))
+    {
+        const monster *nm = _nearest_hostile();
+        if (nm && grid_distance(you.pos(), nm->pos()) > 1)
+        {
+            const command_type cs = _combat_step(nm);
+            if (FILE *f = _telem_file())
+                fprintf(f, "{\"k\":\"cbtdiag\",\"turn\":%d,\"pol\":\"%s\",\"cmd\":%d,"
+                           "\"pos\":\"%d,%d\",\"mon\":\"%s\",\"mpos\":\"%d,%d\","
+                           "\"mdist\":%d,\"reach\":%d,\"open\":%d,\"hp\":%d,\"mhp\":%d,"
+                           "\"standoff\":%d}\n",
+                        you.num_turns, pol, (int) result, you.pos().x, you.pos().y,
+                        nm->name(DESC_PLAIN).c_str(), nm->pos().x, nm->pos().y,
+                        grid_distance(you.pos(), nm->pos()),
+                        (int) (cs != CMD_NO_CMD), _open_neighbors(you.pos()),
+                        you.hp, you.hp_max, (int) s_standoff);
+        }
+    }
 
     // Debug trace: log each change of decision (gated by env var).
     if (const char *dbg = getenv("CRAWL_AUTOPILOT_LOG"))
