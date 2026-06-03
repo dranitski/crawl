@@ -1536,14 +1536,18 @@ static command_type _policy_combat()
 
     for (monster *m : hostiles)
     {
-        // Don't CHASE a swamp dragon: it KITES at range and breathes AC-ignoring
-        // poison GAS, so chasing (focus_ranged hunts it) walks us through its cloud
-        // while it out-paces us -- it gassed seed 30 to death on Swamp:2 every time.
-        // Skip it unless already adjacent (cornered us); explore/rune-rush then routes
-        // PAST it to a down stair. Dragon-only + not-adjacent keeps the dragon-free
-        // Swamp:1 path (and the Dungeon) byte-identical -- no RNG fork.
-        if (m->type == MONS_SWAMP_DRAGON && grid_distance(you.pos(), m->pos()) > 1)
+        // Don't CHASE a kiting Swamp caster -- chasing (focus_ranged hunts it) just
+        // exposes us to its AC-ignoring ranged attack while it out-paces us:
+        //  - swamp dragon: breathes poison GAS (gassed seed 30 to death on Swamp:2);
+        //  - spriggan druid: FAST (speed 14) + awakens the forest (angry trees).
+        // Skip it unless already adjacent (it cornered us); explore/rune-rush then
+        // routes PAST it to a down stair. These appear on Swamp:2+, so the dragon/
+        // druid-free Swamp:1 path and the Dungeon stay byte-identical (no RNG fork).
+        if ((m->type == MONS_SWAMP_DRAGON || m->type == MONS_SPRIGGAN_DRUID)
+            && grid_distance(you.pos(), m->pos()) > 1)
+        {
             continue;
+        }
         const command_type c = _combat_step(m);
         if (c != CMD_NO_CMD)
             return c;
