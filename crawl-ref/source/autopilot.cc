@@ -839,8 +839,10 @@ static command_type _policy_survival()
         return CMD_NEXT_CMD;
     }
     // Trog's Hand: strong regeneration to sustain a fight we're losing (after
-    // instant heals, which a burst needs more).
-    if (_nearest_hostile() && _invoke(ABIL_TROG_HAND))
+    // instant heals, which a burst needs more). Guard the re-cast -- re-invoking while
+    // it is already up leaks piety AND wastes the (highest-priority) survival turn
+    // re-buffing instead of acting; if it's already up, fall through to escapes/combat.
+    if (_nearest_hostile() && !you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
         return CMD_NEXT_CMD;
 
     // Losing a fight with no known escape: gamble an unidentified scroll (~1/3 of
@@ -1284,11 +1286,16 @@ static command_type _policy_buff()
     // EV and damage on every swing -- and is reachable at the piety we actually
     // reach, unlike Trog's higher-rank payload. _invoke no-ops if not worshipped
     // or below rank, so both gods' buff paths are safe to list unconditionally.
-    // Heroism/Finesse (Okawaru) cost no exhaustion -- always fine.
-    if (_invoke(ABIL_OKAWARU_HEROISM))
+    // Heroism/Finesse (Okawaru) cost no exhaustion -- always fine. Guard the re-cast:
+    // re-invoking while already active just leaks piety (2/5 per turn) and starves the
+    // higher-rank abilities. (Neutral on seed 30, which worships Trog -> _invoke no-op.)
+    if (!you.duration[DUR_HEROISM] && _invoke(ABIL_OKAWARU_HEROISM))
         return CMD_NEXT_CMD;
-    if (s.max_threat >= MTHRT_NASTY && _invoke(ABIL_OKAWARU_FINESSE))
+    if (s.max_threat >= MTHRT_NASTY && !you.duration[DUR_FINESSE]
+        && _invoke(ABIL_OKAWARU_FINESSE))
+    {
         return CMD_NEXT_CMD;
+    }
 
     // BERSERK math (user guidance) -- applied ONLY in Lair sub-branches (Swamp etc.),
     // where back-to-back hard monsters + the post-berserk exhaustion is the killer.
