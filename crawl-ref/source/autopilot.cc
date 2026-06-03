@@ -1134,6 +1134,114 @@ static bool _safe_to_ascend()
     return s_cleared_levels.count(level_id(cur.branch, cur.depth - 1)) > 0;
 }
 
+// MODE stair_lure -- DON'T OPEN-CHARGE A DANGEROUS PACK; PEEL IT ONE AT A TIME.
+// The death this fixes: seed 30 descends to D:7 at full HP onto a two-headed ogre
+// (NASTY) + a hornet, in the OPEN, on the arrival up-stair. The greedy combat
+// policy walked toward the ogre, both monsters reached it at once, and it was
+// bursted 72->dead in 4 turns (the hornet's poison sealed it). A human in that
+// spot does NOT charge: stand on the up-stair, let the fastest enemy come close,
+// lure it UP onto the already-cleared level above, kill it 1v1, rest to full, then
+// come back down to face a thinned pack. Repeat. (Trog's Hand regen too, if piety
+// has reached rank 2 -- at the D:7 death piety was only 34, one short of 50.)
+//
+// Fires only for a genuine overmatch: a NASTY-tier monster present AND >=2
+// hostiles (a lone monster -> normal berserk-combat), we can SAFELY ascend (the
+// level above is cleared -- else luring up just merges packs), and we're healthy
+// (survival/retreat own the low-HP case). Pure-melee packs: hold the stair and
+// peel. If a ranged attacker is in the pack, waiting just eats its shots, so we
+// fall through to combat (which rushes/kills casters). Below retreat/rune_rush so
+// it never disturbs the rune dive; converges because each peel removes >=1 from
+// the pack until normal combat can finish it.
+// Down-stairs (level + coord) that lead straight into a known nasty pack: after a
+// lure-bail we mark the descent we fled through so the descend policy reroutes to a
+// DIFFERENT stair and lands us elsewhere, away from the pack ("go down the OTHER
+// stairs" -- the part the first attempt missed, which made it oscillate back into
+// the same ogre+hornet). s_lure_fled bridges the two decisions (ascend, then arrive
+// above on the down-stair to mark).
+static set<level_pos> s_avoid_down;
+static bool           s_lure_fled = false;
+
+static command_type _mode_stair_lure()
+{
+    if (getenv("AP_NO_LURE"))
+        return CMD_NO_CMD;
+    const threat_survey s = _survey();
+    if (you.hp * 100 < you.hp_max * 40)
+        return CMD_NO_CMD;                       // hurt -> survival/retreat handle it
+    if (!_safe_to_ascend())
+        return CMD_NO_CMD;                       // no cleared level above to bail to
+
+    int hostiles = 0;
+    monster *nearest = nullptr;
+    int nd = INT_MAX;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        ++hostiles;
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d < nd) { nd = d; nearest = m; }
+    }
+    if (!nearest)
+        return CMD_NO_CMD;
+
+    // A genuine overmatch to bail from rather than open-charge:
+    //  - NASTY group: a NASTY-tier monster with backup (two-headed ogre + hornet) --
+    //    bail whenever it isn't yet adjacent.
+    //  - TOUGH group seen at RANGE: >=2 tough monsters still >=4 tiles off (a 6-wight
+    //    + kobold-brigand pack ground seed 30 to death at D:7 -- each wight only
+    //    "tough", but the open pack is a kill). Only while FAR: that's a clean bail
+    //    with no follower, and a reroute lands us away from the nest. Once they're
+    //    close we're committed (stairdance/position/combat own it) -- bailing then
+    //    just bleeds HP on the way to the stair.
+    // A lone monster, or a small distant easy group, -> normal berserk-combat.
+    const bool nasty_grp = s.max_threat >= MTHRT_NASTY && hostiles >= 2 && nd > 1;
+    const bool tough_grp = s.max_threat >= MTHRT_TOUGH  && hostiles >= 2 && nd >= 4;
+    if (!nasty_grp && !tough_grp)
+        return CMD_NO_CMD;
+
+    // Sustain with Trog's Hand regen if it's unlocked (piety >= 50; was 34 at the
+    // D:7 death -- inert there, correct once piety climbs).
+    if (!you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
+        return CMD_NEXT_CMD;
+
+    // Bail to the cleared level above BEFORE the pack reaches us (no follower comes
+    // with us since none is adjacent), then reroute down a different stair.
+    const dungeon_feature_type hf = env.grid(you.pos());
+    if (_is_up_or_exit(hf))
+    {
+        s_lure_fled = true;                       // mark the descent we flee through
+        return CMD_GO_UPSTAIRS;
+    }
+
+    // Not on a stair: retreat to an up-stair we can reach WITHOUT marching through
+    // the pack -- the nearest up-stair/exit we are strictly closer to than the
+    // nearest hostile is. (The single nearest stair may sit right by the pack;
+    // a farther one behind us is the safe bail -- this is how we back out of a
+    // wight nest we explored into rather than charging it.) None safe -> fight.
+    coord_def up;
+    int upd = INT_MAX;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        if (!env.map_knowledge(*ri).known()
+            || !_is_up_or_exit(env.map_knowledge(*ri).feat()))
+        {
+            continue;
+        }
+        const int myd = grid_distance(you.pos(), *ri);
+        if (grid_distance(nearest->pos(), *ri) <= myd)
+            continue;                            // stair is by/behind the pack
+        if (myd < upd) { upd = myd; up = *ri; }
+    }
+    if (up.origin())
+        return CMD_NO_CMD;                        // no safe up-stair -> fight here
+    return _step_toward(up);                      // CMD_NO_CMD falls through to combat
+}
+
 // MODE peel_herd -- OPEN-TERRAIN HERD DISCIPLINE.
 // Matcher: a real herd (>= AP_HERD, default 4, hostiles within 3 tiles) closing in
 // OPEN terrain (no corridor walls to limit how many reach us), we're healthy
@@ -2420,6 +2528,30 @@ static command_type _policy_seek_lair()
 // where exploration + autopickup grabs the rune. We take a branch transition we
 // are standing on, otherwise travel to the highest-priority known objective for
 // the current branch, otherwise just descend.
+// Nearest stone down-stair NOT on the avoid list (one we fled a nasty pack
+// through). Falls back to any stone down-stair if every known one is avoided, so
+// descent can still progress rather than wedge.
+static coord_def _nearest_down_avoiding()
+{
+    const level_id cur = level_id::current();
+    coord_def best;     int best_dist = INT_MAX;
+    coord_def any_best; int any_dist  = INT_MAX;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        if (!env.map_knowledge(*ri).known()
+            || !_is_stone_down(env.map_knowledge(*ri).feat()))
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), *ri);
+        if (d < any_dist) { any_dist = d; any_best = *ri; }
+        if (s_avoid_down.count(level_pos(cur, *ri)))
+            continue;
+        if (d < best_dist) { best_dist = d; best = *ri; }
+    }
+    return best.origin() ? any_best : best;
+}
+
 static command_type _policy_descend()
 {
     const branch_type br = level_id::current().branch;
@@ -2446,6 +2578,16 @@ static command_type _policy_descend()
     bool take = _is_stone_down(hf);
     if (hf == DNGN_ENTER_LAIR && br == BRANCH_DUNGEON)
         take = true; // entering the Lair from the Dungeon is always good here
+
+    // Don't re-descend a stair we just fled a nasty pack through if a different
+    // down-stair is known: route to that one instead (land away from the pack).
+    if (take && _is_stone_down(hf)
+        && s_avoid_down.count(level_pos(level_id::current(), you.pos())))
+    {
+        const coord_def alt = _nearest_down_avoiding();
+        if (!alt.origin() && alt != you.pos())
+            take = false;
+    }
 
     // --- Lair: clear the WHOLE Lair for XP, then dive a rune sub-branch. ---
     // Diving the instant the entry was found (old behaviour) sent an XL10-11
@@ -2525,7 +2667,8 @@ static command_type _policy_descend()
     }
     // Otherwise keep descending (deeper Dungeon, or down a rune branch toward its
     // rune). Stone stairs only -- never hatches, which skip levels and underlevel us.
-    t = _nearest_feat(_is_stone_down);
+    // Prefer a down-stair we have NOT fled a nasty pack through (lands us elsewhere).
+    t = _nearest_down_avoiding();
     if (!t.origin())
         return _travel_to(t);
 
@@ -3371,6 +3514,16 @@ static command_type _decide()
     // turn so per-turn restores can't re-enable blocking.
     crawl_state.show_more_prompt = false;
 
+    // If we just bailed UP a stair to dodge a nasty pack (stair_lure), we now stand
+    // on the down-stair that leads back to it. Record it so the descend policy picks
+    // a DIFFERENT stair and lands away from the pack instead of straight back into it.
+    if (s_lure_fled)
+    {
+        s_lure_fled = false;
+        if (_is_stone_down(env.grid(you.pos())))
+            s_avoid_down.insert(level_pos(level_id::current(), you.pos()));
+    }
+
     // Checkpoint ("time machine"): when first reaching the target place while safe,
     // save the game and exit (DCSS's own save/load). Relaunching with the same
     // -name/-dir reloads it, so a tactic can be A/B-tested from an IDENTICAL state.
@@ -3541,6 +3694,10 @@ static command_type _decide()
         result = c, pol = "rune_rush";
     else if ((c = _policy_lair_test()) != CMD_NO_CMD)
         result = c, pol = "lair_test";
+    // stair_lure runs ABOVE combat/buff/position so a dangerous pack on a fresh
+    // level is peeled one-at-a-time up a cleared level instead of open-charged.
+    else if ((c = _mode_stair_lure()) != CMD_NO_CMD)
+        result = c, pol = "stair_lure";
     // peel_herd runs ABOVE position so that in open Lair terrain it wins over
     // `position` (which finds no corner there and would oscillate against it). It
     // is Dungeon-gated (no-op in the Dungeon), so inserting it here leaves the

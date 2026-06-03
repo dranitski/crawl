@@ -228,6 +228,37 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
+## Status (2026-06-03 NIGHT-5) — STAIR-LURE: don't open-charge a dangerous pack; bail + reroute
+- **User-requested tactic (verified working):** seed 30 was descending D:6→D:7 at full HP
+  straight onto a **two-headed ogre (NASTY) + hornet** in the open and the greedy combat
+  policy walked INTO the ogre — both hit it, bursted 72→dead in 4 turns (hornet poison sealed
+  it). New **`_mode_stair_lure`** (above combat/buff/position, below retreat/rune_rush): vs a
+  genuine overmatch (a NASTY monster with backup, OR ≥2 TOUGH monsters still ≥4 tiles off) when
+  we're healthy AND the level above is CLEARED (`_safe_to_ascend`), do NOT charge — bail up the
+  arrival stair BEFORE contact (nothing adjacent → no follower), then descend a **DIFFERENT**
+  stair (`s_avoid_down` + `_nearest_down_avoiding`) to land away from the pack. Trog's Hand if
+  unlocked (was inert at D:7 — piety only 34). Off-switch `AP_NO_LURE`.
+  - **RESULT: cleanly dodges the ogre+hornet.** seed 30 now bails on arrival (t3787), reroutes,
+    and plays most of D:7 at FULL HP (kills a lone hornet/iguana/black bear), instead of the
+    instant burst death. **Depth unchanged (still dies D:7)** — see the wight-nest wall below.
+- **PIETY answer (user asked why only 34 at D:7):** joined Trog LATE (turn 2383, xl5, at the D:4
+  Temple) — zero piety/god for the first ~2400 turns (D:1–D:4). After joining, piety climbs only
+  ~+1 per ~30–100 turns (Trog per-kill piety is small AND Trog decays piety passively); it crept
+  15→36, then **decayed 36→34** on the kill-less descent to D:7. So Berserk (≥30) was available
+  but **Trog's Hand (≥50) was not** — the regen the lure wants is gated out until piety climbs.
+  Faster piety = more decisive kills = the same leveling problem.
+- **NEW WALL = a ~10-monster WIGHT + kobold-brigand nest at D:7, xl8.** After rerouting, the bot
+  explores into a far corner where the nest sits between it and EVERY up-stair, so there is no
+  clean bail (lure correctly finds no safe up-stair → falls through to fight) and it's surrounded
+  and ground down (wights drain max-HP 70→57). This is the classic "explored AWAY from the exit →
+  surrounded" failure — the real fix is the **stair-radius exploration** (clear in radii anchored
+  on stairs so we're never far from an escape; documented HIGH-PRIORITY, partially done) and/or
+  more power (xl8 is ~3 XL light for D:7). **TRIED + INERT/reverted this session:** broadening the
+  lure to TOUGH packs that are CLOSE (fires mid-fight at low HP — too late, forked worse); a combat
+  "don't-chase-far-tough-pack" guard (combat→explore, but explore walks the same way into the nest
+  — net byte-identical). Both confirm the nest blocks the only unexplored frontier; tactics can't
+  route around it from where the bot stands.
+
 ## Status (2026-06-03 NIGHT-4) — GAMEPLAY-COVERAGE pass (user: "everywhere, no silly guards, only seed 30")
 - **User redirective (BOLDED at top): the ONLY goal is seed 30 → runes; seeds 1-5 & byte-
   identity are IRRELEVANT; logic must work EVERYWHERE (no path-preserving branch guards).**
