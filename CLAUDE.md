@@ -157,6 +157,10 @@ to pass to the next, or `CMD_NEXT_CMD` if it performed a direct API action. Orde
    Trog's Berserk (free) → Berserk/Might/Haste potion.
 6. **combat** — attack the best reachable hostile: ranged/casters first
    (`AP_FOCUS_RANGED`), then threat, then proximity; greedy step + no diagonal squeeze.
+   *Exception:* never CHASES a swamp dragon / spriggan druid (kiting AC-ignoring casters)
+   unless already adjacent — so the bot routes past them instead of into their gas/trees.
+   Also above combat: **avoid_hydra** (skip a ≥6-head hydra via stairs) and **rune_rush**
+   (in a sub-branch, B-line to a seen down stair → race toward the rune, not grind the entry).
 7. **gear** — when safe: upgrade body armour (highest known AC) and weapon (best
    1-handed axe, keeps a shield), then fill empty aux slots. Compares known
    enchantments only.
@@ -186,7 +190,8 @@ to pass to the next, or `CMD_NEXT_CMD` if it performed a direct API action. Orde
 **Tunable env knobs (read once):** `AP_DISENGAGE_PCT`(45), `AP_BUFF_PACK`(2),
 `AP_FOCUS_RANGED`(1), `AP_STUCK_TURNS`(500), `AP_BRANCH_XL`(10), `AP_DIVE_XL`(=branch_xl;
 raise to DEFER the sub-branch dive until that XL or the Lair is cleared),
-`AP_PREFER_OKAWARU`(0), `AP_TEMPLE_DEPTH`(1). Designed for sweeps.
+`AP_PREFER_OKAWARU`(0), `AP_TEMPLE_DEPTH`(1), `AP_NO_RUNE_RUSH`(unset=rush on; set to
+disable the sub-branch descend-to-the-rune mode). Designed for sweeps.
 
 **God facts (verified):** piety_breakpoint={30,50,75,100,120,160}; powers gate on
 piety_rank>=rank. Trog's Hand=rank2=piety≥50 (fighter dies ~49, one short → was
@@ -210,6 +215,40 @@ commands / player-action APIs (`drink`, `read`, `start_travel`, `try_equip_item`
 No keystroke injection. Runtime settings for unattended play: `show_more_prompt=false`,
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
+
+## Status (2026-06-03 NIGHT-3) — seed 30 reaches SWAMP:2 (deepest ever, 2 levels from the rune)
+- **RUNE-RUSH (`e78e317d7a`) broke the Swamp:1 plateau → Swamp:2.** Swamp:1 has 3 reachable
+  down stairs (conn real_down=3) but the bot looped explore<->combat there and never
+  descended. `_mode_rune_rush` (sub-branch only; above explore/combat, below survival/
+  retreat/avoid_hydra): explore only until a down stair is SEEN, then B-line to it and
+  descend, racing toward the rune (Swamp bottom); on the rune level it yields so explore+
+  autopickup grab the rune. Validated by Swamp:1 checkpoint A/B (rush OFF dies Swamp:1; rush
+  ON → Swamp:2). Off-switch AP_NO_RUNE_RUSH.
+- **Swamp CASTER-AVOIDANCE matchers (`da40375b50`, `0b54d6c525`):** `_policy_combat` no longer
+  CHASES a **swamp dragon** (kites + AC-ignoring poison GAS — gassed us to death) or a
+  **spriggan druid** (fast + angry-trees) unless it is already adjacent; explore/rune-rush
+  routes PAST it. Dragon/druid appear Swamp:2+, so Swamp:1 + Dungeon stay byte-identical (no
+  fork): seeds 1/5 unchanged (D:6/D:4).
+- **NEW WALL = Swamp:2 multi-nasty gate at xl11.** Dodging the dragon then the druid, seed 30
+  outlives both but dies to cumulative chip (a swamp worm finishes it) before it descends to
+  Swamp:3. Swamp:2 stacks dragon + druid + worms + bunyips; AC18/xl11 can't outlast them all.
+- **RNG-FORKING FRAGILITY (key methodological finding this session):** the rune-rush's path
+  THROUGH Swamp:1 is a fragile local optimum. ANY change that fires on Swamp:1 (berserk-vs-
+  nasty-in-LOS, rPois armour, avoid_hydra down-only, combat-skip for hydras) forks it into an
+  EARLIER death (Swamp:1 bunyip / cloud-of-flame). Only changes that provably DON'T touch the
+  Swamp:1 path help — hence the dragon/druid skips are gated to monsters that only appear on
+  Swamp:2+. The CHECKPOINT (CRAWL_AP_SAVE_AT=Swamp:2, copy-the-dir-before-each-reload since
+  the save is consumed on load; reload needs `-autopilot`) is the only noise-free A/B tool.
+- **REJECTED this session (don't retry):** rPois artefact swap even in the deep Swamp (AC
+  18->7 via base-AC-scoring blindspot → killed by physical alligator/worms BEFORE poison
+  immunity mattered; rPois must come from a ring/amulet); berserk-vs-nasty-in-LOS (helped at
+  the Swamp:2 checkpoint but FORKED Swamp:1 → regressed); extending the survival matchers to
+  the Lair PROPER (forked the lucky Lair path → Lair:2/3 cane-toad death < Swamp:2); defer-
+  dive (AP_DIVE_XL>10 → Lair:3 xl11, shallower).
+- **THE remaining blocker is unchanged + now sharply localized: xl11 underpower at Swamp:2.**
+  The bot PLATEAUS at xl11 (never levels in the Lair/Swamp — dodges/loses fights, no XP) and
+  a rune needs ~xl16. Reaching the rune (Swamp:4) needs the LEVELING breakthrough (decisive
+  kills / a safe XP source), which remains the documented hard, multi-session problem.
 
 ## Status (2026-06-03 NIGHT-2) — seed 30 survives Swamp:1 LONGER (t8445 vs 7205); xl11 PLATEAU is the wall
 - **Committed `570d3c265e`: sub-branch survival matchers** (all gated to a Lair sub-branch
