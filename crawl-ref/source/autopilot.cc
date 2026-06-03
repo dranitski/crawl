@@ -1133,6 +1133,10 @@ static set<level_id> s_cleared_levels;
 static level_pos s_subbranch;
 static int       s_subbranch_diff = 999;
 
+// The Dungeon's Lair entrance, recorded when first seen so we can DEFER it (grind
+// the deeper Dungeon to AP_LAIR_XL first, then translevel-travel back and enter).
+static level_pos s_lair_pos;
+
 // True if ASCENDING from the current level lands us somewhere safe to fight: either
 // we leave the branch (depth<=1, onto the already-explored parent level) or the
 // level directly above has been CLEARED. Ascending into an UNCLEARED level merges
@@ -2547,8 +2551,22 @@ static command_type _policy_seek_lair()
 {
     if (level_id::current().branch != BRANCH_DUNGEON)
         return CMD_NO_CMD;
-    if (you.experience_level < cfg().branch_xl)
-        return CMD_NO_CMD; // level up in the Dungeon before diving into the Lair
+    // DEFER the Lair to grind the deeper Dungeon (corridors) to AP_LAIR_XL first: the
+    // bot dies underpowered at Lair:2 (xl10) -- winning MiFis cleared deeper Dungeon
+    // to ~xl15 before the Lair. While deferring (xl below the threshold AND deeper
+    // stone stairs remain) yield so explore/descend take us deeper; _policy_descend
+    // records the entrance and translevel-travels back once we're strong enough.
+    static const int lair_xl = []{
+        const char *e = getenv("AP_LAIR_XL"); int v = e ? atoi(e) : 10;
+        return v > 0 ? v : 13;
+    }();
+    // Defer purely on XL so explore (which runs BELOW this policy) gets to fully map
+    // the level and find the deeper Dungeon stairs first; _policy_descend then does
+    // the deeper grind, and if the Dungeon truly bottoms out it routes us to the
+    // recorded entrance regardless. (Seeking the Lair from here, above explore, was
+    // beelining in at xl10 before the deeper stairs were even known.)
+    if (you.experience_level < lair_xl)
+        return CMD_NO_CMD;
     const dungeon_feature_type hf = env.grid(you.pos());
     if (hf == DNGN_ENTER_LAIR)
     {
@@ -2705,7 +2723,17 @@ static command_type _policy_descend()
     // entrance from the Dungeon). Sub-branch entries are handled below, gated.
     bool take = _is_stone_down(hf);
     if (hf == DNGN_ENTER_LAIR && br == BRANCH_DUNGEON)
-        take = true; // entering the Lair from the Dungeon is always good here
+    {
+        // Enter the Lair only if we're not deferring it for more Dungeon XP (see the
+        // beeline below): take it once xl >= AP_LAIR_XL or no deeper Dungeon remains.
+        static const int lair_xl2 = []{
+            const char *e = getenv("AP_LAIR_XL"); int v = e ? atoi(e) : 10;
+            return v > 0 ? v : 13;
+        }();
+        const bool deeper2 = !_nearest_feat(_is_stone_down).origin();
+        if (you.experience_level >= lair_xl2 || !deeper2)
+            take = true;
+    }
 
     // Don't re-descend a stair we just fled a nasty pack through if a different
     // down-stair is known: route to that one instead (land away from the pack).
@@ -2785,13 +2813,37 @@ static command_type _policy_descend()
     }
 
     coord_def t;
-    // In the Dungeon: make for the Lair entrance once we have found it.
+    // In the Dungeon: make for the Lair entrance -- but DEFER it to grind the deeper
+    // Dungeon first (corridors, where a MiFi fights far better than the open Lair).
+    // The bot was diving the Lair at xl10 and dying at Lair:2 to komodo dragons /
+    // packs it's too weak for; the winning MiFi morgues cleared the deeper Dungeon to
+    // ~xl15 BEFORE the Lair. So: record the entrance, keep descending the Dungeon
+    // while xl < AP_LAIR_XL (13) and deeper stone stairs remain, then translevel-
+    // travel back to the entrance and enter. (No deeper stairs -> enter now.)
     if (br == BRANCH_DUNGEON)
     {
-        t = _nearest_feat([](dungeon_feature_type f)
-                          { return f == DNGN_ENTER_LAIR; });
-        if (!t.origin())
-            return _travel_to(t);
+        static const int lair_xl = []{
+            const char *e = getenv("AP_LAIR_XL"); int v = e ? atoi(e) : 10;
+            return v > 0 ? v : 13;
+        }();
+        const coord_def le = _nearest_feat([](dungeon_feature_type f)
+                                           { return f == DNGN_ENTER_LAIR; });
+        if (!le.origin())
+            s_lair_pos = level_pos(level_id::current(), le);
+        const bool deeper = !_nearest_feat(_is_stone_down).origin();
+        const bool defer = you.experience_level < lair_xl && deeper;
+        if (!defer && s_lair_pos.is_valid())
+        {
+            if (s_lair_pos.id == level_id::current())
+                return _travel_to(s_lair_pos.pos);   // entrance on this level
+            if (!_nearest_hostile())                 // entrance on a passed level
+            {
+                start_translevel_travel(s_lair_pos);
+                if (you.running)
+                    return CMD_NEXT_CMD;
+            }
+        }
+        // Deferring (or entrance not found yet): descend the deeper Dungeon for XP.
     }
     // Otherwise keep descending (deeper Dungeon, or down a rune branch toward its
     // rune). Stone stairs only -- never hatches, which skip levels and underlevel us.

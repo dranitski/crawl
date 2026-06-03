@@ -280,6 +280,18 @@ expanded autopickup (armour/weapons/jewellery/runes).
   still dies at Lair:2 because it's **underpowered at xl10** for komodo dragons / Lair packs (winning
   morgues are xl14-16 there). The remaining blocker is unchanged: POWER (the xl10-11 plateau) +
   stair-radius exploration. The rune (Swamp:4) is ~2+ levels past a Lair the bot can't yet survive.
+- **DEFER-LAIR tried (`AP_LAIR_XL`, opt-in, default OFF) — confirms the xl plateau is the true root.**
+  Per the morgue lesson (clear deeper Dungeon to ~xl15 BEFORE the Lair), added machinery to record the
+  Lair entrance (`s_lair_pos`) and keep grinding the deeper Dungeon (corridors, where a MiFi fights
+  best), then translevel-travel back and enter once xl >= AP_LAIR_XL. NOTE: `_policy_seek_lair` (above
+  explore) was the policy actually entering the Lair at xl10 -- it now defers on XL too. **Result with
+  AP_LAIR_XL=13: the bot grinds to D:9 but dies there at xl10 to a meliai, having NOT leveled (D:8 took
+  ~1100 turns for ONE level), and D:9-Dungeon is OFF the rune path -- a regression.** This proves the
+  bot **cannot out-level ANY content** (Dungeon or Lair) at this power: the deeper Dungeon is no safer
+  XP farm than the Lair. The xl plateau is the deepest root cause; it's a **DPR problem** (skill
+  investment / decisive kills), which forks the deterministic path from turn 0 (see AP_SKILLS). Left
+  opt-in (default branch_xl=10 -> enters Lair at xl10 as before, reaching Lair:2). The s_lair_pos
+  translevel-return is kept (harmless robustness). New env knob: `AP_LAIR_XL`.
 - *(superseded — was: STAIR-LURE only; wight nest the wall; portal opt-in/regresses. The
   berserk-vs-unique fix flipped the portal from a D:6 Menkaure regression to a Lair:2 win.)*
 
