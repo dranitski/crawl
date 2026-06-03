@@ -5,16 +5,22 @@ and PASS iff the death level gets FULLY EXPLORED (a {"k":"cleared","place":L} ev
 before any death/trapped on it. Parallel across all cores, isolated dirs, scratch
 cleared between runs.
 
-Usage: run_tests.py [timeout_s=120] [workers=cores] [-v]
+Usage: run_tests.py [timeout_s=60] [workers=cores] [--turns=3000] [-v]
 Exit code 0 iff ALL tests pass (so it doubles as a CI gate / tuning loop check).
+
+Each test is bounded TWO ways: a hard in-game turn cap (CRAWL_AP_MAX_TURNS, default
+3000 -- the level should clear in well under that) AND a wall-clock timeout fallback.
 """
 import os, sys, json, shutil, tempfile, subprocess, concurrent.futures as cf
 import multiprocessing
 import ap_common as C
 from build_checkpoints import case_id, ckpt_save
 
-TIMEOUT = float(next((a for a in sys.argv[1:] if a.replace('.', '').isdigit()), 120))
-WORKERS = int(next((a for a in sys.argv[2:] if a.isdigit()), multiprocessing.cpu_count()))
+_nums = [a for a in sys.argv[1:] if a.replace('.', '').isdigit()]
+TIMEOUT = float(_nums[0]) if len(_nums) > 0 else 90.0   # wall fallback; turn cap binds
+WORKERS = int(_nums[1]) if len(_nums) > 1 else multiprocessing.cpu_count()
+MAX_TURNS = int(next((a.split("=")[1] for a in sys.argv if a.startswith("--turns=")),
+                     "3000"))
 VERBOSE = "-v" in sys.argv
 
 
@@ -30,6 +36,7 @@ def run_one(c):
                         os.path.join(scratch, "saves"), symlinks=True)
         tel = os.path.join(scratch, "t.jsonl")
         env = C._base_env(tel)
+        env["CRAWL_AP_MAX_TURNS"] = str(MAX_TURNS)   # deterministic in-game cap
         # Reload: same -name, NO -seed.
         p = subprocess.Popen(C._args("s%d" % c["seed"], scratch), env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

@@ -990,7 +990,11 @@ static bool _only_trivial_near()
 // packs) -- firing it there made seed 30 dance around a winnable D:6 gnoll and die.
 static command_type _mode_reach_choke()
 {
-    if (level_id::current().branch == BRANCH_DUNGEON)
+    // Runs EVERYWHERE now (was non-Dungeon): a real pack (>=3 within 6) in the open
+    // is the dominant death even in the Dungeon (gnoll/orc packs surround a low-XL
+    // MiFi before any god/berserk is available). The near>=3 gate keeps it from
+    // dancing around a lone winnable foe. (Disable with AP_NO_CHOKE for A/B.)
+    if (getenv("AP_NO_CHOKE"))
         return CMD_NO_CMD;
     if (_blinker_swarm())
         return CMD_NO_CMD;                  // can't choke teleporters; fight in place
@@ -1017,8 +1021,10 @@ static command_type _mode_reach_choke()
         if (d <= 6) { ++near; sum += m->pos(); ++cnt; }
         if (d <= 1) ++adj;
     }
-    if (near < 3 || adj >= 3)
-        return CMD_NO_CMD;                  // not a closing herd, or already surrounded
+    if (near < 3 || adj >= 1)
+        return CMD_NO_CMD;                  // not a closing herd, or already in contact
+        // (once ANY monster is adjacent we're engaged -- fight, don't oscillate away
+        //  from a stuck foe while the rest of the pack closes, which lost s14 D:7)
 
     const coord_def cen(sum.x / cnt, sum.y / cnt);
     const int here_cen = grid_distance(you.pos(), cen);
@@ -1478,11 +1484,12 @@ static command_type _policy_buff()
         // model says "winnable" (it over-rates our DPR -- ignores the to-hit misses
         // that let an evasive cane toad sting seed 30 to death at Lair:2 unbuffed).
         // Trust the observation and rage to END the fight fast.
-        const branch_type bz = level_id::current().branch;
-        const bool lair_zone = bz == BRANCH_LAIR || parent_branch(bz) == BRANCH_LAIR;
-        const bool bleeding = lair_zone
-                           && s_hp_drop_last_turn * 10 >= you.hp_max
-                           && s.adjacent >= 1 && s.max_threat >= MTHRT_TOUGH;
+        // EVERYWHERE (not just the Lair): if we lost >=10% max HP in one turn while a
+        // hostile is adjacent, we're losing in practice -- the model over-rates our
+        // DPR (to-hit misses) and conserves berserk on fights that actually kill us
+        // (gnoll/orc packs at low XL bled seed deaths in the test suite). Rage now.
+        const bool bleeding = s_hp_drop_last_turn * 10 >= you.hp_max
+                           && s.adjacent >= 1;
         do_berserk = s.max_threat >= MTHRT_NASTY
                   || (dangerous && s.max_threat >= MTHRT_TOUGH)
                   || bleeding
@@ -3707,6 +3714,21 @@ static command_type _decide()
     // flag gates every more prompt (see message.cc more_enabled()); set it each
     // turn so per-turn restores can't re-enable blocking.
     crawl_state.show_more_prompt = false;
+
+    // Hard turn cap (CRAWL_AP_MAX_TURNS): end the run after N game turns from process
+    // start so headless/test runs can never wait endlessly on a slow in-game loop.
+    // Records a "trapped" telemetry event and terminates (headless) like the watchdog.
+    if (const char *mt = getenv("CRAWL_AP_MAX_TURNS"))
+    {
+        static int cap_start = -1;
+        if (cap_start < 0) cap_start = you.num_turns;
+        const int cap = atoi(mt);
+        if (cap > 0 && you.num_turns - cap_start >= cap)
+        {
+            _autopilot_terminate("turn-cap");
+            return CMD_SAFE_WAIT;
+        }
+    }
 
     // Track HP lost during the game turn that just completed (observation, not the
     // damage model) so the buff policy can rage when we're ACTUALLY bleeding out in a
