@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Collect death-level test cases: run many seeds in parallel, record where each
-finally died, and pick up to N cases with DISTINCT death levels (place strings).
-Writes cases.json = [{"seed":S,"place":P,"outcome":O}, ...].
+finally died. Each case is a UNIQUE (seed, place) pair -- same seed at different
+depths is fine (seed3 D:4 + seed3 D:5), but never two identical (seed, place).
 
-Usage: collect_cases.py [num_cases=20] [max_seed=80] [timeout_s=240] [workers=cores]
+Default: overwrite cases.json with up to N cases (distinct levels first, then fill).
+--append: ADD new unique (seed,place) cases to the existing cases.json, up to a cap
+(40) -- use this to grow the suite AFTER the active set is >=75% passing.
+
+Usage: collect_cases.py [num_cases=20] [max_seed=80] [timeout_s=240] [workers] [--append]
 """
 import sys, json, concurrent.futures as cf, multiprocessing
 import ap_common as C
@@ -61,13 +65,29 @@ def main():
                and (r["seed"], r["place"]) not in seen:
                 cases.append(r); seen.add((r["seed"], r["place"]))
     cases = cases[:N]
-    cases.sort(key=lambda c: (c["place"], c["seed"]))
-    out = [{"seed": c["seed"], "place": c["place"], "outcome": c["outcome"]}
+    new = [{"seed": c["seed"], "place": c["place"], "outcome": c["outcome"]}
            for c in cases]
+
+    CAP = 40
+    if "--append" in sys.argv:
+        existing = C.load_cases()
+        have = {(c["seed"], c["place"]) for c in existing}      # unique (seed,place)
+        added = [c for c in new if (c["seed"], c["place"]) not in have]
+        out = existing + added[:max(0, CAP - len(existing))]
+        print("\nappended %d new unique (seed,place) cases (was %d, now %d, cap %d)"
+              % (len(out) - len(existing), len(existing), len(out), CAP))
+    else:
+        # de-dup within the fresh set too (a seed dies once per level, but be safe)
+        seen = set(); out = []
+        for c in new:
+            if (c["seed"], c["place"]) not in seen:
+                seen.add((c["seed"], c["place"])); out.append(c)
+    out.sort(key=lambda c: (c["seed"], c["place"]))
     json.dump(out, open(C.CASES_FILE, "w"), indent=1)
     print("\nwrote %d cases to %s" % (len(out), C.CASES_FILE))
     for c in out:
-        print("  seed %3d  %s  (%s)" % (c["seed"], c["place"], c["outcome"]))
+        print("  seed %3d  %-8s (%s)%s" % (c["seed"], c["place"], c.get("outcome", "?"),
+              "  WONTPASS:" + c["wontpass"] if c.get("wontpass") else ""))
 
 
 if __name__ == "__main__":

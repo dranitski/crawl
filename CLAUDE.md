@@ -8,8 +8,12 @@
 ## Goal (current)
 Build a **re-runnable death-checkpoint TEST SUITE** for the native-C DCSS autopilot and
 tune the autopilot until **≥75 % of the active tests pass**. Once 75 % is reached, **add
-more tests** (and tune again). A few genuinely-unwinnable cases may be marked
-`wontpass` (with a reason) so they don't block the target — but **never delete a case**.
+more tests** (grow toward 40 total via `collect_cases.py --append`; only add when the
+current set is already ≥75 %). A few genuinely-unwinnable cases may be marked `wontpass`
+(with a reason) so they don't block the target — but **never delete a case**.
+
+Each case is a **unique `(seed, place)`** — same seed at different depths is fine
+(`seed3 D:4` + `seed3 D:5`), but never two identical `(seed, place)`.
 
 **Workflow (strict):** concentrate on **ONE failing case at a time** — trace it, fully
 understand the losing fight, fix it, confirm that one case passes — and only THEN run the
