@@ -693,7 +693,12 @@ chunk_writer::chunk_writer(package *parent, const string &_name)
     zs.zalloc    = 0;
     zs.zfree     = 0;
     zs.opaque    = Z_NULL;
-    if (deflateInit(&zs, Z_DEFAULT_COMPRESSION))
+    // Z_BEST_SPEED (1) instead of Z_DEFAULT_COMPRESSION (6): level/save files are
+    // (de)compressed constantly as the autopilot changes levels via stairs, and
+    // deflate showed up hot in profiling (~1.5-4% of a headless run). Level 1 is
+    // several times faster to compress for a small size increase -- a good trade
+    // for our fast iteration loop (and harmless for real saves).
+    if (deflateInit(&zs, Z_BEST_SPEED))
         fail("save file compression failed during init: %s", zs.msg);
 #define ZB_SIZE 32768
     zs.next_out  = z_buffer = (Bytef*)malloc(ZB_SIZE);

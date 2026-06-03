@@ -2950,6 +2950,33 @@ static command_type _decide()
     // -name/-dir reloads it, so a tactic can be A/B-tested from an IDENTICAL state.
     // Deterministic RNG makes every logic change fork the path, so fixed-state A/B
     // is the only reliable way to tell a real improvement from RNG noise.
+    // Investigative: log the gods reachable (altars seen) on this level, once each.
+    if (getenv("AP_ALTARDUMP"))
+    {
+        static set<level_id> dumped;
+        const level_id here = level_id::current();
+        if (!dumped.count(here))
+        {
+            string gods;
+            for (rectangle_iterator ri(1); ri; ++ri)
+            {
+                if (!env.map_knowledge(*ri).known())
+                    continue;
+                const god_type g = feat_altar_god(env.map_knowledge(*ri).feat());
+                if (g != GOD_NO_GOD)
+                    gods += god_name(g) + ";";
+            }
+            if (!gods.empty())
+            {
+                dumped.insert(here);
+                if (FILE *f = _telem_file())
+                    fprintf(f, "{\"k\":\"altars\",\"turn\":%d,\"place\":%s,\"gods\":%s}\n",
+                            you.num_turns, _json_str(here.describe()).c_str(),
+                            _json_str(gods).c_str());
+            }
+        }
+    }
+
     if (const char *at = getenv("CRAWL_AP_SAVE_AT"))
     {
         static bool saved = false;
@@ -2970,9 +2997,16 @@ static command_type _decide()
     if (!configured)
     {
         configured = true;
-        Options.travel_delay = _delay_ms();
-        Options.explore_delay = _delay_ms();
-        Options.rest_delay = _delay_ms();
+        // In headless SPEED mode use -1 ("don't redraw between steps") so the run
+        // loop SKIPS the per-step viewwindow during autotravel/rest -- most of a fast
+        // run is movement, and recomputing the view (full-map iterate + feature
+        // lookup, ~5-10% in profiling) is pure waste with no terminal. Normal
+        // watchable play keeps the configured delay (>=0) so movement renders.
+        const bool fast = getenv("CRAWL_AUTOPILOT_FAST");
+        const int step_delay = fast ? -1 : _delay_ms();
+        Options.travel_delay = step_delay;
+        Options.explore_delay = step_delay;
+        Options.rest_delay = step_delay;
         // Pick up gear and rewards so the autopilot can use upgrades and grab
         // the rune (default autopickup ignores armour and weapons).
         Options.autopickups.set(OBJ_ARMOUR);
