@@ -1247,6 +1247,15 @@ static command_type _policy_retreat()
     if (_is_stone_down(f))
         return CMD_GO_DOWNSTAIRS;
 
+    // Fleeing on FOOT from a ranged attacker is futile -- its bolts/orbs travel and
+    // grind us down while we run for a distant stair (an orb spider's orb of
+    // destruction killed seed 30 this way at Lair:2). With no stair right here to
+    // drop the encounter, RUSH instead: yield to combat, which (focus_ranged) closes
+    // on and kills the caster -- orb spiders et al. are low-HP, so ending the fight
+    // fast beats running from its projectiles.
+    if (_ranged_threat(m))
+        return CMD_NO_CMD;
+
     coord_def st = asc ? _nearest_feat(_is_up_stair) : coord_def();
     if (st.origin())
         st = _nearest_feat(_is_stone_down);
