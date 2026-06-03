@@ -228,6 +228,47 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
+## Status (2026-06-03 NIGHT-4) — GAMEPLAY-COVERAGE pass (user: "everywhere, no silly guards, only seed 30")
+- **User redirective (BOLDED at top): the ONLY goal is seed 30 → runes; seeds 1-5 & byte-
+  identity are IRRELEVANT; logic must work EVERYWHERE (no path-preserving branch guards).**
+  Implemented the 9 basic-gameplay systems as correct, default-on capabilities:
+  1. **Equipment scoring (WORN-AC)** — `_armour_score` uses `base_ac_from` (skill-amplified
+     worn AC) + enchant + KNOWN resists, EVERYWHERE. Fixes the base-AC blindspot (now wears
+     plate over scale mail); resist weighting is finally safe. `_weapon_value` adds brand
+     bonuses (heavy/speed/elec/…; distortion penalised). Gear/shop only (RNG-pure model intact).
+  2. **Jewellery** — `_jewellery_score` (rings/amulets, KNOWN sub_types) + equip into FREE
+     slots everywhere (prompt-free). The zero-AC-cost home for rPois. seed 30 wears the
+     amulet of reflection now.
+  3. **Aux UPGRADE** (not just fill) per slot via worn-AC.
+  4. **Branch scoring** — `_subbranch_difficulty` ranks rune sub-branches (Shoals<Snake<Swamp
+     <Spider; poison branches penalised w/o rPois); `_policy_descend` records + dives the
+     EASIEST known entrance, not the first seen.
+  5. **Shopping** — per-level `_policy_shop` buys ALL useful items (consumables/gear/jewellery
+     via `_shop_value`); `_policy_shop_return` interlevel-returns to a remembered shop when
+     affordable (oscillation-safe: clears target on arrival; off-switch via no env needed).
+  6. **Berserk EVERYWHERE** — conserve a comfortable unbuffed win; ALWAYS berserk a NASTY
+     threat (model under-rates them); berserk any non-comfortable fight. Trog's Hand first.
+  7. **God abilities** — re-cast guards (Heroism/Finesse/Trog's Hand) stop piety leaks.
+  8. **Consumables** — survival escapes (known teleport everywhere; unid-scroll gamble in the
+     Lair zone, kept OUT of the Dungeon's immolation trap) + proactive POT_RESISTANCE/might/
+     haste vs elemental/pack threats.
+  9. **Full exploration** — stair-radius sweep (real R=12, stateful/resumable) with a
+     permissive-flood fallback so it fully clears water-fragmented levels.
+- **CRITICAL FINDINGS this pass:** (a) On a DETERMINISTIC seed, "everywhere + no guards"
+  RESHUFFLES the RNG path — the gear overhaul forked seed 30 from the old (lucky, fragile)
+  Swamp:2 to a **D:7 wall** (two-headed ogre / hornet swarm / 9-monster wight+kobold pack;
+  xl8 underpowered). The user accepted this ("re-tune from scratch"). (b) **stair-sweep in the
+  DUNGEON over-explores → Trog piety DECAYS below 30 → Berserk disabled all run** (root of a
+  D:7 death); reverted the sweep to non-Dungeon (corridor explore preserves piety). (c) Several
+  guards are GENUINE gameplay, NOT byte-identity: reach_choke off in Dungeon corridors (it
+  danced around a winnable gnoll), berserk handled by combat in the Dungeon, rune-rush in
+  sub-branches. (d) The damage model UNDER-rates nasty monsters (rated a two-headed ogre a
+  "comfortable win") → trust the engine threat level for berserk.
+- **seed 30 currently dies at D:7 (xl8)** — the gear-overhaul fork's wall; reaching the rune
+  needs surviving the reshuffled path (a hard grind; determinism makes each fix re-fork). Many
+  new systems are INERT for seed 30 (no spare potions/rings, one sub-branch, dies pre-Lair) but
+  EXIST + fire when applicable. New env knobs: `AP_NO_JEWEL`, `AP_NOSWEEP`, `AP_SWEEP_R`(12).
+
 ## Status (2026-06-03 NIGHT-3) — seed 30 reaches SWAMP:2 (deepest ever, 2 levels from the rune)
 - **RUNE-RUSH (`e78e317d7a`) broke the Swamp:1 plateau → Swamp:2.** Swamp:1 has 3 reachable
   down stairs (conn real_down=3) but the bot looped explore<->combat there and never
