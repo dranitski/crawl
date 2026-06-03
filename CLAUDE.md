@@ -162,6 +162,42 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
+## Status (2026-06-03 late) — seed 30 SURVIVES Lair:2; blocked by an EXPLORATION gap
+- **seed 30 now survives the Lair:2 herd it always died to** (was the hard cap). Two
+  committed composable matchers did it:
+  1. **No fleeing UP into an uncleared level** (`_safe_to_ascend` + `s_cleared_levels`,
+     gating peel_herd / stairdance / retreat). seed 30's recurring Lair:2 death was
+     peel/stairdance dancing UP into an uncleared Lair:1, MERGING the two levels' packs
+     into a 9-monster yak+wolf+mamba surround. Now it holds and fights in place.
+  2. **`_mode_reach_choke`** (below peel_herd, above position; non-Dungeon): a fast herd
+     (wolves) closes before `position`'s within-2 trigger reacts, so the bot was
+     enveloped in the open. This fires on a herd closing within ~6 tiles and backs to
+     the lowest-exposure tile away from the herd centroid (wall corner / corridor mouth).
+- **NEW BLOCKER (precisely characterized, NOT yet fixed): EXPLORATION.** After winning
+  the wolf pack, seed 30 explores only **444 of 2101 LEGALLY-reachable Lair:2 tiles**,
+  knows **0 of 2 walk-reachable down-stairs**, idles, and traps ("no-route"). Proven via
+  a new **legal (squeeze-respecting) BFS in the trapped telemetry** (`legal_reach/
+  legal_down/legal_up` beside squeeze-permissive `bfs_*`): legal_down=2, legal_up=3 are
+  walk-reachable — so it is NOT seed-3-style squeeze isolation; the engine's autoexplore
+  (RMODE_EXPLORE) just **gives up at a deep-water-fragmented level** (deep_water=112) and
+  the autopilot's known-map navigation (explore/descend/unstick) is then blind. A naive
+  frontier-push that only floods KNOWN-passable tiles hits the same wall (tried, reverted).
+  The real fix needs to traverse toward unseen areas past water — **best done with MAP
+  VISUALIZATION** (use the `CRAWL_AP_SAVE_AT` checkpoint to save the stuck Lair:2 state and
+  inspect the layout); reasoning alone couldn't resolve why the known region has no unseen
+  frontier while legal_reach escapes it.
+- **Dead ends ruled out this session (don't retry):** (a) **buy-escape** — seed 30 already
+  CARRIES an unID teleport + blink; the D:2 shop's only escape is a 3-stack of fear @84g
+  (unaffordable; per-stack price), and scroll-of-identify needs a Lua/inventory menu the
+  native bot can't drive. (b) **`_policy_read_id`** (read unID scrolls when safe to ID the
+  escapes) — REVERTED: reading a sole-copy escape to ID it CONSUMES it, leaving none for
+  the real emergency. (c) **berserk-gate on `_eval_fight.winnable`** — REVERTED: it judged
+  winnability WITHOUT berserk's boost and suppressed the berserk that actually WINS those
+  fights (regressed seed 30 Lair:2 → D:7). The existing crit-gamble (read an unID scroll
+  when surrounded+crit) remains the only deployable escape.
+- Commits this session: `98f214cc03` (no-merge-flee), `ffb5ca9b2a` (reach_choke + legal-BFS
+  diagnostic).
+
 ## Status (2026-06-03) — STRATEGY-LAYER rearchitecture; seed 30 → Lair:2
 - **NEW ARCHITECTURE (user-directed): a strategy/MODE layer + a damage model, on
   top of the tactical policies.** Tuning ONE promising seed (**seed 30**) to a rune
