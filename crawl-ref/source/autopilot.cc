@@ -1773,10 +1773,16 @@ static command_type _policy_combat()
         {
             if (focus && _ranged_threat(a) != _ranged_threat(b))
                 return _ranged_threat(a); // ranged threats first
-            const int ta = (int) mons_threat_level(*a, false);
-            const int tb = (int) mons_threat_level(*b, false);
-            if (ta != tb)
-                return ta > tb;            // then more threatening
+            // Then KILL THE WEAKEST first: fewest HP -> dies soonest -> removes an
+            // attacker fastest, shrinking the pack's incoming DPR each turn (robust vs
+            // marginal pack fights, where attrition is decided by how fast the pack
+            // thins). Adjacent-first within that (no walking past a reachable kill).
+            const bool aa = grid_distance(you.pos(), a->pos()) <= 1;
+            const bool ba = grid_distance(you.pos(), b->pos()) <= 1;
+            if (aa != ba)
+                return aa;                 // an adjacent target we can kill now
+            if (a->hit_points != b->hit_points)
+                return a->hit_points < b->hit_points; // weakest (soonest kill) first
             return grid_distance(you.pos(), a->pos())
                  < grid_distance(you.pos(), b->pos()); // then nearer
         });
