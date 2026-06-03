@@ -1453,6 +1453,108 @@ static command_type _policy_explore()
     return _travel_to(target);
 }
 
+// Any stair / branch transition -- an escape anchor for the stair-radius sweep.
+static bool _is_any_stair(dungeon_feature_type f)
+{
+    return _is_up_or_exit(f) || _is_down_stair(f)
+        || feat_is_branch_entrance(f) || f == DNGN_ENTER_LAIR;
+}
+
+// STAIR-RADIUS EXPLORATION (user-specified). Instead of wandering the open level
+// (which got seed 30 surrounded far from any escape at Lair:1), explore it in
+// PARTS anchored on its stairs: go to a stair, clear the frontier within a RADIUS
+// of it (fighting/peeling near the escape), then move to the next stair, and only
+// when every known stair's radius is swept fall through to normal full-explore.
+// Stateful + resumable: a combat/retreat/peel interruption returns control to the
+// higher policies and the sweep resumes from its saved anchor afterwards. Gated to
+// non-Dungeon branches for now (open Lair-type terrain) so it composes without
+// disturbing the Dungeon's tuned exploration. Tunable radius: AP_SWEEP_R (default 6).
+static command_type _policy_stair_sweep()
+{
+    static const int R = []{
+        const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 6;
+        return v > 0 ? v : 6;
+    }();
+    static level_id        sweep_lvl;
+    static vector<coord_def> swept;       // anchors whose radius is done
+    static coord_def       anchor;        // current anchor (origin = none chosen)
+    static bool            finished = false;
+
+    if (level_id::current().branch == BRANCH_DUNGEON)
+        return CMD_NO_CMD;                 // Dungeon keeps its tuned exploration
+
+    const level_id here = level_id::current();
+    if (here != sweep_lvl)                 // new level: restart the sweep
+    {
+        sweep_lvl = here;
+        swept.clear();
+        anchor = coord_def();
+        finished = false;
+    }
+    if (finished)
+        return CMD_NO_CMD;                 // all stair-radii swept: normal explore
+    if (_nearest_hostile())
+        return CMD_NO_CMD;                 // let combat/peel act; resume after
+
+    auto is_swept = [](const coord_def &p)
+    {
+        for (const coord_def &q : swept) if (q == p) return true;
+        return false;
+    };
+
+    // Walk through anchors (bounded loop) until we find an action or run out.
+    for (int guard = 0; guard < 64; ++guard)
+    {
+        if (anchor.origin())               // choose the nearest unswept stair
+        {
+            coord_def best; int best_d = INT_MAX;
+            for (rectangle_iterator ri(1); ri; ++ri)
+            {
+                const coord_def p = *ri;
+                if (!env.map_knowledge(p).known()
+                    || !_is_any_stair(env.map_knowledge(p).feat())
+                    || is_swept(p))
+                {
+                    continue;
+                }
+                const int d = grid_distance(you.pos(), p);
+                if (d < best_d) { best_d = d; best = p; }
+            }
+            if (best.origin())             // no unswept stair left
+            {
+                finished = true;
+                return CMD_NO_CMD;
+            }
+            anchor = best;
+        }
+
+        // Go to the anchor first.
+        if (grid_distance(you.pos(), anchor) > 1)
+        {
+            const command_type c = _travel_to(anchor);
+            if (c != CMD_NO_CMD)
+                return c;
+            swept.push_back(anchor);       // unreachable: skip it
+            anchor = coord_def();
+            continue;
+        }
+
+        // At the anchor: explore the nearest frontier within R of it.
+        const coord_def target = _explore_target();
+        if (target.origin())               // nothing unexplored anywhere
+        {
+            finished = true;
+            return CMD_NO_CMD;
+        }
+        if (grid_distance(target, anchor) <= R)
+            return _travel_to(target);     // still inside this stair's radius
+
+        swept.push_back(anchor);           // radius cleared: next stair
+        anchor = coord_def();
+    }
+    return CMD_NO_CMD;
+}
+
 // Lair rune sub-branches: each holds a rune at its bottom and is the most
 // reachable first rune for a melee character.
 static bool _is_subbranch_entry(dungeon_feature_type f)
@@ -2148,6 +2250,8 @@ static command_type _decide()
         result = c, pol = "rest";
     else if ((c = _policy_seek_lair()) != CMD_NO_CMD)
         result = c, pol = "seek_lair";
+    else if ((c = _policy_stair_sweep()) != CMD_NO_CMD)
+        result = c, pol = "sweep";
     else if ((c = _policy_explore()) != CMD_NO_CMD)
         result = c, pol = "explore";
     else if ((c = _policy_descend()) != CMD_NO_CMD)
