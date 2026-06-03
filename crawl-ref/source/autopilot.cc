@@ -1983,19 +1983,44 @@ static void _emit_connectivity(FILE *f)
     fflush(f);
 }
 
+// Investigative consumables dump (one per level): every scroll/potion carried, by
+// its TRUE identity (3rd name arg ident=true), so we see what the bot actually has
+// even when unidentified -- crucially whether it owns a TELEPORT scroll (the escape
+// tool the Lair:2 surround needs).
+static void _emit_consumables(FILE *f)
+{
+    string c;
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        const item_def &it = you.inv[i];
+        if (!it.defined())
+            continue;
+        if (it.base_type != OBJ_SCROLLS && it.base_type != OBJ_POTIONS)
+            continue;
+        if (!c.empty())
+            c += " | ";
+        c += make_stringf("%dx ", it.quantity) + it.name(DESC_PLAIN, false, true);
+    }
+    fprintf(f, "{\"k\":\"consum\",\"turn\":%d,\"place\":%s,\"items\":%s}\n",
+            you.num_turns, _json_str(level_id::current().describe()).c_str(),
+            _json_str(c).c_str());
+    fflush(f);
+}
+
 static void _telemetry_tick(command_type chosen, const char *policy)
 {
     FILE *f = _telem_file();
     if (!f)
         return;
 
-    // One connectivity dump per level (investigation: are this level's stairs
-    // reachable, or just unexplored?).
+    // One connectivity + consumables dump per level (investigation: are this level's
+    // stairs reachable, and does the bot own a teleport/escape?).
     static level_id s_conn_level;
     if (level_id::current() != s_conn_level)
     {
         s_conn_level = level_id::current();
         _emit_connectivity(f);
+        _emit_consumables(f);
     }
 
     const int turn = you.num_turns;
@@ -2197,11 +2222,38 @@ static command_type _policy_lair_test()
         return CMD_NO_CMD;
     const string mode = t;
     const threat_survey s = _survey();
+    // "scroll": when surrounded (>=3 adjacent), read unidentified scrolls -- seed 30
+    // OWNS a scroll of teleportation + blinking (escape) and 4x immolation (AoE that
+    // hits the surround); it just never IDs/uses them. Reading aggressively the
+    // moment we're surrounded (not at HP-crit, which gives only 1-2 reads) maximises
+    // the chance of escaping or AoE-clearing before the pack kills us.
+    if (mode.find("scroll") != string::npos && s.adjacent >= 3 && !you.confused()
+        && !you.duration[DUR_TELEPORT])
+    {
+        if (item_def *sc = _find_unid_scroll())
+            if (read(sc))
+                return CMD_NEXT_CMD;
+    }
     if (mode.find("bsk") != string::npos && s.adjacent >= 3
         && you.hp * 100 >= you.hp_max * 50 && !you.berserk()
         && !you.duration[DUR_EXHAUSTED] && _invoke(ABIL_TROG_BERSERK))
     {
         return CMD_NEXT_CMD;
+    }
+    if (mode.find("sub") != string::npos && br == BRANCH_LAIR)
+    {
+        // B-line to the reachable sub-branch entrance and ENTER it: escapes the
+        // Lair surround onto a fresh level AND is the direct rune path.
+        const dungeon_feature_type hf = env.grid(you.pos());
+        if (_is_subbranch_entry(hf))
+            return CMD_GO_DOWNSTAIRS;
+        const coord_def e = _nearest_feat(_is_subbranch_entry);
+        if (!e.origin())
+        {
+            const command_type c = _travel_to(e);
+            if (c != CMD_NO_CMD)
+                return c;
+        }
     }
     if (mode.find("bline") != string::npos)
     {
