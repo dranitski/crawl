@@ -1781,6 +1781,16 @@ static command_type _policy_combat()
                  < grid_distance(you.pos(), b->pos()); // then nearer
         });
 
+    // HOLD COVER vs a group: if we're standing in a chokepoint (<=3 open neighbours --
+    // a corridor/doorway/corner) and >=2 hostiles are present, do NOT step out to chase
+    // a non-adjacent foe (that walks us into the open to be enveloped + lets the pack
+    // assemble around us -- the mass-fight deaths). Attack anything adjacent; if a foe
+    // is closing (within 3) but none adjacent yet, WAIT and let them come SINGLE-FILE.
+    // Only when genuinely closing, so we never wait out far/kiting foes.
+    const bool group = hostiles.size() >= 2;
+    const bool in_cover = _open_neighbors(you.pos()) <= 3;
+    bool held_for_cover = false;
+
     for (monster *m : hostiles)
     {
         // Don't CHASE a kiting Swamp caster -- chasing (focus_ranged hunts it) just
@@ -1804,10 +1814,18 @@ static command_type _policy_combat()
         // killing it fast from higher HP and eating one blast beats a slow kite death.
         if (m->has_ench(ENCH_INNER_FLAME) && hostiles.size() > 1)
             continue;
+        const int md = grid_distance(you.pos(), m->pos());
+        if (group && in_cover && md > 1 && md <= 3 && !_ranged_threat(m))
+        {
+            held_for_cover = true;   // a melee foe closing -> hold cover, don't chase
+            continue;
+        }
         const command_type c = _combat_step(m);
         if (c != CMD_NO_CMD)
             return c;
     }
+    if (held_for_cover)
+        return CMD_SAFE_WAIT;        // hold the chokepoint; they come single-file
     return CMD_NO_CMD;
 }
 
