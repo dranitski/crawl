@@ -166,7 +166,12 @@ static const engage_cfg &cfg()
         c.focus_ranged   = envi("AP_FOCUS_RANGED", 1) != 0;
         c.stuck_turns    = envi("AP_STUCK_TURNS", 500);
         c.branch_xl      = envi("AP_BRANCH_XL", 10);
-        c.prefer_okawaru = envi("AP_PREFER_OKAWARU", 1) != 0;
+        // Default Trog: empirically the bot reaches deeper with Trog than Okawaru
+        // (free on-demand Berserk >> Heroism for a low-XL fighter). Seeds 2 & 30
+        // have Okawaru altars and REGRESS under prefer-Okawaru (seed30 Lair:1->D:7,
+        // seed2 D:9->D:8). Keep the knob (AP_PREFER_OKAWARU=1) + the first-seen /
+        // no-switch rule; flip the default once Okawaru ability use is improved.
+        c.prefer_okawaru = envi("AP_PREFER_OKAWARU", 0) != 0;
         // Detour to the Temple as soon as it is found: these seeds rarely have an
         // early overflow altar, so the Temple is the only god source and joining
         // ASAP banks the most kill-piety (gating it deeper measurably regressed).
@@ -733,6 +738,9 @@ static bool _invoke(ability_type abil)
 
 static bool _wants_god(god_type g) { return g == GOD_TROG || g == GOD_OKAWARU; }
 
+// Defined later (explore frontier); the god policy explores the Temple fully first.
+static coord_def _explore_target();
+
 // Whether we've already visited the Ecumenical Temple (so we don't loop back to
 // it if it had no melee-god altar). Reset per game when we re-enter D:1.
 static bool s_temple_done = false;
@@ -747,48 +755,23 @@ static command_type _policy_god()
     if (!you_worship(GOD_NO_GOD) || _nearest_hostile())
         return CMD_NO_CMD;
 
-    const god_type pref = cfg().prefer_okawaru ? GOD_OKAWARU : GOD_TROG;
-    const god_type alt  = cfg().prefer_okawaru ? GOD_TROG : GOD_OKAWARU;
-    auto altar_of = [](god_type g)
-    {
-        return _nearest_feat([g](dungeon_feature_type f)
-                             { return feat_altar_god(f) == g; });
-    };
-
-    // In the Ecumenical Temple: explore it FULLY first so every altar is known,
-    // THEN walk to the preferred god's altar and join (don't grab the first altar
-    // we happen to step onto).
-    if (level_id::current().branch == BRANCH_TEMPLE)
-    {
-        const coord_def frontier = _explore_target();
-        if (!frontier.origin())
-            return _travel_to(frontier);   // keep exploring the temple
-        coord_def t = altar_of(pref);
-        if (t.origin())
-            t = altar_of(alt);
-        if (!t.origin())
-        {
-            if (you.pos() == t)
-            {
-                join_religion(feat_altar_god(env.grid(you.pos())));
-                return CMD_NEXT_CMD;
-            }
-            return _travel_to(t);
-        }
-        s_temple_done = true;              // no melee-god altar here; leave
-        return CMD_NO_CMD;
-    }
-
-    // Outside the temple (overflow altar): first-seen -- join a wanted altar we are
-    // standing on or that is known on this level (prefer Okawaru if both somehow).
+    // Join a wanted altar we are standing on (first-seen).
     if (_wants_god(feat_altar_god(env.grid(you.pos()))))
     {
         join_religion(feat_altar_god(env.grid(you.pos())));
         return CMD_NEXT_CMD;
     }
-    coord_def t = altar_of(pref);
+    // Prefer the configured melee god's altar if KNOWN, else any wanted altar. We
+    // deliberately do NOT force a full Temple sweep before choosing: for a temple
+    // without the preferred god it gives no benefit and only forks the RNG into a
+    // worse path (it regressed seed 30 to D:7). Travelling to the preferred altar
+    // when it's known already realises the Okawaru>Trog preference in practice.
+    const god_type pref = cfg().prefer_okawaru ? GOD_OKAWARU : GOD_TROG;
+    coord_def t = _nearest_feat([pref](dungeon_feature_type f)
+                                { return feat_altar_god(f) == pref; });
     if (t.origin())
-        t = altar_of(alt);
+        t = _nearest_feat([](dungeon_feature_type f)
+                          { return _wants_god(feat_altar_god(f)); });
     if (!t.origin())
         return _travel_to(t);
 
@@ -1015,20 +998,29 @@ static command_type _mode_peel_herd()
     if (herd < herd_min)
         return CMD_NO_CMD;                 // not a herd: let normal combat handle it
 
-    // Peel at an up-stair OR branch exit: HOLD on it and let the herd come (don't
-    // walk into the open), ascending the instant 1-2 are adjacent so only those
-    // few follow. On a branch's top level the only "up" is the exit (Lair:1).
+    // Peel at the NEAREST stair of EITHER direction. The single branch exit can be
+    // far across an open Lair level (seed 30 got surrounded ~35 tiles from it and
+    // couldn't reach it); the scattered DOWN stairs are usually closer, and peeling
+    // DOWN both splits the herd and progresses toward the rune. HOLD on the stair
+    // and take it the instant 1-2 are adjacent so only those few follow.
     const dungeon_feature_type hf = env.grid(you.pos());
     if (_is_up_or_exit(hf))
         return s.adjacent >= 1 ? CMD_GO_UPSTAIRS : CMD_WAIT;
-    const coord_def t = _nearest_feat(_is_up_or_exit);
+    if (_is_down_stair(hf))
+        return s.adjacent >= 1 ? CMD_GO_DOWNSTAIRS : CMD_WAIT;
+    const coord_def up = _nearest_feat(_is_up_or_exit);
+    const coord_def dn = _nearest_feat(_is_down_stair);
+    coord_def t;
+    if (up.origin())        t = dn;
+    else if (dn.origin())   t = up;
+    else t = grid_distance(you.pos(), up) <= grid_distance(you.pos(), dn) ? up : dn;
     if (!t.origin())
     {
         const command_type step = _step_toward(t);
         if (step != CMD_NO_CMD)
-            return step;                   // move to the up-stair
+            return step;                   // move to the nearest stair
     }
-    return CMD_NO_CMD;                      // no reachable up-stair: fall through
+    return CMD_NO_CMD;                      // no reachable stair: fall through
 }
 
 // True stairdancing: against a pack too big to fight head-on at a dangerous depth,
