@@ -2816,6 +2816,16 @@ static command_type _policy_descend()
     // Temple is exempt (no rune/monsters; leaving it is pure navigation).
     if (br != BRANCH_TEMPLE && _nearest_hostile())
         return CMD_NO_CMD;
+    // FULLY EXPLORE before descending the Dungeon: only take a down-stair once this
+    // level is marked CLEARED (explore ran the frontier dry with nothing in view).
+    // Stops descending during a lull while reachable frontier remains -- seed 8 cleared
+    // the level above, returned to D:4, then leaked off to D:6 without clearing D:4.
+    // The watchdog still forces progress if a level is genuinely unclearable.
+    if (br == BRANCH_DUNGEON && _is_stone_down(hf)
+        && !s_cleared_levels.count(level_id::current()))
+    {
+        return CMD_NO_CMD;
+    }
 
     // The Temple holds no rune and only goes up: once we've explored it (joined a
     // god or confirmed it has none), leave via the branch exit (DNGN_EXIT_TEMPLE,
