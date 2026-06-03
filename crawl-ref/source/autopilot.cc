@@ -941,6 +941,27 @@ static command_type _policy_position()
 // monotonically. Driven by the damage model (_eval_fight). See CLAUDE.md.
 // ----------------------------------------------------------------------------
 
+// Levels we have fully explored with no hostile left -- i.e. CLEARED and safe to
+// retreat onto. Peeling a herd UP into an *uncleared* level merges the two levels'
+// packs into a lethal surround (the 9-monster yak+wolf+mamba pile that killed
+// seed 30 at Lair:2 when it danced up into an uncleared Lair:1). Updated by
+// _policy_explore the moment a level runs out of reachable frontier while safe.
+static set<level_id> s_cleared_levels;
+
+// True if ASCENDING from the current level lands us somewhere safe to fight: either
+// we leave the branch (depth<=1, onto the already-explored parent level) or the
+// level directly above has been CLEARED. Ascending into an UNCLEARED level merges
+// its resident pack with whatever is chasing us -- the 9-monster yak+wolf+mamba
+// surround that repeatedly killed seed 30 at Lair:2 when peel_herd / stairdance
+// danced up into an uncleared Lair:1. Used to suppress every "flee/peel UP" path.
+static bool _safe_to_ascend()
+{
+    const level_id cur = level_id::current();
+    if (cur.depth <= 1)
+        return true;
+    return s_cleared_levels.count(level_id(cur.branch, cur.depth - 1)) > 0;
+}
+
 // MODE peel_herd -- OPEN-TERRAIN HERD DISCIPLINE.
 // Matcher: a real herd (>= AP_HERD, default 4, hostiles within 3 tiles) closing in
 // OPEN terrain (no corridor walls to limit how many reach us), we're healthy
@@ -1011,6 +1032,11 @@ static command_type _mode_peel_herd()
     const coord_def dn = _nearest_feat(_is_down_stair);
     const coord_def up = _nearest_feat(_is_up_or_exit);
     const bool go_down = !dn.origin();
+    // Only an UP/exit stair is reachable but ascending would MERGE this herd with
+    // an uncleared level above (see _safe_to_ascend): do NOT peel up. Fall through
+    // to position/combat and fight in place -- a choke beats two merged packs.
+    if (!go_down && !_safe_to_ascend())
+        return CMD_NO_CMD;
     const coord_def t = go_down ? dn : up;
     if (t.origin())
         return CMD_NO_CMD;                  // no reachable stair: fall through
@@ -1043,6 +1069,11 @@ static command_type _policy_stairdance()
     const threat_survey s = _survey();
     if (s.within2 < 3)
         return CMD_NO_CMD; // not a real pressing pack
+    // Never dance UP into an uncleared level: that merges its pack with ours into
+    // a surround (it killed seed 30 at Lair:2 dancing up into uncleared Lair:1).
+    // Without a safe level above, hold and fight here (position/combat take over).
+    if (!_safe_to_ascend())
+        return CMD_NO_CMD;
     const dungeon_feature_type hf = env.grid(you.pos());
     if (_is_up_stair(hf) && s.within2 >= 2)
         return CMD_GO_UPSTAIRS; // on the stair with the pack on us -> peel + escape
@@ -1139,14 +1170,17 @@ static command_type _policy_retreat()
     // Otherwise change levels: taking the stairs drops the whole encounter.
     // Prefer going *up* to an already-cleared, safer level where we can rest to
     // full and re-engage -- fleeing *down* would only deepen an already-
-    // underleveled character into harder territory.
+    // underleveled character into harder territory. BUT only ascend if the level
+    // above is clear (_safe_to_ascend); fleeing up into an uncleared level just
+    // merges its pack with our pursuers (the Lair:2->uncleared-Lair:1 surround).
     const dungeon_feature_type f = env.grid(you.pos());
-    if (_is_up_stair(f))
+    const bool asc = _safe_to_ascend();
+    if (asc && _is_up_stair(f))
         return CMD_GO_UPSTAIRS;
     if (_is_stone_down(f))
         return CMD_GO_DOWNSTAIRS;
 
-    coord_def st = _nearest_feat(_is_up_stair);
+    coord_def st = asc ? _nearest_feat(_is_up_stair) : coord_def();
     if (st.origin())
         st = _nearest_feat(_is_stone_down);
     if (!st.origin())
@@ -1616,7 +1650,14 @@ static command_type _policy_explore()
 {
     const coord_def target = _explore_target();
     if (target.origin())
+    {
+        // No reachable frontier left. If nothing hostile remains either, this
+        // level is CLEARED: record it so peel_herd may safely retreat onto it
+        // (see s_cleared_levels) instead of merging into a fresh pack.
+        if (!_nearest_hostile())
+            s_cleared_levels.insert(level_id::current());
         return CMD_NO_CMD;
+    }
     return _travel_to(target);
 }
 
