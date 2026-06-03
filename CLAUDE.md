@@ -20,10 +20,11 @@ understand the losing fight, fix it, confirm that one case passes — and only T
 full suite (to catch regressions). Do not tune blindly against the whole suite.
 
 A *test case* = `(seed, place)` where `place` is a level the autopilot died/got trapped on.
-The harness checkpoints the **first entry** of that level and resumes the autopilot from it;
-the test **PASSES if the bot SURVIVES that level** — either fully explores it (a `cleared`
-telemetry event) **or progresses past it alive** (reaches a deeper level / another branch
-without dying on it). FAIL = died/trapped on the level, or never got past it (timeout/oscillation).
+The harness checkpoints the **first entry** of that level and resumes the autopilot from it.
+**The ONLY pass criterion: the original death level is FULLY EXPLORED** — a `cleared`
+telemetry event for that level (frontier emptied with nothing in view). Descending past it,
+fleeing, or surviving-without-clearing does **NOT** count. FAIL = died/trapped before clearing
+it, or timed out without clearing it.
 
 ## The autopilot (native C, no Lua/controller)
 `crawl-ref/source/autopilot.cc` (+ `.h`) is a self-contained brain. `autopilot_next_command()`
