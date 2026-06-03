@@ -2,22 +2,21 @@
  * @file
  * @brief Native C auto-player implementation. See autopilot.h.
  *
- * Architecture: autopilot_next_command() runs a fixed priority of policies and
- * returns the first action a policy proposes:
+ * Architecture: autopilot_next_command() runs a fixed PRIORITY of policies and
+ * returns the first action a policy proposes. General policies (survival, retreat,
+ * combat, position, buff, gear, shop, god, rest, explore, descend) rule the overall
+ * run; on top of them sits a growing STRATEGY LAYER of specific, composable
+ * per-situation MATCHERS/modes (e.g. _mode_peel_herd, _mode_reach_choke,
+ * _blinker_swarm handling, _safe_to_ascend, the unseen-frontier explore push). The
+ * authoritative dispatch order lives in _decide(); see CLAUDE.md for the full
+ * priority list and the per-situation knowledge base.
  *
- *   1. survival  - quaff a known healing potion when badly hurt
- *   2. retreat   - when critically wounded with a reachable threat, flee to stairs
- *   3. combat    - approach / attack the nearest reachable hostile
- *   4. gear      - equip armour upgrades into empty light aux slots when safe
- *   5. rest      - recover HP when no hostile is in view
- *   6. explore   - autoexplore the current level (also handles pickup)
- *   7. descend   - travel toward the Lair entrance, else deeper down stairs
+ * Each policy returns a command_type, or CMD_NO_CMD to "pass" to the next policy.
+ * A policy that performs a direct action itself returns CMD_NEXT_CMD.
  *
- * Each policy returns a command_type, or CMD_NO_CMD to "pass" to the next
- * policy. A policy that performs a direct action itself returns CMD_NEXT_CMD.
- *
- * The goal is to reach Lair:1. The module keeps no knowledge of game internals
- * beyond reading published state (you.*, env.*) and issuing ordinary commands.
+ * The goal is to take a promising seed to its FIRST RUNE (the bottom of a Lair
+ * sub-branch). The module keeps no knowledge of game internals beyond reading
+ * published state (you.*, env.*) and issuing ordinary commands / player APIs.
  */
 
 #include "AppHdr.h"

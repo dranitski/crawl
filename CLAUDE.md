@@ -9,18 +9,23 @@
 ## Goal
 Native **C** auto-player for DCSS (no Lua, no external controller). Launch a game
 with seed/species/background and it plays itself in the terminal with normal
-rendering. **Current target: a Minotaur Fighter (war axe) that secures its FIRST
-RUNE in at least 5 fixed seeds (seeds 1–5).** A first rune means completing a
-Lair sub-branch (Swamp/Snake/Shoals/Spider) — far deeper than Lair:1, so this
-demands real survival, gear, tactics, and branch navigation.
+rendering. **Current target: take ONE promising seed — `seed 30`, a Minotaur Fighter
+with a war axe — and get it to its FIRST RUNE.** A first rune means reaching the
+bottom of a Lair sub-branch (Swamp/Snake/Shoals/Spider) and picking up its rune —
+e.g. Swamp:4. This demands real survival, gear, tactics, leveling and branch
+navigation, not just reaching the Lair.
 
-**Working agreement (2026-06-03):** iterate the *logic* to make the FIXED seeds
-1–5 shine — do **not** re-roll/cherry-pick seeds. Commit often. Keep this file
-current. No dirty tricks/hacks — only read published state and issue ordinary
-commands / player-action APIs. Invent new logic freely.
+**Working agreement (2026-06-03):** build a STRATEGY LAYER — a growing library of
+SPECIFIC, composable per-situation matchers/modes (per monster, HP/ability state,
+dungeon place) on top of the general policies (explore/shop/descend/retreat/rest),
+not broad fit-all tweaks. Focus on **seed 30 only**; do **not** re-roll/cherry-pick
+seeds. Commit often. Keep this file current. No dirty tricks/hacks — only read
+published state and issue ordinary commands / player-action APIs; no keystroke
+injection; no wands for the fighter; eliminate all stucks. Invent new logic freely.
+Logic changes fork the deterministic seed's RNG path — accept that and tune for the
+situations hit; for clean A/B of one matcher use the `CRAWL_AP_SAVE_AT` checkpoint.
 
 Branch: `auto-player` (from tag `0.34.1`).
-Design doc: `docs/superpowers/specs/2026-06-02-c-auto-player-design.md`.
 
 ## Build
 - One-time deps: `sudo apt install flex` (only missing tool); ncurses/sqlite/zlib/
@@ -39,7 +44,7 @@ Design doc: `docs/superpowers/specs/2026-06-02-c-auto-player-design.md`.
 ## Run (real play, with rendering)
 ```
 ./crawl -name foo -species Mi -background Fi -extra-opt-first "weapon=war axe" \
-        -autoplay -seed 1
+        -autoplay -seed 30
 ```
 - `-autoplay` starts under autopilot. **Ctrl-A** toggles autopilot on/off so the
   user can take over or watch.
@@ -49,10 +54,18 @@ Design doc: `docs/superpowers/specs/2026-06-02-c-auto-player-design.md`.
   speed). Also sets the engine's travel/explore step delay.
 
 ## Test, telemetry & analysis tooling
-- **`util/autoplay-runes.py [timeout_s] [seeds_csv]`** — the PRIMARY harness now.
-  Runs the FIXED seed set (default 1–5) and reports per seed: deepest place
+- **We iterate on `seed 30` only.** `/tmp/seed30.py <seed> <timeout_s> <tail_n>` —
+  one run, prints the last N per-turn rows (place/xl/hp/dpr/policy/monsters) + the
+  death/trapped record. The day-to-day instrument for "what killed it and why".
+- **`util/autoplay-runes.py [timeout_s] [seeds_csv]`** — multi-seed harness; pass
+  `30` as the seeds_csv to run only seed 30. Reports per seed: deepest place
   (branch-aware), max XL, runes held, outcome (RUNE!/died/trapped/alive), killer.
-  This is what we iterate against.
+- **Checkpoint "time machine" (clean A/B from a fixed state):** `CRAWL_AP_SAVE_AT=<place>`
+  saves+exits on first arrival; relaunch `-name s30 -dir <ckpt>` (NO -seed) resumes the
+  autopilot from there. `/tmp/mkckpt.sh` builds a Swamp:1 checkpoint at /tmp/ckpt-s30;
+  `/tmp/reload.sh` reloads it + traces. The only reliable way to compare ONE logic change
+  without the deterministic seed's RNG fork. **Keep telemetry ON in every run for it to
+  match** (see below).
 - `util/autoplay-analyze.py [n] [timeout] [workers]` — death forensics over seeds
   1..n: classifies deaths into tags (burst/attrition/surrounded/underleveled/
   wasted-resources/poison), depth/killer/XL-vs-depth, non-died breakdown.
@@ -60,7 +73,9 @@ Design doc: `docs/superpowers/specs/2026-06-02-c-auto-player-design.md`.
 - `util/autoplay-test.py [seed] [timeout_s]` — one run; depth + turns/s.
 - `util/autoplay-bench.py [n] [timeout]` — legacy depth-only benchmark.
 - **Structured telemetry (the key instrument): `CRAWL_AUTOPILOT_TELEMETRY=<path>`**
-  → JSONL, one object per line. Toggle on/off by setting/unsetting the env var.
+  → JSONL, one object per line. **CAVEAT (verified): telemetry emission is NOT RNG-pure —
+  toggling it on/off FORKS the run** (same seed reached the Swamp with telemetry on, died
+  D:7 xl5 with it off). Keep it ON consistently for reproducible runs / checkpoint A/B.
   - `{"k":"t",...}` per-turn snapshot: turn, place, branch, lvl, xl, runes, hp/mhp,
     mp, ac/ev/sh, str/int/dex, poison, status flags, danger survey (nh/adj/near/
     threat/mons list), the policy that fired + command int, escape-resource counts.
@@ -383,17 +398,13 @@ Tooling / technical (so we iterate fast and debug well):
   known-dungeon item list, the available shopping list, the exact visible map at
   death / before each combat (to catch bad tactical moves), a dungeon + character
   overview. All structured (NOT the noisy morgue), all on/off per run.
-- **Checkpoint / restore "time machine" (DEFERRED — big, careful engine change):**
-  a mode that dumps full game state (incl. ALL rng-affecting variables + the rng
-  generator state) every X turns into re-runnable snapshots, so we can restore from
-  turn T and A/B exactly how a new logic change alters the run from identical
-  starting conditions. NOTE on why: the autopilot's passive damage MODEL is kept
-  strictly RNG-free (an observer must not perturb the game — verified via
-  CRAWL_AP_NOMODEL on==off), but any change to a DECISION inherently forks the RNG
-  path (different action at turn T → different draws after) — that divergence is
-  EXPECTED and we tune for the situations we hit, not against it. The checkpoint
-  feature is the proper way to compare decision changes at a fixed state. DCSS is
-  already seeded/deterministic, so a lighter version (save at turn T → reload → run
-  new logic) may be feasible; implement + test carefully when iteration cost demands.
+- **Checkpoint "time machine" — DONE + verified (`CRAWL_AP_SAVE_AT`, see Test tooling).**
+  Saves+exits on first arrival at a target place; relaunch (no -seed) resumes the
+  autopilot from the identical state, so one logic change can be A/B'd without the
+  deterministic seed's RNG fork. Used to validate the Swamp:1 conserve-berserk effect
+  in isolation. (The passive damage MODEL is RNG-free — verified CRAWL_AP_NOMODEL
+  on==off — but any DECISION change forks the RNG; that's expected, we tune for the
+  situations we hit. NOTE: the telemetry EMISSION is NOT RNG-free — keep it on always.)
 
-Validate every change against `util/autoplay-runes.py` (seeds 1–5).
+Validate every change on **seed 30** with `/tmp/seed30.py`; for one matcher in
+isolation, A/B it from a `CRAWL_AP_SAVE_AT` checkpoint (telemetry on in both runs).

@@ -6,3 +6,6 @@
 *.sublime-workspace
 *.sublime-project
 games.d/
+
+# transient Claude Code runtime lock (per-session)
+.claude/scheduled_tasks.lock
