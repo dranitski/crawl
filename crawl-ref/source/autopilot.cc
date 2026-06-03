@@ -2227,9 +2227,13 @@ static command_type _policy_lair_test()
     // hits the surround); it just never IDs/uses them. Reading aggressively the
     // moment we're surrounded (not at HP-crit, which gives only 1-2 reads) maximises
     // the chance of escaping or AoE-clearing before the pack kills us.
-    if (mode.find("scroll") != string::npos && s.adjacent >= 3 && !you.confused()
-        && !you.duration[DUR_TELEPORT])
+    if (mode.find("scroll") != string::npos && s.adjacent >= 1 && !you.confused()
+        && !you.duration[DUR_TELEPORT] && you.hp * 100 >= you.hp_max * 55)
     {
+        // Read EARLY (first adjacency, HP>=55%) so the first immolation's explosion
+        // is small + survivable; once it IDs immolation the other copies are skipped
+        // (_find_unid_scroll), so later reads draw from the remaining unid scrolls
+        // (teleport/blink) and can escape.
         if (item_def *sc = _find_unid_scroll())
             if (read(sc))
                 return CMD_NEXT_CMD;
