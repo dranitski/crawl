@@ -228,7 +228,35 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
-## Status (2026-06-03 NIGHT-5) — STAIR-LURE: don't open-charge a dangerous pack; bail + reroute
+## Status (2026-06-03 NIGHT-5) — BREAKTHROUGH: seed 30 D:7 → **LAIR:2** (portal XP + lure + berserk-vs-unique)
+- **seed 30 now reaches LAIR:2 at xl10** (was a hard D:7/xl8 wall). Three composing changes did it,
+  all default-ON general gameplay (no path guards):
+  1. **`_mode_stair_lure`** — don't open-charge a dangerous pack on a fresh level; bail up the
+     CLEARED level above BEFORE contact, then descend a DIFFERENT stair (`s_avoid_down`) to land
+     away from it. Cleanly dodges the D:7 two-headed ogre + hornet that bursted it (full HP → dead
+     in 4 turns). Fires for a NASTY group, or a far (≥4-tile) TOUGH group. Off: `AP_NO_LURE`.
+  2. **Portal vaults (`_policy_portal`, DEFAULT ON)** — detour into a known XP/loot portal
+     (Sewer/Ossuary/Bailey/Gauntlet/IceCave/Volcano/Necropolis) when safe, clear it with normal
+     explore/combat/autopickup, leave via the exit (`s_portals_done` stops re-entry). seed 30's
+     **D:4 Ossuary** levels it xl5→7 and lifts piety 34→48. Off: `AP_NO_PORTAL`.
+  3. **Berserk vs a UNIQUE or SMITER at TOUGH tier** — the damage model under-rates AC-ignoring
+     smiters/uniques (it rated **Menkaure**, the tough smiting mummy unique the Ossuary fork
+     spawns at D:6, a "comfortable win" → conserved berserk → died). Forcing berserk for
+     `mons_is_unique || _ranged_threat` at ≥TOUGH lets it kill Menkaure and carry through.
+  - **Net:** D:7/xl8-death → survives D:7 (lure peels the wight nest via D:7↔D:6 stair bails),
+    clears D:8, enters Lair:1, reaches **Lair:2 xl10**. **Dies to a cane toad enchanted with
+    INNER FLAME** (explodes for fire on death — killing it adjacent as a no-ranged MiFi blows us
+    up). That + general Lair packs/poison is the NEW wall (close to the NIGHT-3 Swamp:2 best).
+- **PIETY (user asked why only 34 at D:7 on the OLD path):** joined Trog LATE (turn 2383, xl5, D:4
+  Temple) → no god/piety for D:1–D:4; then ~+1 per ~30–100 turns (small per-kill gain + passive
+  decay), crept 15→36 then decayed 36→34 on the kill-less descent. Berserk(≥30) yes, Trog's
+  Hand(≥50) no. The Ossuary detour now lifts it to ~48 (nearly Trog's Hand) — another portal win.
+- **Next wall = Lair:2 (cane-toad inner-flame + Lair packs/poison).** Anti-inner-flame (don't melee
+  an inner-flamed monster to death point-blank), and the general Lair-survival work, are next.
+- *(superseded — was: STAIR-LURE only; wight nest the wall; portal opt-in/regresses. The
+  berserk-vs-unique fix flipped the portal from a D:6 Menkaure regression to a Lair:2 win.)*
+
+## Status (2026-06-03 NIGHT-5b, superseded below within same night) — STAIR-LURE: don't open-charge; bail + reroute
 - **User-requested tactic (verified working):** seed 30 was descending D:6→D:7 at full HP
   straight onto a **two-headed ogre (NASTY) + hornet** in the open and the greedy combat
   policy walked INTO the ogre — both hit it, bursted 72→dead in 4 turns (hornet poison sealed

@@ -1446,7 +1446,13 @@ static command_type _policy_buff()
         // threat level over the model; OR (b) the model itself says we don't win with a
         // >2x time margin. Otherwise conserve (comfortable non-nasty fight) so berserk
         // is off cooldown for the next real threat.
+        // A UNIQUE or a SMITER (ranged, AC-ignoring) is dangerous beyond its threat
+        // tier and the model under-rates it -- Menkaure (a "tough" smiting mummy
+        // unique) was rated a comfortable win, so berserk was conserved and it
+        // out-damaged seed 30 to death at D:6. Force the berserk for those too.
+        const bool dangerous = mons_is_unique(bprim->type) || _ranged_threat(bprim);
         do_berserk = s.max_threat >= MTHRT_NASTY
+                  || (dangerous && s.max_threat >= MTHRT_TOUGH)
                   || fe.die_rounds < fe.clear_rounds * 2.0;
     }
     if (do_berserk)
@@ -2586,14 +2592,11 @@ static set<level_pos> s_portals_done;
 
 static command_type _policy_portal()
 {
-    // OPT-IN (AP_PORTAL): the capability is correct and morgue-endorsed, but on
-    // seed 30 it currently REGRESSES depth -- entering the D:4 Ossuary levels
-    // xl5->7 and lifts piety 34->48 (near Trog's Hand), yet the bot doesn't route
-    // to the loot chamber (resources stay heal=cure=tele=0) and the RNG fork lands
-    // it in a Menkaure (smiting unique) death at D:6, SHALLOWER than the D:7 it
-    // reaches without the detour. Needs loot-chamber routing + anti-smiter to be
-    // net-positive; left off by default until then.
-    if (!getenv("AP_PORTAL"))
+    // Morgue-endorsed XP/loot detour, now DEFAULT ON: entering seed 30's D:4 Ossuary
+    // levels it xl5->7 and lifts piety 34->48, and (once berserk-vs-unique stopped it
+    // dying to the Menkaure smiter the fork spawns) it carries through to LAIR:2 xl10
+    // -- far past the D:7/xl8 wall it hits without the detour. Off-switch AP_NO_PORTAL.
+    if (getenv("AP_NO_PORTAL"))
         return CMD_NO_CMD;
     const dungeon_feature_type hf = env.grid(you.pos());
 
