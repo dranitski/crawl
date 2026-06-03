@@ -1746,6 +1746,8 @@ static bool _is_any_stair(dungeon_feature_type f)
 // disturbing the Dungeon's tuned exploration. Tunable radius: AP_SWEEP_R (default 6).
 static command_type _policy_stair_sweep()
 {
+    if (getenv("AP_NOSWEEP"))
+        return CMD_NO_CMD;                  // A/B: disable the sweep entirely
     static const int R = []{
         const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 35;
         return v > 0 ? v : 35;
