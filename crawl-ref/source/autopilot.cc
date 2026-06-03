@@ -1713,19 +1713,92 @@ static coord_def _explore_target()
     return whereto;
 }
 
+// Step toward the nearest UNSEEN tile when the engine's autoexplore (RMODE_EXPLORE)
+// has given up but reachable frontier remains. The engine uses strict traversability
+// (it shies away from shallow-water cost, traps, and exclusions), so on a fragmented
+// level it can declare "explored" while a large reachable area -- and its down-stairs
+// -- sit unvisited (seed 30 on Lair:2: explored 444 tiles, knew 0 of 2 walk-reachable
+// down-stairs; a permissive flood from its position found 85 unseen frontier tiles).
+// This flood is permissive: traverse any tile not KNOWN-solid/deep-water/lava (shallow
+// water, traps, doors OK -- all safe for a MiFi to cross once), and return one step
+// toward the nearest unseen tile. Used only as an explore fallback, when safe.
+static command_type _frontier_step()
+{
+    auto open = [](const coord_def &p) -> bool {
+        if (!env.map_knowledge(p).known())
+            return true;                   // unseen: traverse to reveal it
+        const dungeon_feature_type ft = env.map_knowledge(p).feat();
+        return !(feat_is_solid(ft) || ft == DNGN_DEEP_WATER || ft == DNGN_LAVA);
+    };
+    set<coord_def> seen;
+    vector<coord_def> q, first;
+    seen.insert(you.pos());
+    // Seed with you.pos()'s LEGAL neighbours (validate the squeeze only for the move
+    // we will actually issue); flood permissively from there.
+    for (adjacent_iterator ai(you.pos()); ai; ++ai)
+    {
+        const coord_def n = *ai;
+        if (seen.count(n) || !in_bounds(n) || !open(n))
+            continue;
+        const coord_def d = n - you.pos();
+        if (d.x != 0 && d.y != 0
+            && cell_is_solid(you.pos() + coord_def(d.x, 0))
+            && cell_is_solid(you.pos() + coord_def(0, d.y)))
+        {
+            continue;                      // illegal diagonal squeeze for our move
+        }
+        if (!env.map_knowledge(n).known())
+            return direction_to_command(d.x, d.y);   // adjacent frontier: step in
+        seen.insert(n);
+        q.push_back(n);
+        first.push_back(n);
+    }
+    for (size_t qi = 0; qi < q.size(); ++qi)
+    {
+        const coord_def c = q[qi];
+        for (adjacent_iterator ai(c); ai; ++ai)
+        {
+            const coord_def n = *ai;
+            if (seen.count(n) || !in_bounds(n) || !open(n))
+                continue;
+            if (!env.map_knowledge(n).known())
+            {
+                const coord_def d = first[qi] - you.pos();
+                return direction_to_command(d.x, d.y);   // head toward nearest unseen
+            }
+            seen.insert(n);
+            q.push_back(n);
+            first.push_back(first[qi]);
+        }
+    }
+    return CMD_NO_CMD;
+}
+
 static command_type _policy_explore()
 {
     const coord_def target = _explore_target();
-    if (target.origin())
+    if (!target.origin())
     {
-        // No reachable frontier left. If nothing hostile remains either, this
-        // level is CLEARED: record it so peel_herd may safely retreat onto it
-        // (see s_cleared_levels) instead of merging into a fresh pack.
-        if (!_nearest_hostile())
-            s_cleared_levels.insert(level_id::current());
-        return CMD_NO_CMD;
+        const command_type c = _travel_to(target);
+        if (c != CMD_NO_CMD)
+            return c;
+        // The engine picked a frontier tile but travel won't route to it (it shies
+        // from the shallow-water / trap path that leads there) -- fall through to the
+        // permissive frontier push rather than stalling.
     }
-    return _travel_to(target);
+    // Either the engine gave up, or its target is unreachable via safe travel. Push
+    // toward the nearest unseen tile ourselves, but only when safe so crossing a
+    // trap/shallow tile is survivable.
+    if (!_nearest_hostile())
+    {
+        const command_type fs = _frontier_step();
+        if (fs != CMD_NO_CMD)
+            return fs;
+        // Nothing unseen reachable at all: the level is CLEARED. Record it so
+        // peel_herd may safely retreat onto it (s_cleared_levels).
+        s_cleared_levels.insert(level_id::current());
+    }
+    return CMD_NO_CMD;
 }
 
 // Any stair / branch transition -- an escape anchor for the stair-radius sweep.
@@ -2515,6 +2588,99 @@ static void _autopilot_terminate(const char *why)
                 }
             }
         }
+        // DRY-only reach: same legal BFS but ALSO blocks SHALLOW water. If this is
+        // far below legal_reach, the unreached area (incl. the down-stairs) is gated
+        // by shallow water -- i.e. the bot's explore/travel is (wrongly) avoiding
+        // safe shallow water and stranding itself on the dry side.
+        int dry_reach = 0, dry_down = 0;
+        {
+            set<coord_def> seen3;
+            vector<coord_def> q{you.pos()};
+            seen3.insert(you.pos());
+            for (size_t qi = 0; qi < q.size(); ++qi)
+            {
+                const coord_def c = q[qi];
+                ++dry_reach;
+                if (_is_stone_down(env.grid(c))) ++dry_down;
+                for (adjacent_iterator ai(c); ai; ++ai)
+                {
+                    const coord_def n = *ai;
+                    if (!in_bounds(n) || seen3.count(n))
+                        continue;
+                    const dungeon_feature_type nf = env.grid(n);
+                    if (cell_is_solid(n) || nf == DNGN_DEEP_WATER || nf == DNGN_LAVA
+                        || nf == DNGN_SHALLOW_WATER)
+                    {
+                        continue;
+                    }
+                    const coord_def d = n - c;
+                    if (d.x != 0 && d.y != 0
+                        && cell_is_solid(c + coord_def(d.x, 0))
+                        && cell_is_solid(c + coord_def(0, d.y)))
+                    {
+                        continue;
+                    }
+                    seen3.insert(n);
+                    q.push_back(n);
+                }
+            }
+        }
+        // KNOWN-map permissive flood from us (mirrors what explore can traverse):
+        // allow anything not KNOWN-solid/deep-water/lava (traps/doors/shallow OK),
+        // expand only KNOWN tiles. kpass_frontier = how many unseen tiles touch it.
+        // frontier==0 => we're in a known-SEALED pocket (explore correctly gives up,
+        // the rest connects only via tiles we've never seen); frontier>0 => explore
+        // is leaving reachable frontier unexplored (a real explore bug). Also log a
+        // few sample frontier coords + the boundary feature histogram.
+        int kpass_reach = 0, kpass_frontier = 0;
+        string fsample, bound;
+        {
+            auto kblock = [](const coord_def &p) {
+                if (!env.map_knowledge(p).known()) return false;
+                const dungeon_feature_type ft = env.map_knowledge(p).feat();
+                return feat_is_solid(ft) || ft == DNGN_DEEP_WATER || ft == DNGN_LAVA;
+            };
+            set<coord_def> seen4;
+            vector<coord_def> q{you.pos()};
+            seen4.insert(you.pos());
+            int boundN = 0;
+            for (size_t qi = 0; qi < q.size(); ++qi)
+            {
+                const coord_def c = q[qi];
+                ++kpass_reach;
+                for (adjacent_iterator ai(c); ai; ++ai)
+                {
+                    const coord_def n = *ai;
+                    if (!in_bounds(n) || seen4.count(n))
+                        continue;
+                    if (!env.map_knowledge(n).known())
+                    {
+                        ++kpass_frontier;
+                        if (kpass_frontier <= 6)
+                            fsample += make_stringf("%d,%d ", n.x, n.y);
+                        seen4.insert(n);   // count once
+                        continue;
+                    }
+                    if (kblock(n))
+                    {
+                        if (boundN < 8)
+                        {
+                            bound += make_stringf("%d ", (int) env.map_knowledge(n).feat());
+                            ++boundN;
+                        }
+                        continue;
+                    }
+                    seen4.insert(n);
+                    q.push_back(n);
+                }
+            }
+        }
+        if (FILE *mf = f)
+            fprintf(mf, "{\"k\":\"dryreach\",\"dry_reach\":%d,\"dry_down\":%d,"
+                    "\"legal_reach\":%d,\"legal_down\":%d,\"kpass_reach\":%d,"
+                    "\"kpass_frontier\":%d,\"fsample\":\"%s\",\"bound_feats\":\"%s\"}\n",
+                    dry_reach, dry_down, legal_reach, legal_down,
+                    kpass_reach, kpass_frontier, fsample.c_str(), bound.c_str());
         // ASCII dump of the bot's KNOWN map and the REAL map (gated by AP_MAPDUMP)
         // so a trap can be eyeballed: why the known-passable region has no frontier
         // while legal_reach escapes it. '@'=bot '>'=down '<'=up '#'=wall 'W'=deep
