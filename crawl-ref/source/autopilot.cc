@@ -40,6 +40,7 @@
 #include "coordit.h"
 #include "disable-type.h"
 #include "end.h"
+#include "files.h"
 #include "env.h"
 #include "equipment-slot.h"
 #include "fight.h"
@@ -2195,6 +2196,22 @@ static command_type _decide()
     // flag gates every more prompt (see message.cc more_enabled()); set it each
     // turn so per-turn restores can't re-enable blocking.
     crawl_state.show_more_prompt = false;
+
+    // Checkpoint ("time machine"): when first reaching the target place while safe,
+    // save the game and exit (DCSS's own save/load). Relaunching with the same
+    // -name/-dir reloads it, so a tactic can be A/B-tested from an IDENTICAL state.
+    // Deterministic RNG makes every logic change fork the path, so fixed-state A/B
+    // is the only reliable way to tell a real improvement from RNG noise.
+    if (const char *at = getenv("CRAWL_AP_SAVE_AT"))
+    {
+        static bool saved = false;
+        if (!saved && !_nearest_hostile()
+            && level_id::current().describe() == at)
+        {
+            saved = true;
+            save_game(true, "autopilot checkpoint");   // saves + exits
+        }
+    }
 
     // Configure pacing once: the engine's own travel/explore step delay tracks
     // our action delay so movement stays watchable (0 = maximum speed).
