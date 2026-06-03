@@ -87,9 +87,21 @@ Headless fast mode: `CRAWL_AUTOPILOT_FAST=1` (no rendering; for tests/speed).
 policy/monsters/danger/resources), authoritative `death`/`trapped` records, and `cleared` (level
 fully explored). NOTE: telemetry emission is NOT RNG-pure — keep it ON consistently.
 
-## Status
-- Harness built + deterministic; 8 cases from seeds 1-8. Current pass: see `run_tests.py` (target 6/8).
-- Common failure mode: a low-XL / godless character charging a pack or caster warband into the OPEN
-  and getting surrounded far from a stair. Fixes in progress: lure-to-stair (stairdance), corner
-  (reach_choke/position), berserk-when-surrounded, Okawaru Finesse on tough fights, nav-persistence.
-- Known-hard: godless xl4 vs an orc-wizard warband (s2_D-4) — multiple ranged casters, no berserk.
+## Status (8-case suite, seeds 1-8)
+- **4/7 active PASS = 57%** (target 75% = 6/7). 1 wontpass: s1_D-6 (xl4 shafted to D:6).
+- PASS: s3_D-1, s5_D-4 (orc priests), s7_D-3, s8_D-4 (orc warband). FAIL: s2_D-4, s6_D-5, s4_D-8.
+- Shipped tactics that hold: nav-memory PERSISTENCE (peel/stairdance survive reload), no-dither vs
+  casters, berserk-when-surrounded, Okawaru Finesse on tough fights, descend-discipline (never flee
+  DOWN / never descend while a hostile is in view), combat HOLD-COVER (don't chase a melee foe out of
+  a chokepoint).
+- **THE WALL (fork-coupling):** s2 and s6 are EACH provably winnable in isolation (s2 via a corridor-
+  lure that cleared D:4; s6 via a caster-triggered reach_choke that cleared D:5) -- but every
+  cover/lure tactic that wins them RESHUFFLES the RNG and regresses the cases that currently win via
+  combat/stairdance (s5/s8) or forks s3 into a Sigmund distortion-banish. Tried + reverted (all net
+  <=4/7): corridor-lure (oscillates with combat / times out / forks s3), reach_choke-for-casters
+  (regresses s5/s8), reach_choke at adj<=1, position within2>=2, godless potion-gamble, cleared-
+  before-descend gate (bot just gets stuck -> watchdog descends).
+- **Next step:** a UNIFIED pack-combat handler that picks ONE tactic per engagement (peel if a cleared
+  level + reachable up-stair; else BFS to a chokepoint + hold; else fight) and COMMITS to it, replacing
+  the conflicting piecemeal modes (stairdance / stair_lure / peel_herd / reach_choke / position /
+  corridor_lure) that currently thrash. Incremental gate-tuning has plateaued at 57% due to the coupling.
