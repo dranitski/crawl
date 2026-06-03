@@ -2889,8 +2889,11 @@ static command_type _decide()
     if (const char *at = getenv("CRAWL_AP_SAVE_AT"))
     {
         static bool saved = false;
-        if (!saved && !_nearest_hostile()
-            && level_id::current().describe() == at)
+        // Save on FIRST arrival at the target place. (No "safe" guard: deep levels
+        // always have a hostile in view on arrival, which used to mean the save
+        // never fired; save_game persists monsters too, so reload restores the exact
+        // situation -- which is what we want to A/B from.)
+        if (!saved && level_id::current().describe() == at)
         {
             saved = true;
             save_game(true, "autopilot checkpoint");   // saves + exits
