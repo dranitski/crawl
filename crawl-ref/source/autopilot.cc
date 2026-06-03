@@ -873,6 +873,73 @@ static int _open_neighbors(const coord_def &p)
     return n;
 }
 
+// Reach a choke against a herd we can't out-trade in the open. In open Lair terrain
+// a fast herd (wolves) closes before `position`'s within-2 trigger reacts, so the bot
+// gets enveloped and worn down (open-terrain attrition killed seed 30 at Lair:2 even
+// after the pack-merge fix). This widens the trigger to a herd CLOSING within ~6 tiles
+// and walks to the lowest-exposure tile that isn't toward the herd -- a corridor mouth
+// / wall corner where only 1-2 reach us, instead of being enveloped. Runs BELOW
+// peel_herd (which still peels genuinely tough herds via stairs first) and above the
+// narrower `position`; non-Dungeon only, so the Dungeon's tuned order is untouched.
+static command_type _mode_reach_choke()
+{
+    if (level_id::current().branch == BRANCH_DUNGEON)
+        return CMD_NO_CMD;
+    if (you.hp * 100 < you.hp_max * 40)
+        return CMD_NO_CMD;                  // too hurt; survival/retreat own it
+    if (_open_neighbors(you.pos()) <= 3)
+        return CMD_NO_CMD;                  // already in a choke; hold and fight
+
+    // A herd CLOSING within ~6 tiles (LOS-ish): we must start backing toward a
+    // choke before they arrive. Fast monsters (wolves) jump from distance ~4 to
+    // adjacent in one turn, so a within-2 / not-yet-adjacent trigger is too late;
+    // we fire while still 3+ away and keep firing until truly surrounded (adj>=3).
+    int near = 0, adj = 0, cnt = 0;
+    coord_def sum;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d <= 6) { ++near; sum += m->pos(); ++cnt; }
+        if (d <= 1) ++adj;
+    }
+    if (near < 3 || adj >= 3)
+        return CMD_NO_CMD;                  // not a closing herd, or already surrounded
+
+    const coord_def cen(sum.x / cnt, sum.y / cnt);
+    const int here_cen = grid_distance(you.pos(), cen);
+    int best_exp = _open_neighbors(you.pos());
+    coord_def best;
+    bool found = false;
+    for (adjacent_iterator ai(you.pos()); ai; ++ai)
+    {
+        const coord_def p = *ai;
+        if (!in_bounds(p))
+            continue;
+        const dungeon_feature_type f = env.grid(p);
+        if (!you.can_pass_through_feat(f) || !you.is_habitable_feat(f)
+            || is_feat_dangerous(f) || feat_is_trap(f) || monster_at(p))
+        {
+            continue;
+        }
+        if (grid_distance(p, cen) < here_cen)
+            continue;                       // never step toward the pack
+        const int e = _open_neighbors(p);
+        if (e < best_exp) { best_exp = e; best = p; found = true; }
+    }
+    if (found)
+    {
+        const coord_def d = best - you.pos();
+        return direction_to_command(d.x, d.y);
+    }
+    return CMD_NO_CMD;                       // nothing better reachable: fall through
+}
+
 // Pre-emptively back into a corridor/corner when a pack is closing in, so fewer
 // monsters can reach us at once. Fires only before we're surrounded, only while
 // healthy, and only when standing in the open; once we're in a choke (or can't
@@ -2408,19 +2475,59 @@ static void _autopilot_terminate(const char *why)
                 }
             }
         }
+        // LEGAL BFS: identical, but it forbids the illegal diagonal "squeeze"
+        // between two solid cells (the player can't move diagonally if both
+        // orthogonally-shared cells are solid). If legal_down < bfs_down, the
+        // down-stairs are isolated behind squeeze gaps the bot can never cross --
+        // the level is genuinely unwinnable from here (the seed-3 D:1 mechanism).
+        int legal_reach = 0, legal_down = 0, legal_up = 0;
+        {
+            set<coord_def> seen2;
+            vector<coord_def> q{you.pos()};
+            seen2.insert(you.pos());
+            for (size_t qi = 0; qi < q.size(); ++qi)
+            {
+                const coord_def c = q[qi];
+                ++legal_reach;
+                const dungeon_feature_type cf = env.grid(c);
+                if (_is_stone_down(cf)) ++legal_down;
+                if (cf == DNGN_STONE_STAIRS_UP_I || cf == DNGN_STONE_STAIRS_UP_II
+                    || cf == DNGN_STONE_STAIRS_UP_III) ++legal_up;
+                for (adjacent_iterator ai(c); ai; ++ai)
+                {
+                    const coord_def n = *ai;
+                    if (!in_bounds(n) || seen2.count(n))
+                        continue;
+                    const dungeon_feature_type nf = env.grid(n);
+                    if (cell_is_solid(n) || nf == DNGN_DEEP_WATER || nf == DNGN_LAVA)
+                        continue;
+                    const coord_def d = n - c;
+                    if (d.x != 0 && d.y != 0
+                        && cell_is_solid(c + coord_def(d.x, 0))
+                        && cell_is_solid(c + coord_def(0, d.y)))
+                    {
+                        continue;          // illegal diagonal squeeze
+                    }
+                    seen2.insert(n);
+                    q.push_back(n);
+                }
+            }
+        }
         fprintf(f, "{\"k\":\"trapped\",\"reason\":%s,\"turn\":%d,\"place\":%s,"
                    "\"xl\":%d,\"hp\":%d,\"mhp\":%d,\"zot_turns\":%d,"
                    "\"known_tiles\":%d,\"down\":%d,\"up\":%d,\"hatch\":%d,\"branch\":%d,"
                    "\"real_down\":%d,\"real_up\":%d,\"deep_water\":%d,\"lava\":%d,"
                    "\"runed\":%d,\"sealed\":%d,\"transporter\":%d,\"grate\":%d,"
-                   "\"bfs_reach\":%d,\"bfs_down\":%d,\"bfs_up\":%d}\n",
+                   "\"bfs_reach\":%d,\"bfs_down\":%d,\"bfs_up\":%d,"
+                   "\"legal_reach\":%d,\"legal_down\":%d,\"legal_up\":%d}\n",
                 _json_str(why).c_str(), you.num_turns,
                 _json_str(here.describe()).c_str(), you.experience_level,
                 you.hp, you.hp_max, turns_until_zot(),
                 known, down, up, hatch, branch,
                 real_down, real_up, deep_water, lava,
                 runed, sealed, transporter, grate,
-                bfs_reach, bfs_down, bfs_up);
+                bfs_reach, bfs_down, bfs_up,
+                legal_reach, legal_down, legal_up);
         fflush(f);
     }
     if (in_headless_mode())
@@ -2655,6 +2762,8 @@ static command_type _decide()
     // Dungeon's tuned order (position, buff, stairdance, combat) UNCHANGED.
     else if ((c = _mode_peel_herd()) != CMD_NO_CMD)
         result = c, pol = "peel_herd";
+    else if ((c = _mode_reach_choke()) != CMD_NO_CMD)
+        result = c, pol = "reach_choke";
     else if ((c = _policy_position()) != CMD_NO_CMD)
         result = c, pol = "position";
     else if ((c = _policy_buff()) != CMD_NO_CMD)
