@@ -15,15 +15,27 @@ bottom of a Lair sub-branch (Swamp/Snake/Shoals/Spider) and picking up its rune 
 e.g. Swamp:4. This demands real survival, gear, tactics, leveling and branch
 navigation, not just reaching the Lair.
 
+> ## ⚠️ THE ONLY GOAL: GET **SEED 30** TO THE RUNES. ⚠️
+> **Nothing else matters.** We do **NOT** care about seeds 1–5 (or any other seed) —
+> do **NOT** keep them "byte-identical," do **NOT** use them as a regression check, do
+> **NOT** optimize for them. There is exactly one success metric: **seed 30 picks up a
+> rune** (then more runes). Every change is judged solely by whether it moves seed 30
+> closer to a rune. Logic must work **EVERYWHERE** (all branches/levels) — gear,
+> weapons, shopping, jewellery, scoring, survival are general gameplay; do **NOT** add
+> branch/Lair guards just to avoid forking a "lucky" path. The only legitimate
+> branch checks are genuine gameplay (e.g. rune-rush belongs in a rune sub-branch;
+> seek-lair/Temple are Dungeon navigation). Forks are FINE — build a genuinely STRONG
+> seed-30 character and tune from whatever path results.
+
 **Working agreement (2026-06-03):** build a STRATEGY LAYER — a growing library of
 SPECIFIC, composable per-situation matchers/modes (per monster, HP/ability state,
-dungeon place) on top of the general policies (explore/shop/descend/retreat/rest),
-not broad fit-all tweaks. Focus on **seed 30 only**; do **not** re-roll/cherry-pick
-seeds. Commit often. Keep this file current. No dirty tricks/hacks — only read
-published state and issue ordinary commands / player-action APIs; no keystroke
-injection; no wands for the fighter; eliminate all stucks. Invent new logic freely.
-Logic changes fork the deterministic seed's RNG path — accept that and tune for the
-situations hit; for clean A/B of one matcher use the `CRAWL_AP_SAVE_AT` checkpoint.
+dungeon place) on top of the general policies (explore/shop/descend/retreat/rest).
+Focus on **seed 30 only**; do **not** re-roll/cherry-pick seeds. Commit often. Keep
+this file current. No dirty tricks/hacks — only read published state and issue
+ordinary commands / player-action APIs; no keystroke injection; no wands for the
+fighter; eliminate all stucks. Invent new logic freely. Logic changes fork the
+deterministic seed's RNG path — that's EXPECTED and FINE; tune for the situations hit;
+for clean A/B of one change from a fixed state use the `CRAWL_AP_SAVE_AT` checkpoint.
 
 Branch: `auto-player` (from tag `0.34.1`).
 

@@ -1592,35 +1592,85 @@ static command_type _policy_rest()
 // Equipment value helpers. We compare only *known* enchantments (base type is
 // always visible; the +N is read only once identified) so the autopilot never
 // decides on information a human player couldn't see.
-static int _body_ac(const item_def &it)
-{
-    return armour_prop(it.sub_type, PARM_AC) + (it.is_identified() ? it.plus : 0);
-}
-// Body-armour value = AC plus the resistances that matter, but the resist bonuses
-// are added ONLY in the Lair + its sub-branches. There, poison is the dominant
-// killer (cane toads, adders, killer bees, the whole Swamp) so poison resistance is
-// worth far more than a few AC -- seed 30 owns an rPois artefact (the leather
-// "Hoiqol") yet wore plain scale mail for +3 AC and died to cane-toad poison. In the
-// Dungeon we keep pure-AC scoring so the deterministic D:1->Lair path is byte-for-
-// byte unchanged (only the value, not the equip, differs). Resists are counted only
-// when known (identified) so we never act on a hidden artefact property.
+// Armour value in WORN-AC units (×100), the AC the piece actually gives once worn:
+// base AC amplified by Armour skill (base 6 vs 3 hides scale mail ~18 vs leather ~8),
+// plus the +N enchantment, plus the resistances that matter. Using WORN (not base) AC
+// is the fix for the old rPois-leather trap: a heavy piece's real AC edge dominates a
+// modest resist bonus, so we never again downgrade AC 18->7 chasing a resist. Resists
+// (KNOWN/identified only) are valued EVERYWHERE -- poison/fire/cold are general
+// threats, not branch-specific. Works for body armour AND aux pieces.
 static int _armour_score(const item_def &it)
 {
-    // Body armour is scored by AC alone. Weighting resistances here was a trap: the
-    // score uses BASE armour AC (armour_prop PARM_AC: leather 3, scale mail 6) but the
-    // WORN AC is Armour-skill-amplified (scale ~18 vs leather ~8 at our skill), a ~10
-    // AC gap the base number hides. So a +8 rPois bonus flipped the choice to the
-    // rPois leather artefact "Hoiqol" -- seed 30 dropped from AC 18 to AC 7 on diving
-    // the Swamp and was demolished by ordinary (non-poisonous) swamp worms. rPois is
-    // not worth ~10 AC for a melee Minotaur. Even in the DEEP Swamp (poison gas) the AC
-    // loss dominates: A/B from a Swamp:1 checkpoint, the rPois leather (AC 18->7) got
-    // seed 30 killed by a physical alligator on Swamp:1 BEFORE it could use the poison
-    // immunity. rPois must come from a RING/amulet (no AC cost), never body armour.
-    return _body_ac(it);
+    int s = you.base_ac_from(it, 100);              // skill-scaled worn AC, ×100
+    if (it.is_identified())
+        s += 100 * it.plus;                         // enchantment: ~1 AC per +1
+    const bool id = it.is_identified();
+    s += get_armour_res_poison(it, id) > 0 ? 400 : 0;
+    s += 300 * max(0, get_armour_res_fire(it, id));
+    s += 300 * max(0, get_armour_res_cold(it, id));
+    s += 250 * max(0, get_armour_res_elec(it, id));
+    return s;
 }
+// Body AC in plain points (×1) -- still handy for shop AC-gain math.
+static int _body_ac(const item_def &it)
+{
+    return you.base_ac_from(it, 1) + (it.is_identified() ? it.plus : 0);
+}
+// Weapon value: base damage + 2*enchant + a brand bonus (KNOWN brands only). A
+// branded/heavy/fast axe is a big upgrade the old damage-only score missed. NOT used
+// by the RNG-pure combat model (gear/shop only), so brand weighting is safe.
 static int _weapon_value(const item_def &it)
 {
-    return property(it, PWPN_DAMAGE) + (it.is_identified() ? 2 * it.plus : 0);
+    int v = property(it, PWPN_DAMAGE);
+    if (it.is_identified())
+    {
+        v += 2 * it.plus;
+        switch (get_weapon_brand(it))
+        {
+        case SPWPN_HEAVY:         v += 8; break;
+        case SPWPN_SPEED:         v += 7; break;
+        case SPWPN_ELECTROCUTION: v += 6; break;
+        case SPWPN_FLAMING:
+        case SPWPN_FREEZING:      v += 5; break;
+        case SPWPN_VENOM:
+        case SPWPN_DRAINING:
+        case SPWPN_PROTECTION:
+        case SPWPN_PAIN:          v += 3; break;
+        case SPWPN_DISTORTION:    v -= 5; break; // unwield can banish us -- avoid
+        default:                  break;
+        }
+    }
+    return v;
+}
+
+// Value of a ring/amulet for a melee Minotaur fighter. KNOWN sub_types only (an
+// unidentified ring scores 0 so we never wear a mystery ring -- could be +Teleport).
+// Plus-bearing rings (slaying/protection/EV/Str/Dex) add their enchant; flat rings/
+// amulets a fixed worth; caster/harmful ones score 0 (never worn). This is the
+// documented zero-AC-cost home for rPois (a RING, unlike the rPois body-armour trap).
+static int _jewellery_score(const item_def &it)
+{
+    if (it.base_type != OBJ_JEWELLERY || !it.is_identified())
+        return 0;
+    const bool plus = jewellery_has_pluses(it);
+    const int p = plus ? it.plus : 0;
+    switch (it.sub_type)
+    {
+    case RING_SLAYING:              return 30 + 6 * p; // +dam & +acc on every swing
+    case RING_PROTECTION:           return 20 + 4 * p;
+    case RING_EVASION:              return 18 + 4 * p;
+    case RING_STRENGTH:             return 12 + 3 * p;
+    case RING_DEXTERITY:            return 8  + 2 * p;
+    case RING_POISON_RESISTANCE:    return 25; // negates the rune-branch poison threat
+    case RING_PROTECTION_FROM_FIRE: return 15;
+    case RING_PROTECTION_FROM_COLD: return 15;
+    case RING_RESIST_CORROSION:     return 12;
+    case RING_WILLPOWER:            return 10;
+    case RING_SEE_INVISIBLE:        return 8;
+    case AMU_REFLECTION:            return 18; // reflects bolts/spells back
+    case AMU_REGENERATION:          return 16;
+    default:                        return 0;  // teleport/attention/caster/harmful
+    }
 }
 
 // Equip the best gear we own, when safe. Body-armour and weapon upgrades (which
@@ -1672,7 +1722,9 @@ static command_type _policy_gear()
             return CMD_NEXT_CMD;
     }
 
-    // 3. Fill empty light aux slots (cloak/gloves/boots/offhand incl. shields).
+    // 3. Best aux per light slot (cloak/gloves/boots/offhand incl. shields) -- UPGRADE,
+    //    not just fill: buckler->shield, +0->+2, plain->resist all happen now. Each aux
+    //    slot holds one item, so try_equip_item auto-removes the worn piece (no menu).
     for (int i = 0; i < ENDOFPACK; ++i)
     {
         item_def &it = you.inv[i];
@@ -1686,9 +1738,38 @@ static command_type _policy_gear()
         {
             continue;
         }
-        if (you.equipment.get_first_slot_item(slot))
-            continue;
-        if (try_equip_item(it))
+        item_def *cur = you.equipment.get_first_slot_item(slot);
+        const int curv = cur ? _armour_score(*cur) : -1;
+        if (_armour_score(it) > curv && try_equip_item(it))
+            return CMD_NEXT_CMD;
+    }
+
+    // 4. Equip the best beneficial ring/amulet into a FREE jewellery slot the moment
+    //    it is safe. Free-slot only => try_equip_item takes the prompt-free path (never
+    //    the blocking swap menu). This is the zero-AC-cost home for rPois (a RING),
+    //    fixing the body-armour rPois trap. Off-switch AP_NO_JEWEL.
+    if (!getenv("AP_NO_JEWEL"))
+    {
+        const bool amu_free =
+            you.equipment.get_first_slot_item(SLOT_AMULET) == nullptr;
+        const int ring_free = you.equipment.num_slots[SLOT_RING]
+            - (int) you.equipment.get_slot_items(SLOT_RING).size();
+        item_def *best = nullptr; int best_v = 0;
+        for (int i = 0; i < ENDOFPACK; ++i)
+        {
+            item_def &it = you.inv[i];
+            if (!it.defined() || it.base_type != OBJ_JEWELLERY
+                || item_is_equipped(it) || !it.is_identified() || !can_equip_item(it))
+            {
+                continue;
+            }
+            const bool amu = jewellery_is_amulet(it);
+            if ((amu && !amu_free) || (!amu && ring_free <= 0))
+                continue;                  // only into a FREE slot (no swap menu)
+            const int v = _jewellery_score(it);
+            if (v > best_v) { best_v = v; best = &it; }
+        }
+        if (best && try_equip_item(*best))
             return CMD_NEXT_CMD;
     }
     return CMD_NO_CMD;
@@ -1740,6 +1821,12 @@ static int _shop_value(const item_def &it)
                          ? _weapon_value(*cur) : 0;
         const int gain = _weapon_value(it) - base;
         return gain > 0 ? 20 + gain * 2 : 0;
+    }
+    // Beneficial ring/amulet -- shop stock is identified, so _jewellery_score works.
+    if (it.base_type == OBJ_JEWELLERY && can_equip_item(it))
+    {
+        const int v = _jewellery_score(it);
+        return v > 0 ? 15 + v : 0;
     }
     return 0;
 }
