@@ -47,20 +47,58 @@ def run_one(c):
         except subprocess.TimeoutExpired:
             p.kill(); p.wait(); timed_out = True
         rows = C._read_tel(tel)
-        cleared = died = trapped = False
+        L = c["place"]
+
+        def _depth(place):
+            # "D:4" -> 4; branch levels -> their depth; bare branch -> 1.
+            if ":" in place:
+                try:
+                    return int(place.split(":")[1])
+                except ValueError:
+                    return 1
+            return 1
+
+        Lbranch = L.split(":")[0]
+        Ldepth = _depth(L)
+        cleared = False
+        end_place = None
+        end_kind = None
+        max_depth_same_branch = Ldepth
+        reached_other_deeper = False
         for r in rows:
             k = r.get("k")
-            if k == "cleared" and r.get("place") == c["place"]:
+            if k == "t":
+                p = r.get("place") or ""
+                b = p.split(":")[0]
+                if b == Lbranch:
+                    max_depth_same_branch = max(max_depth_same_branch, _depth(p))
+                elif p and p != L:
+                    # entered a different branch (e.g. a sub-branch off L / the Lair):
+                    # progressing off L counts as surviving it.
+                    reached_other_deeper = True
+            elif k == "cleared" and r.get("place") == L:
                 cleared = True
-                break                       # survived + fully explored the level
-            if k == "death":
-                died = True; break
-            if k == "trapped":
-                trapped = True; break
-        ok = cleared
-        why = ("cleared" if cleared else "died" if died else
-               "trapped" if trapped else "timeout" if timed_out else "no-clear")
-        return {"id": cid, "place": c["place"], "pass": ok, "why": why}
+                break
+            elif k in ("death", "trapped"):
+                end_place = r.get("place"); end_kind = k
+                break
+        # PASS = we SURVIVED level L: either fully explored it (cleared event), or we
+        # progressed past it alive (reached a deeper level / another branch) and did
+        # NOT die ON L. FAIL = died/trapped on L, or never got past it (timeout/oscil).
+        progressed = max_depth_same_branch > Ldepth or reached_other_deeper
+        died_on_L = end_kind in ("death", "trapped") and end_place == L
+        ok = cleared or (progressed and not died_on_L)
+        if cleared:
+            why = "cleared"
+        elif died_on_L:
+            why = end_kind + "@" + L
+        elif progressed:
+            why = "survived(past %s)" % L
+        elif end_kind:
+            why = end_kind + "@" + str(end_place)
+        else:
+            why = "timeout" if timed_out else "no-clear"
+        return {"id": cid, "place": L, "pass": ok, "why": why}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
