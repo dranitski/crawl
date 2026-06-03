@@ -2140,24 +2140,24 @@ static bool _is_any_stair(dungeon_feature_type f)
 // of it (fighting/peeling near the escape), then move to the next stair, and only
 // when every known stair's radius is swept fall through to normal full-explore.
 // Stateful + resumable: a combat/retreat/peel interruption returns control to the
-// higher policies and the sweep resumes from its saved anchor afterwards. Gated to
-// non-Dungeon branches for now (open Lair-type terrain) so it composes without
-// disturbing the Dungeon's tuned exploration. Tunable radius: AP_SWEEP_R (default 6).
+// higher policies and the sweep resumes from its saved anchor afterwards. Runs in
+// EVERY branch now (the only goal is seed 30 to the rune; staying near a stair so a
+// pack can be stairdanced/escaped helps in the Dungeon too -- the bot died at D:7
+// surrounded in the open far from any stair). A REAL radius (AP_SWEEP_R, default 12)
+// segments the level into stair-neighbourhoods, instead of the old 35 that covered a
+// whole level from the first anchor (making the staging a no-op).
 static command_type _policy_stair_sweep()
 {
     if (getenv("AP_NOSWEEP"))
         return CMD_NO_CMD;                  // A/B: disable the sweep entirely
     static const int R = []{
-        const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 35;
-        return v > 0 ? v : 35;
+        const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 12;
+        return v > 0 ? v : 12;
     }();
     static level_id        sweep_lvl;
     static vector<coord_def> swept;       // anchors whose radius is done
     static coord_def       anchor;        // current anchor (origin = none chosen)
     static bool            finished = false;
-
-    if (level_id::current().branch == BRANCH_DUNGEON)
-        return CMD_NO_CMD;                 // Dungeon keeps its tuned exploration
 
     const level_id here = level_id::current();
     if (here != sweep_lvl)                 // new level: restart the sweep
