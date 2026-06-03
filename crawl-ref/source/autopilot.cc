@@ -852,6 +852,19 @@ static command_type _policy_survival()
     if (_nearest_hostile() && !you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
         return CMD_NEXT_CMD;
 
+    // BERSERK as a survival tool, EVEN below the buff policy's 60%-HP threshold: when
+    // a pack has us surrounded the buff gate has already shut off, but Trog's Berserk
+    // (+50% max HP, +damage, haste) is exactly what ends the fight before it ends us.
+    // Fire it when >=2 are adjacent (or a tough one is) and it's ready + we're not
+    // exhausted -- it rescued surrounded gnoll/gnoll-bouda/Jeremiah deaths in tests.
+    if (!you.berserk() && !you.duration[DUR_EXHAUSTED])
+    {
+        const threat_survey ss = _survey();
+        if (ss.adjacent >= 2 || (ss.adjacent >= 1 && ss.max_threat >= MTHRT_TOUGH))
+            if (_invoke(ABIL_TROG_BERSERK))
+                return CMD_NEXT_CMD;
+    }
+
     // Losing a fight with no known escape: gamble an unidentified scroll (~1/3 of
     // early scrolls escape: teleport/blink/fear/fog). Fires while merely HURT (not
     // only when surrounded/crit) when the damage model says we are NOT winning this
@@ -1079,8 +1092,10 @@ static command_type _policy_position()
         if (d <= 2) { ++within2; sum += m->pos(); ++cnt; }
         if (d <= 1) ++adj;
     }
-    if (within2 < 2 || adj >= 2)
-        return CMD_NO_CMD; // not a closing pack, or already engaged/surrounded
+    if (within2 < 3 || adj >= 2)
+        return CMD_NO_CMD; // need a real pack (3+ within 2); a 1-2 monster fight is
+                           // just fought (repositioning vs 2 foes oscillated with
+                           // combat and bled seed 4 out vs a vampiric gnoll sergeant)
     const int here_exp = _open_neighbors(you.pos());
     if (here_exp <= 3)
         return CMD_NO_CMD; // already in a choke; stand and fight
@@ -1369,32 +1384,66 @@ static command_type _mode_peel_herd()
 // deadly pack apart a couple monsters at a time -- the canonical melee answer to
 // being surrounded, and the thing flat flee-to-stairs (late, unproductive) lacked.
 // Fires only at depth, for a real pack, while healthy enough to reach the stair.
+// STAIRDANCE -- the core anti-surround tactic: vs a PACK, retreat to an up-stair
+// BEFORE we're enveloped, lure the (melee) pack onto us there, then ascend so only
+// the 1-2 adjacent followers come onto the CLEARED level above; kill them, descend
+// the same stair, repeat against a thinned pack. Works at ALL depths now that the
+// cleared-levels memory survives reload (persisted in the save) so _safe_to_ascend
+// is accurate. The user's directive: the pilot must never fight surrounded -- always
+// keep a stair to lure enemies to.
 static command_type _policy_stairdance()
 {
-    const level_id here = level_id::current();
-    if (here.branch == BRANCH_DUNGEON && here.depth < 6)
-        return CMD_NO_CMD; // early Dungeon: just fight, packs are weak
+    if (getenv("AP_NO_STAIRDANCE"))
+        return CMD_NO_CMD;
     if (you.hp * 100 < you.hp_max * 35)
         return CMD_NO_CMD; // too hurt to reach the stair; survival/retreat own it
-    const threat_survey s = _survey();
-    if (s.within2 < 3)
-        return CMD_NO_CMD; // not a real pressing pack
-    // Never dance UP into an uncleared level: that merges its pack with ours into
-    // a surround (it killed seed 30 at Lair:2 dancing up into uncleared Lair:1).
-    // Without a safe level above, hold and fight here (position/combat take over).
     if (!_safe_to_ascend())
-        return CMD_NO_CMD;
-    const dungeon_feature_type hf = env.grid(you.pos());
-    if (_is_up_stair(hf) && s.within2 >= 2)
-        return CMD_GO_UPSTAIRS; // on the stair with the pack on us -> peel + escape
-    const coord_def t = _nearest_feat(_is_up_stair);
-    if (!t.origin())
+        return CMD_NO_CMD; // no CLEARED level above to peel onto (else packs merge)
+    if (_blinker_swarm())
+        return CMD_NO_CMD; // teleporters can't be peeled; fight in place
+
+    // Count the pack within LOS-ish range (<=5) -- start for the stair while they're
+    // still CLOSING, not once they've surrounded us. Note ranged attackers (waiting
+    // on the stair under fire is futile).
+    int pack = 0, adj = 0;
+    bool ranged = false;
+    for (monster_near_iterator mi(&you); mi; ++mi)
     {
-        const command_type step = _step_toward(t);
-        if (step != CMD_NO_CMD)
-            return step; // reposition onto the up-stair
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d <= 5) ++pack;
+        if (d <= 1) ++adj;
+        if (_ranged_threat(m)) ranged = true;
     }
-    return CMD_NO_CMD; // no up-stair reachable; fall through to fight
+    if (pack < 3)
+        return CMD_NO_CMD; // not a pressing pack -- let combat/position handle it
+
+    const dungeon_feature_type hf = env.grid(you.pos());
+    if (_is_up_stair(hf))
+    {
+        if (adj >= 1)
+            return CMD_GO_UPSTAIRS;      // followers adjacent -> peel them up
+        if (ranged)
+            return CMD_NO_CMD;           // don't stall on the stair under ranged fire
+        return CMD_SAFE_WAIT;            // melee pack closing -> lure them to the stair
+    }
+    // Not on a stair: fall back to the nearest up-stair (lead the pack to it). Don't
+    // march THROUGH the pack to reach a stair behind them.
+    const coord_def t = _nearest_feat(_is_up_stair);
+    if (t.origin())
+        return CMD_NO_CMD;
+    if (_nearest_hostile()
+        && grid_distance(_nearest_hostile()->pos(), t)
+           < grid_distance(you.pos(), t))
+    {
+        return CMD_NO_CMD;              // stair is past the pack -> fight/position
+    }
+    return _step_toward(t);
 }
 
 // Buff into a tough melee fight while still healthy. Minotaurs hit very hard
@@ -1432,7 +1481,7 @@ static command_type _policy_buff()
     // higher-rank abilities. (Neutral on seed 30, which worships Trog -> _invoke no-op.)
     if (!you.duration[DUR_HEROISM] && _invoke(ABIL_OKAWARU_HEROISM))
         return CMD_NEXT_CMD;
-    if (s.max_threat >= MTHRT_NASTY && !you.duration[DUR_FINESSE]
+    if (s.max_threat >= MTHRT_TOUGH && !you.duration[DUR_FINESSE]
         && _invoke(ABIL_OKAWARU_FINESSE))
     {
         return CMD_NEXT_CMD;
@@ -1490,8 +1539,13 @@ static command_type _policy_buff()
         // (gnoll/orc packs at low XL bled seed deaths in the test suite). Rage now.
         const bool bleeding = s_hp_drop_last_turn * 10 >= you.hp_max
                            && s.adjacent >= 1;
-        do_berserk = s.max_threat >= MTHRT_NASTY
-                  || (dangerous && s.max_threat >= MTHRT_TOUGH)
+        (void) dangerous;
+        // Berserk ANY genuinely tough fight (TOUGH+ adjacent or in a pack) -- for
+        // surviving/clearing a level, ending the fight fast beats conserving berserk
+        // (the conserve-on-"winnable" gate kept losing fights the model over-rated:
+        // a vampiric gnoll sergeant ground down seed 4 at D:8 unbuffed). Still skip
+        // pure-trivial fights (handled by _only_trivial_near above).
+        do_berserk = s.max_threat >= MTHRT_TOUGH
                   || bleeding
                   || fe.die_rounds < fe.clear_rounds * 2.0;
     }
@@ -3697,6 +3751,82 @@ static command_type _policy_lair_test()
     return CMD_NO_CMD;
 }
 
+// ---- Persist/restore the autopilot's navigation memory in the GAME SAVE --------
+// Ascending, peeling crowds and stairdancing are core play, and they all gate on
+// which levels we've CLEARED (plus the recorded sub-branch/Lair entrances and the
+// fled-stair avoid-set). That memory lives in file-statics that reset whenever the
+// process restarts -- so a save/reload (a real user resume, OR a death-checkpoint
+// test that resumes from a saved game) used to lose it and disable those tactics.
+// We mirror the whole nav-state into you.props (which IS marshalled into the save)
+// once per turn, and restore it once on reload, so the escapes survive a reload.
+static string _ser_lp(const level_pos &lp)
+{
+    if (!lp.is_valid())
+        return "";
+    return make_stringf("%s:%d:%d", lp.id.describe().c_str(), lp.pos.x, lp.pos.y);
+}
+static level_pos _parse_lp(const string &s)
+{
+    if (s.empty())
+        return level_pos();
+    const size_t p2 = s.rfind(':');
+    if (p2 == string::npos || p2 == 0)
+        return level_pos();
+    const size_t p1 = s.rfind(':', p2 - 1);
+    if (p1 == string::npos)
+        return level_pos();
+    const level_id id = level_id::parse_level_id(s.substr(0, p1));
+    const int x = atoi(s.substr(p1 + 1, p2 - p1 - 1).c_str());
+    const int y = atoi(s.substr(p2 + 1).c_str());
+    return level_pos(id, coord_def(x, y));
+}
+static void _persist_ap_state()
+{
+    string cl;
+    for (const level_id &l : s_cleared_levels)
+        cl += (cl.empty() ? "" : ",") + l.describe();
+    you.props["ap_cleared"] = cl;
+    string av;
+    for (const level_pos &lp : s_avoid_down)
+        av += (av.empty() ? "" : ";") + _ser_lp(lp);
+    you.props["ap_avoid_down"] = av;
+    string pd;
+    for (const level_pos &lp : s_portals_done)
+        pd += (pd.empty() ? "" : ";") + _ser_lp(lp);
+    you.props["ap_portals_done"] = pd;
+    you.props["ap_subbranch"] = _ser_lp(s_subbranch);
+    you.props["ap_subbranch_diff"] = s_subbranch_diff;
+    you.props["ap_lair_pos"] = _ser_lp(s_lair_pos);
+    you.props["ap_temple_done"] = s_temple_done;
+}
+static void _restore_ap_state()
+{
+    if (you.props.exists("ap_cleared"))
+        for (const string &t : split_string(",", you.props["ap_cleared"].get_string()))
+            if (!t.empty())
+                s_cleared_levels.insert(level_id::parse_level_id(t));
+    if (you.props.exists("ap_avoid_down"))
+        for (const string &t : split_string(";", you.props["ap_avoid_down"].get_string()))
+        {
+            const level_pos lp = _parse_lp(t);
+            if (lp.is_valid()) s_avoid_down.insert(lp);
+        }
+    if (you.props.exists("ap_portals_done"))
+        for (const string &t : split_string(";", you.props["ap_portals_done"].get_string()))
+        {
+            const level_pos lp = _parse_lp(t);
+            if (lp.is_valid()) s_portals_done.insert(lp);
+        }
+    if (you.props.exists("ap_subbranch"))
+        s_subbranch = _parse_lp(you.props["ap_subbranch"].get_string());
+    if (you.props.exists("ap_subbranch_diff"))
+        s_subbranch_diff = you.props["ap_subbranch_diff"].get_int();
+    if (you.props.exists("ap_lair_pos"))
+        s_lair_pos = _parse_lp(you.props["ap_lair_pos"].get_string());
+    if (you.props.exists("ap_temple_done"))
+        s_temple_done = you.props["ap_temple_done"].get_bool();
+}
+
 static command_type _decide();
 
 command_type autopilot_next_command()
@@ -3727,6 +3857,27 @@ static command_type _decide()
         {
             _autopilot_terminate("turn-cap");
             return CMD_SAFE_WAIT;
+        }
+    }
+
+    // RELOAD: restore the autopilot's nav-memory from the save (you.props) ONCE, so
+    // ascend/peel/stairdance work from a resumed game; then keep the save in sync by
+    // persisting once per game turn (cheap; before the CRAWL_AP_SAVE_AT save below so
+    // a checkpoint captures the latest state).
+    {
+        static bool restored = false;
+        if (!restored)
+        {
+            restored = true;
+            _restore_ap_state();
+        }
+    }
+    {
+        static int persist_turn = -1;
+        if (you.num_turns != persist_turn)
+        {
+            persist_turn = you.num_turns;
+            _persist_ap_state();
         }
     }
 
@@ -3948,6 +4099,11 @@ static command_type _decide()
         result = c, pol = "rune_rush";
     else if ((c = _policy_lair_test()) != CMD_NO_CMD)
         result = c, pol = "lair_test";
+    // stairdance is the PRIMARY anti-surround tactic: vs a pack, lure them to an
+    // up-stair and peel 1-2 at a time onto the cleared level above. Runs above the
+    // in-place tactics (reach_choke/position) so we prefer a stair when one exists.
+    else if ((c = _policy_stairdance()) != CMD_NO_CMD)
+        result = c, pol = "stairdance";
     // stair_lure runs ABOVE combat/buff/position so a dangerous pack on a fresh
     // level is peeled one-at-a-time up a cleared level instead of open-charged.
     else if ((c = _mode_stair_lure()) != CMD_NO_CMD)
@@ -3964,8 +4120,6 @@ static command_type _decide()
         result = c, pol = "position";
     else if ((c = _policy_buff()) != CMD_NO_CMD)
         result = c, pol = "buff";
-    else if ((c = _policy_stairdance()) != CMD_NO_CMD)
-        result = c, pol = "stairdance";
     else if ((c = _policy_combat()) != CMD_NO_CMD)
         result = c, pol = "combat";
     else if ((c = _policy_gear()) != CMD_NO_CMD)
