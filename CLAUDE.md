@@ -87,18 +87,22 @@ Headless fast mode: `CRAWL_AUTOPILOT_FAST=1` (no rendering; for tests/speed).
 policy/monsters/danger/resources), authoritative `death`/`trapped` records, and `cleared` (level
 fully explored). NOTE: telemetry emission is NOT RNG-pure — keep it ON consistently.
 
-## Status (8-case suite, seeds 1-8) -- TARGET MET
-- **5/6 active PASS = 83%** (target 75%). 2 wontpass: s1_D-6 (xl4 shafted to D:6), s4_D-8 (~8-monster
-  mega-warband at xl9). FAIL: s8_D-4 (was winnable -- regressed by an RNG fork from the combat change;
-  the one allowed failure at 83%). PASS: s2, s3, s5, s6, s7.
-- **The lever that worked: KILL-WEAKEST-FIRST combat** (target the lowest-HP reachable enemy -> the
-  pack thins fastest -> incoming DPR drops each turn). This robustly won the marginal godless pack
-  fights (s2/s5/s6) where positional tactics (corridor-lure / reach_choke / stairdance) only thrashed
-  and reshuffled cases (the fights are at the win/lose edge, so positional changes fork-flip them).
-- Other shipped tactics that hold: nav-memory PERSISTENCE (peel/stairdance survive reload), no-dither
-  vs casters, berserk-when-surrounded, Okawaru Finesse on tough fights, descend-discipline (never flee
-  DOWN; never descend with a hostile in view; require the level CLEARED before a Dungeon down-stair),
-  combat HOLD-COVER (don't chase a melee foe out of a chokepoint).
-- **Next: grow the suite toward 40** (`collect_cases.py --append` -- the improved bot now dies at new,
-  deeper levels = new unique (seed,place) cases), then tune each new batch back to >=75%. Recovering
-  s8 (a fork casualty) for a clean 6/6 is optional polish.
+## Status (15-case suite, seeds 1-8) -- TARGET MET, GROWING
+- **9/12 active PASS = 75%** (target met). 15 cases total, 3 wontpass (genuine raw-power deficits, not
+  tactics gaps): s1_D-6 (xl4 shafted to D:6), s4_D-8 (~8-monster mega-warband at xl9), s7_D-4 (xl4
+  godless vs a two-headed ogre that out-trades it 2:1). Active FAIL: s1_D-5, s8_D-2 (xl3 vs 5 gnolls),
+  s8_D-4 (hp10 checkpoint). PASS: s2_D-4, s2_D-8, s3_D-1, s4_D-6, s5_D-4, s5_D-6, s6_D-4, s6_D-5, s7_D-3.
+- **The lever that worked: KILL-WEAKEST-FIRST combat** (target lowest-HP reachable enemy -> pack thins
+  fastest -> incoming DPR drops each turn). Robustly won the marginal godless pack fights where
+  POSITIONAL tactics (corridor-lure/reach_choke/stairdance) only thrashed (the fights are at the
+  win/lose edge, so positional changes fork-FLIP cases unpredictably; a robust combat change doesn't).
+- Shipped tactics: nav-memory PERSISTENCE, no-dither vs casters, berserk-when-surrounded, Okawaru
+  Finesse on tough, descend-discipline (never flee down; never descend with a hostile in view; level
+  CLEARED before a Dungeon down-stair), combat HOLD-COVER, KILL-WEAKEST-FIRST (+NASTY-first tried,
+  reverted -- forked a case).
+- **Workflow proven:** reach 75% -> `collect_cases.py --append` (improved bot dies at new deeper
+  levels = new unique (seed,place) cases) -> build+commit their .cs fixtures -> tune the batch back to
+  >=75% (win the winnable; wontpass genuine power-deficits) -> repeat toward 40.
+- **To grow further you must first make the bot die DEEPER** (append re-runs the same seeds; with an
+  unchanged binary it finds no new deaths). So growth is gated by genuine bot improvement -- the next
+  batch needs the bot to survive the current deepest deaths and reach new levels.
