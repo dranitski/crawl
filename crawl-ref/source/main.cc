@@ -543,7 +543,7 @@ static void _show_commandline_options_help()
     puts("  -lua-max-memory       max memory in MB allowed for user Lua scripts");
     puts("  -seed <number>        specify a game seed to use when creating a new game");
 #endif
-    puts("  -autoplay             start the game under autopilot control (toggle with Ctrl-A)");
+    puts("  -autopilot             start the game under autopilot control (toggle with Ctrl-A)");
 
     puts("");
 

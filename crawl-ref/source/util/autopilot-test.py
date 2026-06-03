@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast smoke test / benchmark for the native autoplayer.
+"""Fast smoke test / benchmark for the native autopilot.
 
 Runs a Minotaur Fighter (war axe) under the autopilot at full speed and reports
 how deep it got and how fast. Two big speed measures make iteration quick:
@@ -11,7 +11,7 @@ how deep it got and how fast. Two big speed measures make iteration quick:
     once by `crawl --builddb`) are the canonical DB; we symlink those subdirs
     into <rundir>/saves, cutting startup to ~0.3s.
 
-Usage: util/autoplay-test.py [seed] [timeout_seconds]
+Usage: util/autopilot-test.py [seed] [timeout_seconds]
 """
 import os, sys, time, subprocess, tempfile, shutil, re
 
@@ -45,7 +45,7 @@ env["CRAWL_AUTOPILOT_DELAY"] = "0"
 env["CRAWL_AUTOPILOT_LOG"] = log
 
 args = [crawl, "-name", "autotest", "-species", "Mi", "-background", "Fi",
-        "-extra-opt-first", "weapon=war axe", "-autoplay",
+        "-extra-opt-first", "weapon=war axe", "-autopilot",
         "-seed", seed, "-dir", rundir + "/"]
 
 t0 = time.time()
@@ -68,7 +68,7 @@ if os.path.exists(log):
             if not places or places[-1][1] != m.group(2):
                 places.append((int(m.group(1)), m.group(2)))
 
-print(f"=== autoplay seed={seed} {ended} wall={wall:.2f}s "
+print(f"=== autopilot seed={seed} {ended} wall={wall:.2f}s "
       f"turns={last_turns} ({last_turns/wall:.0f}/s) ===")
 for t, pl in places:
     print(f"  t={t} {pl}")

@@ -9,7 +9,7 @@ Let a user launch a normally-rendered DCSS game that plays itself in the
 terminal:
 
 ```
-crawl -seed 12345 -species Mi -background Be -autoplay
+crawl -seed 12345 -species Mi -background Be -autopilot
 ```
 
 The game boots straight into a self-playing character. Iteration-1 behavior:
@@ -26,7 +26,7 @@ approach in `[[project_dcss_agent]]`).
 
 ### Scope (locked decisions)
 
-- **Activation:** `-autoplay` CLI flag boots into autopilot; a toggle key
+- **Activation:** `-autopilot` CLI flag boots into autopilot; a toggle key
   (Ctrl-A) pauses/resumes so the user can watch, take over, or hand back.
 - **Stop condition:** death only. No HP-based retreat, no target-depth stop.
 - **Pacing:** configurable per-action delay, default ~150 ms, settable to 0
@@ -107,7 +107,7 @@ turn without stalling.
 ### CLI flag
 
 `parse_args()` (`main.cc`, near the `-seed`/`-species`/`-background` block,
-~`main.cc:522`): add `-autoplay` that sets `crawl_state.autopilot = true`.
+~`main.cc:522`): add `-autopilot` that sets `crawl_state.autopilot = true`.
 Combined with the existing `-species`/`-background`/`-seed`, it boots a fully
 specified character without the new-game menu. Add a help line in the usage
 text (`main.cc:543` area).
@@ -129,7 +129,7 @@ re-enables autopilot. (Exact non-blocking read API to be confirmed against
 |------|--------|
 | `autopilot.cc` (new) | FSM, target selection, stair-finding, toggle poll |
 | `autopilot.h` (new) | `autopilot_next_command()`, `autopilot_poll_toggle()` |
-| `main.cc` | hook in `_get_next_cmd()`, `-autoplay` flag, usage text |
+| `main.cc` | hook in `_get_next_cmd()`, `-autopilot` flag, usage text |
 | `state.h` | `bool autopilot` on `game_state` |
 | `options.h`, `game-options.cc` | `autopilot_delay` option |
 | `Makefile` / build list | register `autopilot.cc` |
@@ -139,7 +139,7 @@ re-enables autopilot. (Exact non-blocking read API to be confirmed against
 Deep unit testing of the FSM is impractical (it reads pervasive game
 globals), so iteration 1 is verified by a **scripted live run**:
 
-- Launch `crawl -seed <fixed> -species Mi -background Be -autoplay` with a
+- Launch `crawl -seed <fixed> -species Mi -background Be -autopilot` with a
   short per-action delay.
 - Confirm via console output / message log that the character: explores D:1,
   engages and kills monsters, and descends to D:2 (and continues) without

@@ -16,7 +16,7 @@ class scorefile_entry;
 // Whether the autopilot is currently driving the game.
 bool autopilot_active();
 
-// Turn the autopilot on or off (used by the -autoplay flag and the toggle key).
+// Turn the autopilot on or off (used by the -autopilot flag and the toggle key).
 void autopilot_set_active(bool on);
 void autopilot_toggle();
 

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Fixed-seed rune push. Runs a small, FIXED set of seeds under the autopilot and
-reports how far each got toward the first rune. We iterate the autoplay logic to
+reports how far each got toward the first rune. We iterate the autopilot logic to
 make these specific seeds shine -- not re-roll seeds -- so the seed set is stable.
 
 Per seed it reports: deepest place reached (branch-aware), max XL, runes held,
 outcome (RUNE!/died/trapped/alive), and the killer. Reads the JSONL telemetry
 (CRAWL_AUTOPILOT_TELEMETRY) emitted by the autopilot.
 
-Usage: util/autoplay-runes.py [timeout_s] [seeds_csv]
-       util/autoplay-runes.py 120 1,2,3,4,5
+Usage: util/autopilot-runes.py [timeout_s] [seeds_csv]
+       util/autopilot-runes.py 120 1,2,3,4,5
 """
 import os, sys, json, subprocess, tempfile, shutil, concurrent.futures
 
@@ -39,7 +39,7 @@ def run(seed):
     env["CRAWL_AUTOPILOT_FAST"] = "1"; env["CRAWL_AUTOPILOT_DELAY"] = "0"
     env["CRAWL_AUTOPILOT_TELEMETRY"] = tel
     args = [CRAWL, "-name", "r%d" % seed, "-species", "Mi", "-background", "Fi",
-            "-extra-opt-first", "weapon=war axe", "-autoplay",
+            "-extra-opt-first", "weapon=war axe", "-autopilot",
             "-seed", str(seed), "-dir", rd + "/"]
     p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

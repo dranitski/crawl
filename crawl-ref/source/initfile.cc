@@ -4815,7 +4815,7 @@ enum commandline_option_type
     CLO_PRINT_WEBTILES_OPTIONS,
 #endif
     CLO_RESET_CACHE,
-    CLO_AUTOPLAY,
+    CLO_AUTOPILOT,
 
     CLO_NOPS
 };
@@ -4867,7 +4867,7 @@ static const char *cmd_ops[] =
 #ifdef USE_TILE_WEB
     "webtiles-socket", "await-connection", "print-webtiles-options",
 #endif
-    "reset-cache", "autoplay",
+    "reset-cache", "autopilot",
 };
 
 
@@ -6132,7 +6132,7 @@ bool parse_args(int argc, char **argv, bool rc_only)
                 Options.game.type = GAME_TYPE_DESCENT;
             break;
 
-        case CLO_AUTOPLAY:
+        case CLO_AUTOPILOT:
             if (!rc_only)
             {
                 autopilot_set_active(true);

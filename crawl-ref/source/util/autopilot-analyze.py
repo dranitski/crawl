@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Death-forensics analyzer for the native autoplayer.
+"""Death-forensics analyzer for the native autopilot.
 
 Runs N seeds under the autopilot with structured telemetry enabled
 (CRAWL_AUTOPILOT_TELEMETRY), then classifies *why* each character died and
@@ -10,8 +10,8 @@ Per-run telemetry is JSONL:
   * {"k":"t", ...}     one snapshot per game turn (HP, danger, policy, resources)
   * {"k":"death", ...} authoritative death record (cause, final stats, hp window)
 
-Usage: util/autoplay-analyze.py [n_seeds] [timeout_s] [workers]
-       util/autoplay-analyze.py 48 40 16
+Usage: util/autopilot-analyze.py [n_seeds] [timeout_s] [workers]
+       util/autopilot-analyze.py 48 40 16
 Env:  AP_FIRST_SEED (default 1) to shift the seed range.
       AP_DUMP=<path> to also write the parsed per-seed records as JSONL.
 """
@@ -55,7 +55,7 @@ def run(seed):
     env["CRAWL_AUTOPILOT_DELAY"]     = "0"
     env["CRAWL_AUTOPILOT_TELEMETRY"] = tel
     args = [CRAWL, "-name", "a%d" % seed, "-species", "Mi", "-background", "Fi",
-            "-extra-opt-first", "weapon=war axe", "-autoplay",
+            "-extra-opt-first", "weapon=war axe", "-autopilot",
             "-seed", str(seed), "-dir", rd + "/"]
     p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -200,7 +200,7 @@ def main():
     other  = [r for r in recs if not r["died"]]
 
     print("=" * 72)
-    print(f"AUTOPLAY DEATH FORENSICS   n={N} seeds {FIRST}..{FIRST+N-1}  "
+    print(f"AUTOPILOT DEATH FORENSICS   n={N} seeds {FIRST}..{FIRST+N-1}  "
           f"timeout={TIMEOUT}s")
     print("=" * 72)
     print(f"median_depth={median}  reach_D7+={reach7}/{N}  reach_Lair={lair}/{N}"

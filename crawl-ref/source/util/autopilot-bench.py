@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Benchmark the autoplayer over many seeds: reports depth reached per seed and
+"""Benchmark the autopilot over many seeds: reports depth reached per seed and
 a summary (how often it reaches the Lair-entrance range and the Lair itself).
 
-Usage: util/autoplay-bench.py [n_seeds] [timeout_s]
+Usage: util/autopilot-bench.py [n_seeds] [timeout_s]
 """
 import os, sys, time, subprocess, tempfile, shutil, re, concurrent.futures
 
@@ -25,7 +25,7 @@ def run(seed):
         os.symlink(os.path.join(saves, sub), os.path.join(rd, "saves", sub))
     log = os.path.join(rd, "ap.log")
     env = dict(os.environ); env["CRAWL_AUTOPILOT_FAST"]="1"; env["CRAWL_AUTOPILOT_DELAY"]="0"; env["CRAWL_AUTOPILOT_LOG"]=log
-    args=[crawl,"-name","b%d"%seed,"-species","Mi","-background","Fi","-extra-opt-first","weapon=war axe","-autoplay","-seed",str(seed),"-dir",rd+"/"]
+    args=[crawl,"-name","b%d"%seed,"-species","Mi","-background","Fi","-extra-opt-first","weapon=war axe","-autopilot","-seed",str(seed),"-dir",rd+"/"]
     p=subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try: p.wait(timeout=timeout)
     except subprocess.TimeoutExpired: p.kill(); p.wait()

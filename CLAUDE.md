@@ -44,9 +44,9 @@ Branch: `auto-player` (from tag `0.34.1`).
 ## Run (real play, with rendering)
 ```
 ./crawl -name foo -species Mi -background Fi -extra-opt-first "weapon=war axe" \
-        -autoplay -seed 30
+        -autopilot -seed 30
 ```
-- `-autoplay` starts under autopilot. **Ctrl-A** toggles autopilot on/off so the
+- `-autopilot` starts under autopilot. **Ctrl-A** toggles autopilot on/off so the
   user can take over or watch.
 - Weapon names must match the background's menu options. MiFi axe = **`war axe`**
   (NOT "hand axe"). A wrong name silently falls back to the weapon menu and hangs.
@@ -57,7 +57,7 @@ Branch: `auto-player` (from tag `0.34.1`).
 - **We iterate on `seed 30` only.** `/tmp/seed30.py <seed> <timeout_s> <tail_n>` —
   one run, prints the last N per-turn rows (place/xl/hp/dpr/policy/monsters) + the
   death/trapped record. The day-to-day instrument for "what killed it and why".
-- **`util/autoplay-runes.py [timeout_s] [seeds_csv]`** — multi-seed harness; pass
+- **`util/autopilot-runes.py [timeout_s] [seeds_csv]`** — multi-seed harness; pass
   `30` as the seeds_csv to run only seed 30. Reports per seed: deepest place
   (branch-aware), max XL, runes held, outcome (RUNE!/died/trapped/alive), killer.
 - **Checkpoint "time machine" (clean A/B from a fixed state):** `CRAWL_AP_SAVE_AT=<place>`
@@ -66,12 +66,12 @@ Branch: `auto-player` (from tag `0.34.1`).
   `/tmp/reload.sh` reloads it + traces. The only reliable way to compare ONE logic change
   without the deterministic seed's RNG fork. **Keep telemetry ON in every run for it to
   match** (see below).
-- `util/autoplay-analyze.py [n] [timeout] [workers]` — death forensics over seeds
+- `util/autopilot-analyze.py [n] [timeout] [workers]` — death forensics over seeds
   1..n: classifies deaths into tags (burst/attrition/surrounded/underleveled/
   wasted-resources/poison), depth/killer/XL-vs-depth, non-died breakdown.
   `AP_DUMP=<path>` writes per-seed JSON. Use for population-level diagnosis.
-- `util/autoplay-test.py [seed] [timeout_s]` — one run; depth + turns/s.
-- `util/autoplay-bench.py [n] [timeout]` — legacy depth-only benchmark.
+- `util/autopilot-test.py [seed] [timeout_s]` — one run; depth + turns/s.
+- `util/autopilot-bench.py [n] [timeout]` — legacy depth-only benchmark.
 - **Structured telemetry (the key instrument): `CRAWL_AUTOPILOT_TELEMETRY=<path>`**
   → JSONL, one object per line. **CAVEAT (verified): telemetry emission is NOT RNG-pure —
   toggling it on/off FORKS the run** (same seed reached the Swamp with telemetry on, died
@@ -95,14 +95,14 @@ The autopilot's own logic is only ~9% of CPU (pathfinding ~3%). Two big wins:
    Reusing a prebuilt copy → **~0.3s startup**. The harnesses symlink the repo's
    `saves/db` + `saves/des` into each run dir. A real user's DB persists, so only
    their first-ever launch pays this.
-2. **Headless fast mode.** Env `CRAWL_AUTOPILOT_FAST=1` makes `-autoplay` call
+2. **Headless fast mode.** Env `CRAWL_AUTOPILOT_FAST=1` makes `-autopilot` call
    `enter_headless_mode()` at startup (no rendering, no terminal needed) — for
    speed/testing only; normal play renders as usual. Rendering is NOT the real
    bottleneck; the earlier "render is slow" was pty backpressure in the harness.
 - After those, gameplay is ~500 turns/s, spread across engine travel-pathfinding
   (~11%), LOS (~9%), view/feature lookup (~10%) — no single hog. Going faster
-  would mean editing engine internals (out of scope: autoplayer logic only).
-- Profile: `perf record -F1999 -o /tmp/c.perf -- env CRAWL_AUTOPILOT_FAST=1 ./crawl … -autoplay`
+  would mean editing engine internals (out of scope: autopilot logic only).
+- Profile: `perf record -F1999 -o /tmp/c.perf -- env CRAWL_AUTOPILOT_FAST=1 ./crawl … -autopilot`
   then `perf report -i /tmp/c.perf --stdio` (and `-g graph,…,caller` for callers).
 
 ## Architecture
@@ -164,7 +164,7 @@ on these seeds; gating the Temple deeper regressed D:9→D:7). Orc entrance is D
 
 Hooks (stable, keep minimal):
 - `main.cc` `_get_next_cmd()` calls the autopilot when active and idle; Ctrl-A toggle.
-- `initfile.cc` adds the `-autoplay` flag (`CLO_AUTOPLAY`, appended **last**) and the
+- `initfile.cc` adds the `-autopilot` flag (`CLO_AUTOPILOT`, appended **last**) and the
   `CRAWL_AUTOPILOT_FAST` headless trigger.
 - `player-stats.cc` `attribute_increase()` auto-picks Strength under autopilot.
 - `end.cc` `end_game()` calls `autopilot_record_death(se)` (telemetry).
