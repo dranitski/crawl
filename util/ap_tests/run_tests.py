@@ -34,6 +34,7 @@ def run_one(c):
     try:
         shutil.copytree(os.path.join(C.CKPT_DIR, cid, "saves"),
                         os.path.join(scratch, "saves"), symlinks=True)
+        C._link_db(scratch)   # ensure db/des symlinks (committed checkpoints ship only .cs)
         tel = os.path.join(scratch, "t.jsonl")
         env = C._base_env(tel)
         env["CRAWL_AP_MAX_TURNS"] = str(MAX_TURNS)   # deterministic in-game cap

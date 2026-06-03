@@ -1,3 +1,10 @@
-.checkpoints/
+# Track the checkpoint SAVES (.cs) as frozen test fixtures; ignore everything else
+# under .checkpoints (db/des symlinks, build/run telemetry, prefs).
+.checkpoints/*/build.jsonl
+.checkpoints/*/t.jsonl
+.checkpoints/*/saves/db
+.checkpoints/*/saves/des
+.checkpoints/*/saves/*.prf
 *.jsonl
 __pycache__/
+.checkpoints/*/morgue/
