@@ -1,31 +1,6 @@
 [
  {
-  "seed": 3,
-  "place": "D:1",
-  "outcome": "trapped"
- },
- {
-  "seed": 7,
-  "place": "D:3",
-  "outcome": "died"
- },
- {
-  "seed": 2,
-  "place": "D:4",
-  "outcome": "died"
- },
- {
-  "seed": 5,
-  "place": "D:4",
-  "outcome": "died"
- },
- {
-  "seed": 8,
-  "place": "D:4",
-  "outcome": "died"
- },
- {
-  "seed": 6,
+  "seed": 1,
   "place": "D:5",
   "outcome": "died"
  },
@@ -36,9 +11,70 @@
   "wontpass": "xl4 shafted to D:6 (3+ levels underleveled, godless) vs a Jeremiah-led pack -- unwinnable bad luck, not a tactics gap"
  },
  {
+  "seed": 2,
+  "place": "D:4",
+  "outcome": "died"
+ },
+ {
+  "seed": 2,
+  "place": "D:8",
+  "outcome": "died"
+ },
+ {
+  "seed": 3,
+  "place": "D:1",
+  "outcome": "trapped"
+ },
+ {
+  "seed": 4,
+  "place": "D:6",
+  "outcome": "died"
+ },
+ {
   "seed": 4,
   "place": "D:8",
   "outcome": "died",
   "wontpass": "xl9 vs an ~8-monster mixed MEGA-warband at the level entry (elephant[nasty] + 2 orc wizards + basilisk[petrify] + yak + marrowcuda + orc warrior) -- overwhelming spawn density, beyond reasonable clearing at this XL"
+ },
+ {
+  "seed": 5,
+  "place": "D:4",
+  "outcome": "died"
+ },
+ {
+  "seed": 5,
+  "place": "D:6",
+  "outcome": "trapped"
+ },
+ {
+  "seed": 6,
+  "place": "D:4",
+  "outcome": "trapped"
+ },
+ {
+  "seed": 6,
+  "place": "D:5",
+  "outcome": "died"
+ },
+ {
+  "seed": 7,
+  "place": "D:3",
+  "outcome": "died"
+ },
+ {
+  "seed": 7,
+  "place": "D:4",
+  "outcome": "died",
+  "wontpass": "xl4 godless vs a two-headed ogre (NASTY) + orc pack -- the ogre out-damages a no-berserk xl4 MiFi ~2:1 in a straight trade; no tactic bridges the raw power deficit"
+ },
+ {
+  "seed": 8,
+  "place": "D:2",
+  "outcome": "died"
+ },
+ {
+  "seed": 8,
+  "place": "D:4",
+  "outcome": "died"
  }
 ]
