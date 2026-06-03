@@ -760,6 +760,11 @@ static coord_def _explore_target();
 // it if it had no melee-god altar). Reset per game when we re-enter D:1.
 static bool s_temple_done = false;
 
+// HP lost during the previously-completed game turn (set in _decide). Lets the buff
+// policy rage on OBSERVED bleed-out, covering the damage model's blind spots (evasive
+// monsters we keep missing, smiters, inner flame).
+static int s_hp_drop_last_turn = 0;
+
 // Join a melee god, per the user's rule: prefer **Okawaru over Trog** when BOTH
 // are available; otherwise join whichever is seen FIRST. At the Ecumenical Temple,
 // explore the WHOLE temple before deciding (so all altars are known, then apply the
@@ -1459,8 +1464,19 @@ static command_type _policy_buff()
         // unique) was rated a comfortable win, so berserk was conserved and it
         // out-damaged seed 30 to death at D:6. Force the berserk for those too.
         const bool dangerous = mons_is_unique(bprim->type) || _ranged_threat(bprim);
+        // OBSERVED bleed-out override: if we lost >=10% max HP during the last turn
+        // while a TOUGH+ monster is adjacent, we are LOSING in practice even if the
+        // model says "winnable" (it over-rates our DPR -- ignores the to-hit misses
+        // that let an evasive cane toad sting seed 30 to death at Lair:2 unbuffed).
+        // Trust the observation and rage to END the fight fast.
+        const branch_type bz = level_id::current().branch;
+        const bool lair_zone = bz == BRANCH_LAIR || parent_branch(bz) == BRANCH_LAIR;
+        const bool bleeding = lair_zone
+                           && s_hp_drop_last_turn * 10 >= you.hp_max
+                           && s.adjacent >= 1 && s.max_threat >= MTHRT_TOUGH;
         do_berserk = s.max_threat >= MTHRT_NASTY
                   || (dangerous && s.max_threat >= MTHRT_TOUGH)
+                  || bleeding
                   || fe.die_rounds < fe.clear_rounds * 2.0;
     }
     if (do_berserk)
@@ -1700,6 +1716,14 @@ static command_type _policy_combat()
         {
             continue;
         }
+        // INNER FLAME: a monster ignited (by a Lair:2 will-o-the-wisp) EXPLODES for
+        // big fire when it dies -- killing it in melee point-blank blows US up (both
+        // recorded Lair:2 deaths were inner-flame blasts, on a cane toad and a komodo
+        // dragon). Don't melee an ignited monster: skip it so we disengage; the
+        // enchantment lapses (no death = no blast) or it dies to something else away
+        // from us. We have no fire resist, so the blast is the real killer here.
+        if (m->has_ench(ENCH_INNER_FLAME))
+            continue;
         const command_type c = _combat_step(m);
         if (c != CMD_NO_CMD)
             return c;
@@ -3616,6 +3640,20 @@ static command_type _decide()
     // flag gates every more prompt (see message.cc more_enabled()); set it each
     // turn so per-turn restores can't re-enable blocking.
     crawl_state.show_more_prompt = false;
+
+    // Track HP lost during the game turn that just completed (observation, not the
+    // damage model) so the buff policy can rage when we're ACTUALLY bleeding out in a
+    // fight the model wrongly thinks we're winning. Updated once per game turn.
+    {
+        static int gt = -1, gt_hp = 0;
+        if (you.num_turns != gt)
+        {
+            if (gt >= 0)
+                s_hp_drop_last_turn = max(0, gt_hp - you.hp);
+            gt = you.num_turns;
+            gt_hp = you.hp;
+        }
+    }
 
     // SKILL INVESTMENT (MiFi war-axe): the engine's default auto-training spreads XP
     // across everything we incidentally use, so Axes never reaches its min-delay

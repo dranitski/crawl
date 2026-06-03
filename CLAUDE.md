@@ -269,6 +269,17 @@ expanded autopickup (armour/weapons/jewellery/runes).
   fork minefield; the real fix is POWER (Axes-to-min-delay DPR, more XP) + stair-radius exploration,
   not single tactical matchers that just relocate the Lair death.** New env knobs: `AP_SKILLS`,
   `AP_NO_LURE`, `AP_NO_PORTAL`.
+- **Lair:2 INNER-FLAME mechanic identified + handled (correct, depth-neutral).** BOTH Lair:2 deaths
+  (a cane toad AND a komodo dragon) were "exploding ... ignited by their inner flame" -- a Lair:2
+  **will-o-the-wisp casts Inner Flame** on monsters and the bot kept killing them point-blank,
+  blowing ITSELF up (no rF). Fix: combat now SKIPS meleeing any `ENCH_INNER_FLAME` monster (disengage
+  so it lapses / dies away from us) -- death changed from the self-blast to plain melee, confirming
+  the fix. Also added an **observation-based bleed-berserk** (Lair-gated): if we lose >=10% max HP in
+  one turn while a TOUGH+ monster is adjacent, rage NOW regardless of the model (covers the model
+  over-rating our DPR vs evasive monsters we keep missing). Both are correct + depth-neutral: seed 30
+  still dies at Lair:2 because it's **underpowered at xl10** for komodo dragons / Lair packs (winning
+  morgues are xl14-16 there). The remaining blocker is unchanged: POWER (the xl10-11 plateau) +
+  stair-radius exploration. The rune (Swamp:4) is ~2+ levels past a Lair the bot can't yet survive.
 - *(superseded — was: STAIR-LURE only; wight nest the wall; portal opt-in/regresses. The
   berserk-vs-unique fix flipped the portal from a D:6 Menkaure regression to a Lair:2 win.)*
 
