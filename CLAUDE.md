@@ -184,7 +184,8 @@ to pass to the next, or `CMD_NEXT_CMD` if it performed a direct API action. Orde
   never start synchronous autotravel with a hostile in view, avoid diagonal squeeze.
 
 **Tunable env knobs (read once):** `AP_DISENGAGE_PCT`(45), `AP_BUFF_PACK`(2),
-`AP_FOCUS_RANGED`(1), `AP_STUCK_TURNS`(500), `AP_BRANCH_XL`(10),
+`AP_FOCUS_RANGED`(1), `AP_STUCK_TURNS`(500), `AP_BRANCH_XL`(10), `AP_DIVE_XL`(=branch_xl;
+raise to DEFER the sub-branch dive until that XL or the Lair is cleared),
 `AP_PREFER_OKAWARU`(0), `AP_TEMPLE_DEPTH`(1). Designed for sweeps.
 
 **God facts (verified):** piety_breakpoint={30,50,75,100,120,160}; powers gate on
@@ -209,6 +210,48 @@ commands / player-action APIs (`drink`, `read`, `start_travel`, `try_equip_item`
 No keystroke injection. Runtime settings for unattended play: `show_more_prompt=false`,
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
+
+## Status (2026-06-03 NIGHT-2) — seed 30 survives Swamp:1 LONGER (t8445 vs 7205); xl11 PLATEAU is the wall
+- **Committed `570d3c265e`: sub-branch survival matchers** (all gated to a Lair sub-branch
+  so the deterministic D:1→Lair→Swamp path stays BYTE-IDENTICAL — seeds 1/5 unchanged at
+  D:6/D:4; verified vs a fresh baseline build). Net: seed 30 survives **Swamp:1 to ~t8445
+  vs ~t7205 baseline** (~+1240 turns), still dies there to a Swamp pack (bunyip + goliath
+  frogs) bursting it. The matchers:
+  - **Berserk conserve** (sub-branch): don't berserk a fight already won comfortably
+    unbuffed (`die_rounds > 2×clear_rounds`) — save it + dodge the post-rage exhaustion for
+    the next harder monster. Trog's Hand first. (sure_kill gate kept.)
+  - **Scroll escape** (broadened): when hurt, no known teleport, and the damage model says
+    we're losing (or poison will kill us, no cure) → gamble an unid scroll. Dropped the old
+    `≥2-adjacent` gate (a lone cane toad is as lethal as a pack).
+  - **Avoid-hydra**: never melee a ≥6-head hydra (heads regrow without fire); skip the level
+    past it via stairs while not yet adjacent.
+  - **Defer-dive machinery** (`s_subbranch` + cross-level `start_translevel_travel` return)
+    added but DEFAULT OFF (`AP_DIVE_XL`=branch_xl → dive immediately).
+- **THE SHARPEST DIAGNOSIS YET of the underpower wall: seed 30 PLATEAUS at xl11.** It reaches
+  Swamp:1 at xl11 (t6777) and is STILL xl11 at death (t8445) — ~1700 turns, ZERO levels.
+  It is NOT killing decisively enough to level (interrupted/inconclusive fights, constant
+  Swamp monster pressure keeps it <60% HP so `buff` can't berserk, frequent disengages). A
+  rune needs ~xl16 (winning-MiFi morgue); the bot literally stops leveling at 11.
+- **DEFER-DIVE IS WORSE NOW, and proves the plateau:** `AP_DIVE_XL`=12/14/16 ALL send it to
+  **Lair:3, maxXL=11, dead to cane-toad poison @t7083** — shallower + earlier than diving to
+  Swamp:1. Staying in the Lair does NOT level it (same xl11 plateau), so deferring just
+  relocates the death. ⇒ dive immediately (default) is correct until leveling is fixed.
+- **rPois-leather TRAP (reverted, documented in `_armour_score`):** seed 30 owns an rPois+rC
+  artefact leather "Hoiqol" (found D:3) but body-armour scoring uses BASE AC (`armour_prop
+  PARM_AC`: leather 3 vs scale mail 6), which HIDES scale mail's Armour-skill-amplified ~10
+  worn-AC edge. An rPois +8 bonus wrongly downgraded it → **AC 18→7** on the Swamp dive →
+  demolished by ordinary swamp worms. LESSON: never trade body-armour AC for a resist; get
+  rPois from a RING/amulet (no AC cost). A real gear scorer must use WORN (skill-adjusted)
+  AC, not base AC.
+- **Run-perf: NO low-hanging fruit (user asked; confirmed).** tcmalloc LD_PRELOAD ≈ +2%
+  (noise); a full release build (`NOASSERTS AUTO_OPT NOWIZARD`, -march=native) ≈ +2% (noise)
+  AND RNG-identical (still t7205) — so not worth it; asserts kept for dev safety. ccache is
+  useless for our loop (we always edit autopilot.cc → always a cache miss). The run is
+  engine-bound (pathfind 4.8%, is_travelsafe 4.6%, LOS 3.1% — no single hog) and already
+  ~2× faster than the user's cited 20s (now ~10.7s) from the prior no-draw+zlib+DB-reuse
+  wins. Build is now mold-linked (`115e6729`/`e7145fcd`) → compile-bound (~3.9s autopilot.o,
+  link ~instant); a 2× build needs PCH (not done). **Next real lever for the rune is the
+  xl11 PLATEAU (leveling/decisive kills), not tactics or perf.**
 
 ## Status (2026-06-03 NIGHT) — seed 30 REACHES THE SWAMP (a rune branch!) at xl11; time machine works
 - **BIGGEST RESULT YET: seed 30 enters the Swamp** (Lair rune sub-branch; the first rune is
