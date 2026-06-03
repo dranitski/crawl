@@ -1536,6 +1536,14 @@ static command_type _policy_combat()
 
     for (monster *m : hostiles)
     {
+        // Don't CHASE a swamp dragon: it KITES at range and breathes AC-ignoring
+        // poison GAS, so chasing (focus_ranged hunts it) walks us through its cloud
+        // while it out-paces us -- it gassed seed 30 to death on Swamp:2 every time.
+        // Skip it unless already adjacent (cornered us); explore/rune-rush then routes
+        // PAST it to a down stair. Dragon-only + not-adjacent keeps the dragon-free
+        // Swamp:1 path (and the Dungeon) byte-identical -- no RNG fork.
+        if (m->type == MONS_SWAMP_DRAGON && grid_distance(you.pos(), m->pos()) > 1)
+            continue;
         const command_type c = _combat_step(m);
         if (c != CMD_NO_CMD)
             return c;
