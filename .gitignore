@@ -9,3 +9,8 @@ games.d/
 
 # transient Claude Code runtime lock (per-session)
 .claude/scheduled_tasks.lock
+
+# winning-morgue reference list + fetched morgues (research only, not committed)
+tools/morgues/0-34-winning-morgues.txt
+morgue-*.txt
+tools/morgues/morgues/
