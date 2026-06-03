@@ -42,6 +42,7 @@
 #include "end.h"
 #include "env.h"
 #include "equipment-slot.h"
+#include "fight.h"
 #include "hiscores.h"
 #include "item-prop.h"
 #include "item-prop-enum.h"
@@ -49,6 +50,7 @@
 #include "items.h"
 #include "level-id.h"
 #include "mon-util.h"
+#include "spell-type.h"
 #include "player-equip.h"
 #include "message.h"
 #include "monster.h"
@@ -218,6 +220,15 @@ static bool _is_up_stair(dungeon_feature_type f)
         || f == DNGN_ESCAPE_HATCH_UP;
 }
 
+// "Up" for peeling/escaping: a normal up-stair OR a branch EXIT. A branch's top
+// level has no DNGN_STONE_STAIRS_UP -- the only way up is the exit (e.g. you arrive
+// on Lair:1 on DNGN_EXIT_LAIR), so _is_up_stair alone finds nothing to peel on
+// there. CMD_GO_UPSTAIRS ('<') works on a branch exit too.
+static bool _is_up_or_exit(dungeon_feature_type f)
+{
+    return _is_up_stair(f) || feat_is_branch_exit(f);
+}
+
 // Nearest map-known cell whose feature satisfies the predicate.
 template <typename Pred>
 static coord_def _nearest_feat(Pred pred)
@@ -310,6 +321,282 @@ static threat_survey _survey()
 static bool _serious_threat(const threat_survey &s)
 {
     return s.adjacent >= 2 || s.ranged || s.max_threat >= MTHRT_NASTY;
+}
+
+// ----------------------------------------------------------------------------
+// Damage model (read-only HP-race estimation from published state)
+//
+// Estimates our damage-per-round (DPR) to kill a target/pack vs the incoming DPR
+// that would kill us, so a strategy mode can decide "win this fight" vs "this is
+// an overmatch -- flee/peel/break-LOS". All values are EXPECTED (deterministic
+// means). The model MUST be strictly RNG-free: it runs every decision, so any
+// random2() it consumes would perturb the deterministic per-seed trajectory (it
+// did -- damage_rating/attack_delay are fine, but mons_attack_spec rolls for
+// AT_RANDOM and monster_info/to_hit_pct also diverged the run). So everything
+// here is hand-rolled from pure field reads + IMMUTABLE tables, verified by
+// requiring an identical run with the model on vs off (CRAWL_AP_NOMODEL).
+// Smiting/pain/agony IGNORE our AC and EV, which is why a high-AC fighter still
+// dies to orc priests; the model tracks that "unavoidable" portion separately.
+// ----------------------------------------------------------------------------
+
+// Expected damage getting through AC for one raw-size-R hit vs armour A. AC is
+// rolled random2(1+A) and clamped at 0 per hit, so the mean is NOT R-A/2: small
+// hits are partly absorbed but never amplified. E[max(0,R-U)], U~uniform{0..A}.
+static double _post_ac(double raw, int ac)
+{
+    if (raw <= 0.0) return 0.0;
+    if (ac  <= 0)   return raw;
+    if (raw <= ac)  return raw * (raw + 1) / (2.0 * (ac + 1));
+    return raw - ac / 2.0;
+}
+
+// Our expected melee damage per swing (pre-AC), hand-rolled deterministic mean
+// (NOT damage_rating). Folds in Str, weapon & Fighting skill, weapon enchant, and
+// the flat +5.5 mean melee bonus from Berserk/Might.
+static double _our_swing_damage()
+{
+    const item_def *w = you.weapon();
+    const skill_type sk = w ? item_attack_skill(*w) : SK_UNARMED_COMBAT;
+    const double base = w ? property(*w, PWPN_DAMAGE) : 3.0;
+    const double plus = (w && w->base_type == OBJ_WEAPONS) ? w->plus : 0.0;
+    const double str_mult = max(1.0, (75.0 + 2.5 * you.strength()) / 100.0);
+    const double wsk_mult = (2500.0 + you.skill(sk, 1) * 50.0) / 2500.0;
+    const double fsk_mult = (3000.0 + you.skill(SK_FIGHTING, 1) * 50.0) / 3000.0;
+    const double buff = (you.berserk() || you.duration[DUR_MIGHT]) ? 5.5 : 0.0;
+    return base * str_mult * wsk_mult * fsk_mult + plus + buff;
+}
+
+// Our melee swings per standard (10-aut) round, from weapon base speed and skill
+// (hand-rolled; avoids you.attack_delay()). Berserk/Haste give ~1.5x action speed.
+static double _our_swings_per_round()
+{
+    const item_def *w = you.weapon();
+    const double base_speed = w ? property(*w, PWPN_SPEED) : 10.0;
+    const double min_delay  = base_speed / 2.0;
+    const skill_type sk = w ? item_attack_skill(*w) : SK_UNARMED_COMBAT;
+    double delay = max(min_delay, base_speed - you.skill(sk, 1) / 2.0);
+    double spr = delay > 0 ? 10.0 / delay : 1.0;
+    if (you.berserk() || you.duration[DUR_HASTE])
+        spr *= 1.5;
+    return spr;
+}
+
+// Probability (0..1) our melee lands on m. Pure analytic replica of the engine's
+// to-hit-vs-EV model (attack.cc calc_pre_roll_to_hit + fight.cc _to_hit_hit_chance)
+// from m->evasion() -- no monster_info/melee_attack construction (those touch RNG).
+static double _our_hit_chance(monster *m)
+{
+    const item_def *w = you.weapon();
+    const skill_type sk = w ? item_attack_skill(*w) : SK_UNARMED_COMBAT;
+    double to_land = 15 + you.dex() / 2
+                     + you.skill(SK_FIGHTING, 1) + you.skill(sk, 1);
+    if (w && w->base_type == OBJ_WEAPONS)
+        to_land += w->plus + property(*w, PWPN_HIT);
+    else if (!w)
+        to_land += 6; // UC accuracy compensation
+    if (you.duration[DUR_VERTIGO])
+        to_land -= 5;
+    if (to_land <= 0)
+        return 0.0125;
+    const int ev = m->evasion();
+    if (ev <= 0)
+        return 0.9875;
+    const double raw = min(1.0, max(0.0, (to_land - ev) / to_land));
+    return raw * 0.9875 + (1.0 - raw) * 0.0125; // Bayes w/ 2.5% auto hit/miss
+}
+
+// Our expected DPR against a pack: primary at full damage plus war-axe cleave
+// (70%) on every other adjacent hostile, each mitigated by its own AC.
+static double _our_pack_dpr(monster *primary)
+{
+    if (!primary)
+        return 0.0;
+    const double swing = _our_swing_damage();
+    const double spr   = _our_swings_per_round();
+    const bool   axe   = you.weapon()
+                         && item_attack_skill(*you.weapon()) == SK_AXES;
+    double per_swing = _post_ac(swing, primary->armour_class())
+                       * _our_hit_chance(primary);
+    if (axe)
+    {
+        for (monster_near_iterator mi(&you); mi; ++mi)
+        {
+            monster *m = *mi;
+            if (!m || m == primary || !m->visible_to(&you)
+                || m->attitude != ATT_HOSTILE || m->is_firewood()
+                || grid_distance(you.pos(), m->pos()) > 1)
+            {
+                continue;
+            }
+            per_swing += 0.7 * _post_ac(swing, m->armour_class())
+                              * _our_hit_chance(m);
+        }
+    }
+    return spr * per_swing;
+}
+
+// Expected incoming MELEE DPR from one monster (post-AC, hit-chance, speed). 0 if
+// it cannot reach us this round or cannot act. Reads the monster's BASE attack
+// table (get_monster_data, IMMUTABLE) -- NOT mons_attack_spec(), which rolls for
+// AT_RANDOM monsters and would perturb the deterministic run.
+static double _incoming_melee_dpr(monster *m)
+{
+    if (grid_distance(you.pos(), m->pos()) > m->reach_range())
+        return 0.0;
+    if (m->cannot_act() || m->asleep() || mons_is_fleeing(*m))
+        return 0.0;
+    const monsterentry *me = get_monster_data(m->type);
+    if (!me)
+        return 0.0;
+    const item_def *w = m->mslot_item(MSLOT_WEAPON);
+    const bool armed = w && is_weapon(*w) && !is_range_weapon(*w);
+    // Use the *scaled* (deterministic) AC/EV: you.armour_class()/evasion() apply a
+    // RANDOM rounding (div_rand_round) and would perturb the run on each call.
+    const int  ac = you.armour_class_scaled(100) / 100;
+    double e_round = 0.0;
+    for (int s = 0; s < MAX_NUM_ATTACKS; ++s)
+    {
+        const mon_attack_def &a = me->attack[s];
+        if (a.type == AT_NONE)
+            continue;
+        double e_raw;
+        if (armed)
+        {
+            const double wmax = property(*w, PWPN_DAMAGE) + w->plus + m->slaying();
+            e_raw = (wmax - 1) / 2.0 + w->plus + m->slaying()
+                    + (a.damage + 1) / 2.0;
+        }
+        else
+            e_raw = (a.damage + 1) / 2.0;
+        if (m->berserk())
+            e_raw *= 1.5;
+        e_round += _post_ac(e_raw, ac);
+    }
+    const int to_land = mon_to_hit_base(m->get_hit_dice(), m->is_fighter())
+                        + (armed ? w->plus + property(*w, PWPN_HIT) : 0)
+                        + m->slaying();
+    const double p_hit = mon_to_hit_pct(to_land, you.evasion_scaled(100)) / 100.0;
+    const double cadence = m->speed / 10.0;
+    return cadence * p_hit * e_round;
+}
+
+// Expected incoming SPELL/RANGED damage per round from one monster, split into
+// AC/EV-ignoring ("unavoidable" -- smite/pain/agony) and AC-reducible ("avoidable"
+// -- bolts, launcher fire). A monster casts ~one spell/round, so we take its
+// single highest-expected damaging option, not the sum. Hardcoded from the 0.34
+// damage tables (see CLAUDE.md) for robustness; can be upgraded to zap_damage().
+struct incoming_magic { double unavoidable = 0.0; double avoidable = 0.0; };
+static incoming_magic _incoming_magic_dpr(monster *m)
+{
+    incoming_magic best;
+    double best_dmg = 0.0;
+    const double ac = (you.armour_class_scaled(100) / 100.0) / 2.0;
+
+    if (m->has_spells())
+    {
+        for (const mon_spell_slot &slot : m->spells)
+        {
+            double un = 0.0, av = 0.0;
+            switch (slot.spell)
+            {
+            case SPELL_SMITING:        un = 12.0; break;
+            case SPELL_PAIN:
+                if (you.res_negative_energy() < 3)
+                    un = 5.0;
+                break;
+            case SPELL_AGONY:          un = you.hp * 0.4; break;
+            case SPELL_MAGIC_DART:     av = max(0.0, 7.5  - ac); break;
+            case SPELL_THROW_FLAME:
+            case SPELL_THROW_FROST:    av = max(0.0, 9.0  - ac); break;
+            case SPELL_STONE_ARROW:
+            case SPELL_FORCE_LANCE:
+            case SPELL_VENOM_BOLT:     av = max(0.0, 13.0 - ac); break;
+            case SPELL_BOLT_OF_FIRE:
+            case SPELL_BOLT_OF_COLD:
+            case SPELL_BOLT_OF_DRAINING: av = max(0.0, 18.0 - ac); break;
+            case SPELL_IRON_SHOT:      av = max(0.0, 19.0 - ac); break;
+            default: break;
+            }
+            if (un + av > best_dmg)
+            {
+                best_dmg = un + av;
+                best.unavoidable = un;
+                best.avoidable = av;
+            }
+        }
+    }
+    else if (m->is_archer())
+    {
+        const item_def *w = m->mslot_item(MSLOT_WEAPON);
+        const double pre = (w ? property(*w, PWPN_DAMAGE) : 6) / 2.0
+                           + (m->get_hit_dice() * 4 / 3) / 2.0;
+        best.avoidable = max(0.0, pre - ac);
+    }
+    return best;
+}
+
+// Total incoming DPR (melee + magic/ranged) over every hostile in view, and the
+// AC/EV-ignoring portion of it (the part high AC/EV cannot save us from).
+static double _total_incoming_dpr(double *unavoidable_out = nullptr)
+{
+    double total = 0.0, unavoid = 0.0;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood())
+        {
+            continue;
+        }
+        total += _incoming_melee_dpr(m);
+        const incoming_magic mag = _incoming_magic_dpr(m);
+        total   += mag.unavoidable + mag.avoidable;
+        unavoid += mag.unavoidable;
+    }
+    if (unavoidable_out)
+        *unavoidable_out = unavoid;
+    return total;
+}
+
+// Verdict on the current fight: rounds to CLEAR the engaged pack vs rounds until
+// we die. winnable = we clear the pack with HP to spare. The margin grows with
+// pack size because a big melee herd SPIKES well above its mean some rounds (the
+// model uses means; variance is what kills). A high unavoidable share means AC/EV
+// won't save us -- rush-kill the caster or flee.
+struct fight_eval
+{
+    double our_dpr = 0.0;       // our DPR vs the engaged pack (with cleave)
+    double incoming = 0.0;      // total incoming DPR this round
+    double unavoidable = 0.0;   // AC/EV-ignoring portion of incoming
+    double clear_rounds = 0.0;  // rounds to clear the whole engaged pack
+    double die_rounds = 0.0;    // rounds until incoming DPR kills us
+    int    pack = 0;            // hostiles within striking proximity (<=3 tiles)
+    bool   winnable = false;
+};
+static fight_eval _eval_fight(monster *primary)
+{
+    fight_eval e;
+    e.our_dpr  = _our_pack_dpr(primary);
+    e.incoming = _total_incoming_dpr(&e.unavoidable);
+    // Sum the HP we must chew through (the near pack), not just the primary's:
+    // killing one of six yaks does not end the fight.
+    double pack_hp = 0.0;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || m->is_firewood() || grid_distance(you.pos(), m->pos()) > 3)
+        {
+            continue;
+        }
+        pack_hp += m->hit_points;
+        ++e.pack;
+    }
+    e.clear_rounds = e.our_dpr > 0.01 ? pack_hp / e.our_dpr : 999.0;
+    e.die_rounds   = e.incoming > 0.01 ? you.hp / e.incoming : 999.0;
+    const double margin = 1.5 + 0.25 * max(0, e.pack - 2); // variance ~ pack size
+    e.winnable = e.clear_rounds * margin < e.die_rounds;
+    return e;
 }
 
 // --- inventory lookups for the consumable policies ---
@@ -631,6 +918,89 @@ static command_type _policy_position()
         return direction_to_command(d.x, d.y);
     }
     return CMD_NO_CMD;
+}
+
+// ----------------------------------------------------------------------------
+// Strategy / mode layer: specific, composable, multi-turn situation handlers
+// that sit ABOVE the general tactical policies. Each mode is a precise matcher +
+// a multi-turn action; a mode stays in control while its situation persists. New
+// matchers should be SPECIFIC (this monster/HP/terrain/place) so they compose
+// without disturbing already-tuned situations -- the rule library grows
+// monotonically. Driven by the damage model (_eval_fight). See CLAUDE.md.
+// ----------------------------------------------------------------------------
+
+// MODE peel_herd -- OPEN-TERRAIN HERD DISCIPLINE.
+// Matcher: a real herd (>= AP_HERD, default 4, hostiles within 3 tiles) closing in
+// OPEN terrain (no corridor walls to limit how many reach us), we're healthy
+// enough to maneuver, and the fight is NOT a clean model win (a big melee herd
+// spikes well above its mean -- see _eval_fight's variance margin). This is
+// exactly how seed 30 died: it walked into a 6-yak herd in the open at Lair:1 and
+// got spiked 88->dead while the greedy combat policy kept trading blows.
+// Action: get onto the nearest up-stair and ascend to PEEL the herd -- only the
+// 1-2 adjacent followers come with us onto the level above, where the war-axe
+// cleave shreds them; descend to re-engage a thinned herd. Preempts the combat
+// policy's lethal walk into the open. Falls through (to stairdance/position/
+// combat) when no up-stair is reachable.
+static command_type _mode_peel_herd()
+{
+    static const int herd_min = []{
+        const char *e = getenv("AP_HERD"); int v = e ? atoi(e) : 4;
+        return v > 0 ? v : 4;
+    }();
+
+    // SPECIFIC to open herd branches (Lair and its sub-branches): the Dungeon is
+    // corridors/rooms where stairdance + corridor positioning already handle packs
+    // and got us this far -- firing here regressed seed 30 (D:7). Keep this matcher
+    // out of the Dungeon so it composes instead of disturbing tuned situations.
+    if (level_id::current().branch == BRANCH_DUNGEON)
+        return CMD_NO_CMD;
+
+    monster *prim = _nearest_hostile();
+    if (!prim)
+        return CMD_NO_CMD;
+    if (you.hp * 100 < you.hp_max * 35)
+        return CMD_NO_CMD;                 // too hurt to maneuver; survival owns it
+    if (_open_neighbors(you.pos()) <= 3)
+        return CMD_NO_CMD;                 // already in a choke: stand and fight
+
+    const threat_survey s = _survey();
+    // A serious herd only: a TOUGH/NASTY pack (relative to our XL). We must NOT
+    // gate on _eval_fight's winnable here -- pre-contact the herd is at distance 2-3
+    // so incoming==0 and the fight looks "winnable", which is exactly the trap that
+    // walked seed 30 into a 6-yak herd. Threat level anticipates the surround.
+    if (s.max_threat < MTHRT_TOUGH)
+        return CMD_NO_CMD;
+    // Count the herd within LOS-ish range (<=6), NOT just adjacent: we must start
+    // for the exit BEFORE we're surrounded in the open, or the retreat path runs
+    // through the herd (which is how seed 30 died -- it explored away from the exit
+    // and got caught far from it).
+    int herd = 0;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
+            && !m->is_firewood() && grid_distance(you.pos(), m->pos()) <= 6)
+        {
+            ++herd;
+        }
+    }
+    if (herd < herd_min)
+        return CMD_NO_CMD;                 // not a herd: let normal combat handle it
+
+    // Peel at an up-stair OR branch exit: HOLD on it and let the herd come (don't
+    // walk into the open), ascending the instant 1-2 are adjacent so only those
+    // few follow. On a branch's top level the only "up" is the exit (Lair:1).
+    const dungeon_feature_type hf = env.grid(you.pos());
+    if (_is_up_or_exit(hf))
+        return s.adjacent >= 1 ? CMD_GO_UPSTAIRS : CMD_WAIT;
+    const coord_def t = _nearest_feat(_is_up_or_exit);
+    if (!t.origin())
+    {
+        const command_type step = _step_toward(t);
+        if (step != CMD_NO_CMD)
+            return step;                   // move to the up-stair
+    }
+    return CMD_NO_CMD;                      // no reachable up-stair: fall through
 }
 
 // True stairdancing: against a pack too big to fight head-on at a dangerous depth,
@@ -1457,6 +1827,15 @@ static void _telemetry_tick(command_type chosen, const char *policy)
     const danger_info d = _danger_summary();
     const string status = _status_flags();
 
+    // Damage-model snapshot: only when a hostile is in view (else all zero).
+    // Gated by env during bring-up so we can verify it is side-effect/RNG-free
+    // (the deterministic per-seed trajectory must be identical with it on or off).
+    fight_eval fe;
+    static const bool model_on = getenv("CRAWL_AP_NOMODEL") == nullptr;
+    if (model_on)
+        if (monster *prim = _nearest_hostile())
+            fe = _eval_fight(prim);
+
     fprintf(f,
         "{\"k\":\"t\",\"turn\":%d,\"place\":%s,\"br\":%d,\"lvl\":%d,\"xl\":%d,"
         "\"runes\":%d,\"god\":%d,\"piety\":%d,"
@@ -1464,6 +1843,7 @@ static void _telemetry_tick(command_type chosen, const char *policy)
         "\"ac\":%d,\"ev\":%d,\"sh\":%d,\"str\":%d,\"int\":%d,\"dex\":%d,"
         "\"pois\":%d,\"psurv\":%d,\"st\":%s,"
         "\"nh\":%d,\"adj\":%d,\"near\":%d,\"mthr\":%d,\"sthr\":%d,\"mons\":%s,"
+        "\"odpr\":%.1f,\"idpr\":%.1f,\"unav\":%.1f,\"kr\":%.1f,\"dr\":%.1f,\"pk\":%d,\"win\":%d,\"opn\":%d,"
         "\"pol\":%s,\"cmd\":%d,\"res\":%s}\n",
         turn, _json_str(here.describe()).c_str(),
         (int) here.branch, here.depth, you.experience_level,
@@ -1474,6 +1854,8 @@ static void _telemetry_tick(command_type chosen, const char *policy)
         get_player_poisoning(), poison_survival(),
         _json_str(status).c_str(),
         d.n, d.adjacent, d.nearest, d.max_threat, d.sum_threat, d.list.c_str(),
+        fe.our_dpr, fe.incoming, fe.unavoidable, fe.clear_rounds, fe.die_rounds,
+        fe.pack, fe.winnable ? 1 : 0, _open_neighbors(you.pos()),
         _json_str(policy ? policy : "?").c_str(), (int) chosen,
         _resource_json().c_str());
     // Flush periodically rather than every line: keeps the file current enough
@@ -1742,6 +2124,12 @@ static command_type _decide()
     }
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
+    // peel_herd runs ABOVE position so that in open Lair terrain it wins over
+    // `position` (which finds no corner there and would oscillate against it). It
+    // is Dungeon-gated (no-op in the Dungeon), so inserting it here leaves the
+    // Dungeon's tuned order (position, buff, stairdance, combat) UNCHANGED.
+    else if ((c = _mode_peel_herd()) != CMD_NO_CMD)
+        result = c, pol = "peel_herd";
     else if ((c = _policy_position()) != CMD_NO_CMD)
         result = c, pol = "position";
     else if ((c = _policy_buff()) != CMD_NO_CMD)

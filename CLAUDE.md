@@ -224,20 +224,42 @@ expanded autopickup (armour/weapons/jewellery/runes).
   change on the 48-seed aggregate — the fixed 5 are deterministic + noisy.
 
 ## Roadmap / ideas (from the user — implement incrementally, commit each)
-Gameplay:
-- **Gear**: pick & equip *proper* gear — body armour (big AC; MiFi can wear heavy),
-  upgrade weapon (stay in Axes), wear good rings/amulet. *(gear policy only fills
-  empty aux slots today.)*
-- **God**: join **Okawaru or Trog** (find altar / Temple); USE god abilities
-  (Trog Berserk/Trog's Hand/Brothers; Okawaru Heroism/Finesse). Big survival lever.
-- **Shopping**: decide to shop each level; travel back to a shop if worth it; buy
-  armour/weapons/consumables with gold.
-- **Explore near stairs first**: clear around each stair before venturing far, so a
-  retreat path to stairs always exists.
-- **Stairdancing**: take stairs to split monster packs (fight them a few at a time).
+**Build these as SPECIFIC, composable rules (the strategy-layer / matcher
+approach), not broad general policies that fight each other (see "Strategy layer"
+above). A "preparation/loadout" rule-set the bot must satisfy whenever safe:**
+- **Best gear from KNOWN dungeon items**: not just what's in the pack — track items
+  SEEN anywhere in the known dungeon, travel back to grab a clear upgrade, and equip
+  best-in-slot. Body armour (big AC; MiFi wears heavy), weapon upgrade (stay in
+  Axes), and ALL aux slots filled. *(gear policy only fills empty aux slots today.)*
+- **Rings/amulets**: equip proper jewellery (e.g. rings of slaying/protection/Str,
+  rPois/rF amulet) — currently not handled at all.
+- **God (SPECIFIC rule — note: CHANGES current behaviour, which defaults to Trog):**
+  prefer **Okawaru over Trog** when BOTH are available; otherwise join whichever is
+  seen FIRST. EXCEPTION: at the **Ecumenical Temple, explore the FULL temple before
+  deciding** (so all altars are known, then apply the Okawaru>Trog preference).
+  **NO god switching** once joined. Then USE the god's abilities (Okawaru Heroism/
+  Finesse; Trog Berserk/Brothers/Hand). *(today: cfg prefer_okawaru defaults false →
+  Trog; joins first wanted altar in the temple without full exploration.)*
+- **Shopping**: buy ALL useful affordable things (consumables, gear upgrades);
+  decide per level; travel back to a shop when worth it. *(hook exists:
+  shopping.cc:autopilot_buy; policy is conservative.)*
+- **Skills**: invest skills correctly for a MiFi war-axe (Axes → mindelay, Fighting,
+  Armour, some Dodging) instead of leaving default auto-training. *(not handled.)*
+- **Stair-radius exploration (HIGH PRIORITY — user-specified algorithm).** Explore
+  each new level in PARTS anchored on its stairs, so monsters are always faced near
+  an escape: go to stair 1, explore a RADIUS around it (killing/peeling as needed),
+  then stair 2 + its radius, then stair 3 + radius, and only THEN normal-explore the
+  rest. i.e. next-level order = stair1→radius→stair2→radius→stair3→radius→explore.
+  Must be STATEFUL and resumable: a radius sweep can be interrupted by a fight /
+  retreat / pack-lure / peel, and must correctly RESUME where it left off (track
+  which stair + how much of its radius is done). This makes the bot clear & peel
+  around each escape incrementally instead of wandering into the open (exactly how
+  seed 30 died at Lair:1 — explored away from the exit and got surrounded far from
+  it). Pairs with `_mode_peel_herd` (peel a herd at the nearest stair).
+- **Stairdancing / peel**: take stairs to split monster packs (fight a few at a
+  time). *(done in Dungeon corridors; `_mode_peel_herd` extends it to open herds.)*
 - **Branch switcher / easiest-next-level**: prefer switching branch for 1–2 levels
-  rather than always going deeper in the current branch — always pick the easiest
-  reachable next level, not just the next level down.
+  rather than always going deeper — pick the easiest reachable next level.
 Tooling / technical (so we iterate fast and debug well):
 - **Blazingly fast runs** — keep optimizing so we can run often (telemetry toggle;
   trim per-turn cost; headless fast mode already on).
@@ -245,5 +267,17 @@ Tooling / technical (so we iterate fast and debug well):
   known-dungeon item list, the available shopping list, the exact visible map at
   death / before each combat (to catch bad tactical moves), a dungeon + character
   overview. All structured (NOT the noisy morgue), all on/off per run.
+- **Checkpoint / restore "time machine" (DEFERRED — big, careful engine change):**
+  a mode that dumps full game state (incl. ALL rng-affecting variables + the rng
+  generator state) every X turns into re-runnable snapshots, so we can restore from
+  turn T and A/B exactly how a new logic change alters the run from identical
+  starting conditions. NOTE on why: the autopilot's passive damage MODEL is kept
+  strictly RNG-free (an observer must not perturb the game — verified via
+  CRAWL_AP_NOMODEL on==off), but any change to a DECISION inherently forks the RNG
+  path (different action at turn T → different draws after) — that divergence is
+  EXPECTED and we tune for the situations we hit, not against it. The checkpoint
+  feature is the proper way to compare decision changes at a fixed state. DCSS is
+  already seeded/deterministic, so a lighter version (save at turn T → reload → run
+  new logic) may be feasible; implement + test carefully when iteration cost demands.
 
 Validate every change against `util/autoplay-runes.py` (seeds 1–5).
