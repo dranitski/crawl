@@ -61,6 +61,8 @@
 #include "religion.h"
 #include "shopping.h"
 #include "shop-type.h"
+#include "skills.h"
+#include "skill-type.h"
 #include "state.h"
 #include "stringutil.h"
 #include "terrain.h"
@@ -883,12 +885,18 @@ static command_type _policy_survival()
             if (read(s))
                 return CMD_NEXT_CMD;
 
-    // Cornered by a pack with no known escape: read an unidentified scroll as a
-    // last resort. ~1/3 of early scrolls escape (teleport/blink/fear/fog); when
-    // death is otherwise near-certain the gamble's EV is strongly positive. Only
-    // when actually surrounded (>=2 adjacent) so we don't burn scrolls on a fight
-    // we could win. Distinct from reading scrolls proactively (which wastes them).
-    if (m && !you.confused() && _survey().adjacent >= 2
+    // Cornered with no known escape: read an unidentified scroll as a last resort.
+    // ~1/3 of early scrolls escape (teleport/blink/fear/fog); at <30% HP next to a
+    // hostile the gamble's EV is strongly positive. Normally requires a pack (>=2
+    // adjacent) so we don't burn scrolls on a winnable fight -- BUT in the Lair zone
+    // a LONE hard-hitter is just as lethal and the damage model can be blind to it
+    // (it rated the cane-toad fight that killed seed 30 at Lair:2 "winnable", not
+    // seeing the toad's inner-flame DEATH blast), so a single adjacent hostile at
+    // crit is enough here. With 5 unread scrolls in hand at hp7, one read might be
+    // the teleport that saves the run.
+    const branch_type cb = level_id::current().branch;
+    const bool crit_lair = cb == BRANCH_LAIR || parent_branch(cb) == BRANCH_LAIR;
+    if (m && !you.confused() && (_survey().adjacent >= 2 || crit_lair)
         && !_find_scroll(SCR_TELEPORTATION))
     {
         if (item_def *s = _find_unid_scroll())
@@ -3608,6 +3616,30 @@ static command_type _decide()
     // flag gates every more prompt (see message.cc more_enabled()); set it each
     // turn so per-turn restores can't re-enable blocking.
     crawl_state.show_more_prompt = false;
+
+    // SKILL INVESTMENT (MiFi war-axe): the engine's default auto-training spreads XP
+    // across everything we incidentally use, so Axes never reaches its min-delay
+    // breakpoint -- the bot's swings stay slow and weak and it can't END fights (8
+    // futile hits on a lone cane toad stung seed 30 to death at Lair:2). Switch to
+    // MANUAL training and FOCUS Axes (to min-delay = the biggest DPR jump) + Fighting
+    // (HP + accuracy + damage), keep Armour/Dodging/Shields enabled, disable the rest.
+    // Re-assert if the engine flips back to auto (e.g. on a skill-menu interrupt).
+    // OPT-IN (AP_SKILLS): correct in principle (a MiFi should rush Axes to min-delay)
+    // but on seed 30 it RE-FORKS the deterministic path from turn 0 onto the D:7
+    // wight-nest wall (dies D:7/xl9), SHALLOWER than the Lair:2 the default path
+    // reaches. Net-negative for seed 30, so off by default until the D:7 fork is tuned.
+    if (getenv("AP_SKILLS") && you.auto_training)
+    {
+        you.auto_training = false;
+        for (int i = 0; i < NUM_SKILLS; ++i)
+            you.train[(skill_type) i] = TRAINING_DISABLED;
+        you.train[SK_AXES]     = TRAINING_FOCUSED;
+        you.train[SK_FIGHTING] = TRAINING_FOCUSED;
+        you.train[SK_ARMOUR]   = TRAINING_ENABLED;
+        you.train[SK_DODGING]  = TRAINING_ENABLED;
+        you.train[SK_SHIELDS]  = TRAINING_ENABLED;
+        reset_training();
+    }
 
     // If we just bailed UP a stair to dodge a nasty pack (stair_lure), we now stand
     // on the down-stair that leads back to it. Record it so the descend policy picks

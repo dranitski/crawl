@@ -251,8 +251,24 @@ expanded autopickup (armour/weapons/jewellery/runes).
   Temple) → no god/piety for D:1–D:4; then ~+1 per ~30–100 turns (small per-kill gain + passive
   decay), crept 15→36 then decayed 36→34 on the kill-less descent. Berserk(≥30) yes, Trog's
   Hand(≥50) no. The Ossuary detour now lifts it to ~48 (nearly Trog's Hand) — another portal win.
-- **Next wall = Lair:2 (cane-toad inner-flame + Lair packs/poison).** Anti-inner-flame (don't melee
-  an inner-flamed monster to death point-blank), and the general Lair-survival work, are next.
+- **Next wall = Lair:2, and it is FORK-SENSITIVE (every Lair-touching change reshuffles the Lair
+  death).** seed 30 clears the Lair:2 wolf-pack + a will-o-the-wisp (berserked, survived foxfire),
+  rests, then dies fighting a LONE **cane toad**: the toad stings for 26+poison and the bot can't
+  KILL it (8 adjacent "attacks", toad survives) — root cause is **low real DPR** (default
+  auto-training never rushes Axes to min-delay + the damage model OVER-rates our DPR by ignoring
+  to-hit misses, so it conserves berserk on a fight it can't actually win). The crit unid-scroll
+  gamble was broadened to fire vs a LONE lethal monster in the Lair zone (was ≥2-adjacent only).
+- **Lair:2 levers TRIED this session, ALL forked seed 30 SHALLOWER or were inert (don't re-add
+  blindly):** (a) **focused skill training** (`AP_SKILLS`, Axes+Fighting focused — correct for a
+  MiFi, gives more HP) re-forks from turn 0 onto the D:7 wight nest (D:7/xl9 < Lair:2) → left OPT-IN
+  default-off; (b) **rest-to-full in the Lair** before fights → forked to a Lair:1 herd death AND
+  resting in the open assembles herds; (c) **don't-conserve-berserk vs TOUGH in the Lair** → forked
+  to a Lair:1 fire-cloud death; (d) **deep-water/submerged combat skip** → INERT (the toad isn't in
+  water; it's a to-hit/DPR problem, not submersion); (e) inner-flame melee skip → bad trade (a
+  26-dmg toad stings more while kited than one explosion). **Lesson: at xl10 the Lair is a
+  fork minefield; the real fix is POWER (Axes-to-min-delay DPR, more XP) + stair-radius exploration,
+  not single tactical matchers that just relocate the Lair death.** New env knobs: `AP_SKILLS`,
+  `AP_NO_LURE`, `AP_NO_PORTAL`.
 - *(superseded — was: STAIR-LURE only; wight nest the wall; portal opt-in/regresses. The
   berserk-vs-unique fix flipped the portal from a D:6 Menkaure regression to a Lair:2 win.)*
 
