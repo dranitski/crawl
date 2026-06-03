@@ -5,32 +5,32 @@
   "outcome": "trapped"
  },
  {
-  "seed": 8,
-  "place": "D:2",
-  "outcome": "died"
- },
- {
-  "seed": 6,
-  "place": "D:4",
-  "outcome": "trapped"
- },
- {
   "seed": 7,
-  "place": "D:4",
-  "outcome": "died"
- },
- {
-  "seed": 1,
-  "place": "D:6",
+  "place": "D:3",
   "outcome": "died"
  },
  {
   "seed": 2,
-  "place": "D:6",
+  "place": "D:4",
   "outcome": "died"
  },
  {
   "seed": 5,
+  "place": "D:4",
+  "outcome": "died"
+ },
+ {
+  "seed": 8,
+  "place": "D:4",
+  "outcome": "died"
+ },
+ {
+  "seed": 6,
+  "place": "D:5",
+  "outcome": "died"
+ },
+ {
+  "seed": 1,
   "place": "D:6",
   "outcome": "died"
  },

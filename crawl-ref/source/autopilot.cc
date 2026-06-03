@@ -2423,10 +2423,8 @@ static command_type _policy_explore()
         const command_type fs = _frontier_step();
         if (fs != CMD_NO_CMD)
             return fs;
-        // Nothing unseen reachable at all: the level is CLEARED. Record it so
-        // peel_herd may safely retreat onto it (s_cleared_levels). Emit a one-shot
-        // telemetry event the first time each level is cleared -- the PASS signal for
-        // the death-checkpoint test harness ("level fully explored").
+        // Nothing unseen reachable: the level is CLEARED (explored, nothing in view).
+        // Record it (safe to peel/ascend onto) + emit the test PASS signal once.
         const level_id cl = level_id::current();
         if (!s_cleared_levels.count(cl))
         {
@@ -4100,8 +4098,7 @@ static command_type _decide()
     else if ((c = _policy_lair_test()) != CMD_NO_CMD)
         result = c, pol = "lair_test";
     // stairdance is the PRIMARY anti-surround tactic: vs a pack, lure them to an
-    // up-stair and peel 1-2 at a time onto the cleared level above. Runs above the
-    // in-place tactics (reach_choke/position) so we prefer a stair when one exists.
+    // up-stair and peel 1-2 at a time onto the cleared level above.
     else if ((c = _policy_stairdance()) != CMD_NO_CMD)
         result = c, pol = "stairdance";
     // stair_lure runs ABOVE combat/buff/position so a dangerous pack on a fresh
