@@ -162,6 +162,26 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
+## Status (2026-06-03 NIGHT) — seed 30 REACHES THE SWAMP (a rune branch!) at xl11
+- **BIGGEST RESULT YET: seed 30 enters the Swamp** (Lair rune sub-branch; the first rune is
+  at Swamp:4) and clears most of **Swamp:1** at xl11 before dying to a bunyip burst. Path:
+  fully clears+explores Lair:2 (orb spider, rime drake, an **eight-headed hydra** — all
+  berserk-killed), descends, dives the Swamp, fights swamp worms / bog bodies fine.
+- **The unlock was a blink-frog matcher (`8e743b1f39`):** peeling/choke-seeking is FUTILE vs
+  teleporters (they blink to us regardless), so peel_herd/reach_choke stand down for a
+  `_blinker_swarm()` (>=half blink frogs) and combat+berserk cleaves them in place. This got
+  it through the Lair:2 blink-frog swarm that had been the wall.
+- **NEW blocker: Swamp:1 bunyip burst at xl11.** The bot clears Swamp:1 but a fast bunyip
+  bursts it (74->dead in 2 turns) while EXHAUSTED from berserking trivial swamp-worm fights.
+  Root: over-berserking weak fights leaves berserk on cooldown for real burst threats + xl11
+  is underleveled for the Swamp. **TRIED + REVERTED: conserve-berserk gate** (skip buff when
+  `_eval_fight.clear_rounds<2` & max_threat<NASTY) — REGRESSED hard (Swamp:1 -> D:6 xl6: the
+  damage model mis-classed an Edmund+gnoll fight as trivial and suppressed a NEEDED berserk).
+  LESSON: clear_rounds is NOT a reliable trivial-fight detector for gating berserk. A correct
+  conserve-berserk needs careful per-monster calibration via the CRAWL_AP_SAVE_AT checkpoint
+  (live tests RNG-fork). Other Swamp needs: more power (clear Lair:3-6 first — but that needs
+  cross-level routing back to the Swamp entrance on Lair:2), anti-bunyip-burst tactics.
+
 ## Status (2026-06-03 latest) — seed 30 clears+EXPLORES Lair:2 at xl11; dies to Lair packs
 - **EXPLORATION STALL FIXED (`e7a733372f`).** seed 30 now explores the FULL Lair:2 (was
   stranded on 444/2101 tiles), reaches the previously-unreachable upper area, and **levels
