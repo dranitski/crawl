@@ -162,7 +162,7 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
-## Status (2026-06-03 NIGHT) — seed 30 REACHES THE SWAMP (a rune branch!) at xl11
+## Status (2026-06-03 NIGHT) — seed 30 REACHES THE SWAMP (a rune branch!) at xl11; time machine works
 - **BIGGEST RESULT YET: seed 30 enters the Swamp** (Lair rune sub-branch; the first rune is
   at Swamp:4) and clears most of **Swamp:1** at xl11 before dying to a bunyip burst. Path:
   fully clears+explores Lair:2 (orb spider, rime drake, an **eight-headed hydra** — all
@@ -174,13 +174,24 @@ expanded autopickup (armour/weapons/jewellery/runes).
 - **NEW blocker: Swamp:1 bunyip burst at xl11.** The bot clears Swamp:1 but a fast bunyip
   bursts it (74->dead in 2 turns) while EXHAUSTED from berserking trivial swamp-worm fights.
   Root: over-berserking weak fights leaves berserk on cooldown for real burst threats + xl11
-  is underleveled for the Swamp. **TRIED + REVERTED: conserve-berserk gate** (skip buff when
-  `_eval_fight.clear_rounds<2` & max_threat<NASTY) — REGRESSED hard (Swamp:1 -> D:6 xl6: the
-  damage model mis-classed an Edmund+gnoll fight as trivial and suppressed a NEEDED berserk).
-  LESSON: clear_rounds is NOT a reliable trivial-fight detector for gating berserk. A correct
-  conserve-berserk needs careful per-monster calibration via the CRAWL_AP_SAVE_AT checkpoint
-  (live tests RNG-fork). Other Swamp needs: more power (clear Lair:3-6 first — but that needs
-  cross-level routing back to the Swamp entrance on Lair:2), anti-bunyip-burst tactics.
+  is underleveled for the Swamp. **conserve-berserk is a DEAD END via the damage model:** the
+  `clear_rounds<2` gate regressed Swamp:1->D:6 (mis-classed Edmund+gnolls as trivial); a
+  second try gating on `_total_incoming_dpr()<10` (non-Dungeon only) was checkpoint-VALIDATED
+  to fix the Swamp:1 bunyip (bot conserved berserk, berserked the bunyip, survived → pushed to
+  a goliath frog) BUT regressed the FULL run (Lair:2 xl10, komodo dragon: gate skipped a
+  needed berserk vs a tough long-fight melee monster). **LESSON: neither clear_rounds NOR
+  incoming-DPR reliably classifies "needs berserk" — damage-model berserk-gating is out.** A
+  real conserve-berserk needs per-MONSTER-TYPE calibration (e.g. an explicit "trivial" list:
+  swamp worm, etc.), tuned via the checkpoint. Other Swamp needs: more power (Lair:3-6 leveling
+  — needs cross-level routing back to the Lair:2 Swamp entrance), anti-bunyip/goliath-burst.
+- **TIME MACHINE NOW WORKS (`b60bedd7a2`), verified end-to-end.** `CRAWL_AP_SAVE_AT=<place>`
+  saves+exits on first arrival (dropped the no-hostile guard that never fired on deep levels);
+  relaunch `-name s30 -dir <ckpt>` (no -seed) RESUMES the autopilot from that save. Enables
+  CLEAN A/B of a matcher from an identical state (no pre-checkpoint RNG-fork) — used above to
+  validate the Swamp:1 conserve-berserk benefit in isolation. **CRITICAL: keep telemetry ON
+  consistently** — `CRAWL_AUTOPILOT_TELEMETRY` emission is NOT RNG-pure and forks the run
+  vs telemetry-off (the checkpoint only matched the live run with telemetry on). Helpers:
+  /tmp/mkckpt.sh (make Swamp:1 ckpt at /tmp/ckpt-s30), /tmp/reload.sh (reload+trace).
 
 ## Status (2026-06-03 latest) — seed 30 clears+EXPLORES Lair:2 at xl11; dies to Lair packs
 - **EXPLORATION STALL FIXED (`e7a733372f`).** seed 30 now explores the FULL Lair:2 (was
