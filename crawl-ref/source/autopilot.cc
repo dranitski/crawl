@@ -851,13 +851,14 @@ static command_type _policy_survival()
     // safely, OR poison will kill us and we have no cure -- a lone tough poisoner is
     // as lethal as a pack. seed 30 died to one cane toad at Lair:3 with 13 unread
     // scrolls because the previous gate required >=2 adjacent AND crit.
-    // Lair SUB-BRANCHES only: any change earlier (Dungeon/Lair) forks the fragile,
-    // deterministic route to the rune branch (reading a scroll in the Dungeon
-    // regressed seed 30 to an early D:7 death). This matcher targets sub-branch (rune
-    // zone) deaths, where the bunyip/hydra/poison bursts are, and leaves the whole
-    // pre-dive path byte-identical to baseline.
+    // Lair ZONE (Lair + sub-branches), where the bot is carrying a fat unid-scroll
+    // hoard and faces lethal packs. Deliberately NOT the Dungeon: a blind unid read
+    // there can hit IMMOLATION (inner-flames an adjacent monster / fire-clouds us) and
+    // that genuinely killed seed 30 -- a real gameplay hazard, not a byte-identity
+    // guard. Known teleport reads (below) already work everywhere.
     {
-        const bool in_lair = parent_branch(level_id::current().branch) == BRANCH_LAIR;
+        const branch_type b = level_id::current().branch;
+        const bool in_lair = b == BRANCH_LAIR || parent_branch(b) == BRANCH_LAIR;
         monster *lm = in_lair ? _nearest_hostile() : nullptr;
         const bool pois_lethal = get_player_poisoning() > 0
             && poison_survival() <= you.hp_max / 3 && !_find_potion(POT_CURING);
@@ -971,7 +972,9 @@ static bool _only_trivial_near()
 // and walks to the lowest-exposure tile that isn't toward the herd -- a corridor mouth
 // / wall corner where only 1-2 reach us, instead of being enveloped. Runs BELOW
 // peel_herd (which still peels genuinely tough herds via stairs first) and above the
-// narrower `position`; non-Dungeon only, so the Dungeon's tuned order is untouched.
+// narrower `position`. Non-Dungeon only: in the Dungeon's corridors/rooms,
+// repositioning is counterproductive (stairdance + corridor fighting already handle
+// packs) -- firing it there made seed 30 dance around a winnable D:6 gnoll and die.
 static command_type _mode_reach_choke()
 {
     if (level_id::current().branch == BRANCH_DUNGEON)
@@ -1421,13 +1424,10 @@ static bool _is_do_not_melee(const monster *m)
 
 // When a do-not-melee monster is in view but NOT yet adjacent, skip the level past
 // it (down stair = progress; else an up stair onto a CLEARED level) instead of
-// engaging. Once it is adjacent we are committed -- yield to retreat/combat. Gated
-// to the Lair + sub-branches so the deterministic Dungeon path stays unchanged.
+// engaging. Once it is adjacent we are committed -- yield to retreat/combat. Runs
+// EVERYWHERE: a many-headed hydra is a do-not-melee threat in the Dungeon too.
 static command_type _mode_avoid_hydra()
 {
-    // Sub-branches only -- keep the deterministic pre-dive path byte-identical.
-    if (parent_branch(level_id::current().branch) != BRANCH_LAIR)
-        return CMD_NO_CMD;
     monster *bad = nullptr;
     for (monster_near_iterator mi(&you); mi; ++mi)
     {
@@ -1569,17 +1569,12 @@ static command_type _policy_rest()
 {
     if (_nearest_hostile())
         return CMD_NO_CMD;
-    // In a Lair sub-branch, after a BERSERK recover FULLY before doing anything else:
-    // rest off the exhaustion/slow and back to full HP, so we never walk into the
-    // next fight slowed or low -- the death sentence the user flagged. (CMD_REST
-    // heals to full; the ~15-20 turn exhaustion/slow expires during that rest. At
-    // full HP but still slowed, wait it out so we don't engage at reduced speed.)
-    // Sub-branch-gated so the deterministic pre-Swamp path stays unchanged.
-    if (parent_branch(level_id::current().branch) == BRANCH_LAIR
-        && (you.duration[DUR_EXHAUSTED] || you.duration[DUR_SLOW]))
-    {
+    // After a BERSERK, recover FULLY before doing anything else (EVERYWHERE): rest off
+    // the exhaustion/slow and back to full HP so we never walk into the next fight
+    // slowed or low. CMD_REST heals to full and the ~15-20 turn exhaustion/slow expires
+    // during it; at full HP but still slowed, wait it out so we don't engage slowed.
+    if (you.duration[DUR_EXHAUSTED] || you.duration[DUR_SLOW])
         return you.hp < you.hp_max ? CMD_REST : CMD_SAFE_WAIT;
-    }
     // Otherwise recover only when meaningfully hurt. Topping off after every scratch
     // used to burn ~45% of all turns; we also rest to full just before descending.
     if (you.hp * 100 < you.hp_max * 50)
