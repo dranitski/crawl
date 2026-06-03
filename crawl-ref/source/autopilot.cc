@@ -2513,6 +2513,55 @@ static void _autopilot_terminate(const char *why)
                 }
             }
         }
+        // ASCII dump of the bot's KNOWN map and the REAL map (gated by AP_MAPDUMP)
+        // so a trap can be eyeballed: why the known-passable region has no frontier
+        // while legal_reach escapes it. '@'=bot '>'=down '<'=up '#'=wall 'W'=deep
+        // water 'x'=lava '.'=floor ' '=unseen(known map only).
+        if (getenv("AP_MAPDUMP"))
+        {
+            auto chr = [](dungeon_feature_type ft) -> char {
+                if (_is_stone_down(ft)) return '>';
+                if (ft == DNGN_STONE_STAIRS_UP_I || ft == DNGN_STONE_STAIRS_UP_II
+                    || ft == DNGN_STONE_STAIRS_UP_III) return '<';
+                if (ft == DNGN_DEEP_WATER) return 'W';
+                if (ft == DNGN_LAVA) return 'x';
+                if (ft == DNGN_SHALLOW_WATER) return 'w';
+                if (feat_is_solid(ft)) return '#';
+                return '.';
+            };
+            for (int pass = 0; pass < 2; ++pass)   // 0 = known map, 1 = real map
+            {
+                fprintf(f, "{\"k\":\"map\",\"which\":\"%s\",\"rows\":[",
+                        pass == 0 ? "known" : "real");
+                bool first_row = true;
+                for (int y = 0; y < GYM; ++y)
+                {
+                    string row;
+                    bool any = false;
+                    for (int x = 0; x < GXM; ++x)
+                    {
+                        const coord_def p(x, y);
+                        char c;
+                        if (p == you.pos()) c = '@';
+                        else if (pass == 0)
+                        {
+                            if (!env.map_knowledge(p).known()) c = ' ';
+                            else c = chr(env.map_knowledge(p).feat());
+                        }
+                        else
+                            c = in_bounds(p) ? chr(env.grid(p)) : ' ';
+                        if (c != ' ') any = true;
+                        row += c;
+                    }
+                    if (!any) continue;            // skip empty rows
+                    fprintf(f, "%s%s", first_row ? "" : ",",
+                            _json_str(make_stringf("%3d %s", y, row.c_str())).c_str());
+                    first_row = false;
+                }
+                fprintf(f, "]}\n");
+            }
+            fflush(f);
+        }
         fprintf(f, "{\"k\":\"trapped\",\"reason\":%s,\"turn\":%d,\"place\":%s,"
                    "\"xl\":%d,\"hp\":%d,\"mhp\":%d,\"zot_turns\":%d,"
                    "\"known_tiles\":%d,\"down\":%d,\"up\":%d,\"hatch\":%d,\"branch\":%d,"
