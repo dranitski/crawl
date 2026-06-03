@@ -162,7 +162,29 @@ No keystroke injection. Runtime settings for unattended play: `show_more_prompt=
 `bad_item_prompt=false`, `disables[DIS_CONFIRMATIONS]`, travel/rest delays,
 expanded autopickup (armour/weapons/jewellery/runes).
 
-## Status (2026-06-03 late) — seed 30 SURVIVES Lair:2; blocked by an EXPLORATION gap
+## Status (2026-06-03 latest) — seed 30 clears+EXPLORES Lair:2 at xl11; dies to Lair packs
+- **EXPLORATION STALL FIXED (`e7a733372f`).** seed 30 now explores the FULL Lair:2 (was
+  stranded on 444/2101 tiles), reaches the previously-unreachable upper area, and **levels
+  xl10 -> xl11**. The fix: `_frontier_step` — a permissive flood from the player (traverse
+  anything not KNOWN solid/deep-water/lava; shallow/traps/doors OK) that steps toward the
+  nearest UNSEEN tile, used as an explore fallback. The actual integration gap was that
+  `_policy_explore` only fell back when RMODE_EXPLORE returned *origin*; really it returns a
+  frontier tile that `_travel_to` then REFUSES to route to (it shies from the shallow-water/
+  trap path), so the fallback now also fires when the engine's target is unreachable. The
+  engine's autoexplore gives up on water-fragmented levels; this drives past it.
+- **NEW death (post-exploration): Lair packs at xl11** — orb spider (orb of destruction)
+  and blink-frog packs. Anti-ranged matcher added (`a8066c4d5d`): retreat no longer flees on
+  FOOT from a ranged attacker (futile — projectiles follow); it rushes/kills instead (orb
+  spiders are low-HP), but still takes an adjacent stair if one is right there. seed 30 is
+  deterministic + RNG-forks on each logic change, so single matchers reshuffle the Lair:2
+  death rather than visibly advancing depth — **use the `CRAWL_AP_SAVE_AT` checkpoint at a
+  fixed Lair:2-xl11 state for clean A/B of the remaining Lair-pack matchers (blink-frog
+  swarm, orb spider, etc.).** Root remaining gap is still raw power for the deeper Lair +
+  a sub-branch (rune needs ~xl14-18); leveling via full exploration now helps close it.
+- Diagnostics added this session (all committed): legal-BFS + dryreach/kpass in the trapped
+  record (squeeze/known-map reachability), `AP_MAPDUMP` (known+real ASCII maps), `AP_NOSWEEP`.
+
+## Status (2026-06-03 late) — seed 30 SURVIVES Lair:2 herd; was blocked by an EXPLORATION gap
 - **seed 30 now survives the Lair:2 herd it always died to** (was the hard cap). Two
   committed composable matchers did it:
   1. **No fleeing UP into an uncleared level** (`_safe_to_ascend` + `s_cleared_levels`,
