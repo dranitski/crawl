@@ -1996,6 +1996,69 @@ static command_type _policy_buy_escape()
 }
 
 // stepping onto the entrance would open the interactive (blocking) shop menu.
+// "Return for shopping later" (the user's rule): the single best useful shop item
+// seen ANYWHERE (across levels), as a level_pos of a walkable tile ADJACENT to the
+// shop, plus its price/value. We travel back to buy it once we can afford it.
+static level_pos s_shop_back;
+static int       s_shop_back_price = 0;
+static int       s_shop_back_value = 0;
+
+// Travel back to a remembered shop on ANOTHER level to buy a useful item we can now
+// afford. Oscillation-safe: the moment we ARRIVE on the shop's level we CLEAR the
+// target and hand off to _policy_shop (which buys it here) -- so we never re-travel in
+// a loop. If interlevel travel can't even start, we drop the target. Keeps a 30g
+// reserve so we don't strand ourselves penniless. Runs low (only when otherwise idle).
+static command_type _policy_shop_return()
+{
+    if (_nearest_hostile())
+        return CMD_NO_CMD;
+    // Refresh: record the best useful item across any shop known on THIS level.
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        const coord_def p = *ri;
+        if (!env.map_knowledge(p).known()
+            || env.map_knowledge(p).feat() != DNGN_ENTER_SHOP)
+        {
+            continue;
+        }
+        shop_struct *shop = shop_at(p);
+        if (!shop)
+            continue;
+        for (const item_def &it : shop->stock)
+        {
+            const int v = _shop_value(it);
+            if (v <= s_shop_back_value)
+                continue;
+            coord_def adj;
+            for (adjacent_iterator ai(p); ai; ++ai)
+                if (in_bounds(*ai) && !cell_is_solid(*ai)
+                    && you.can_pass_through_feat(env.grid(*ai)))
+                {
+                    adj = *ai; break;
+                }
+            if (adj.origin())
+                continue;
+            s_shop_back_value = v;
+            s_shop_back_price = item_price(it, *shop);
+            s_shop_back = level_pos(level_id::current(), adj);
+        }
+    }
+    if (!s_shop_back.is_valid())
+        return CMD_NO_CMD;
+    if (s_shop_back.id == level_id::current())
+    {
+        s_shop_back.clear(); s_shop_back_value = 0; // here now: _policy_shop buys it
+        return CMD_NO_CMD;
+    }
+    if (you.gold - 30 < s_shop_back_price)
+        return CMD_NO_CMD;                          // can't afford it (keep a reserve)
+    start_translevel_travel(s_shop_back);
+    if (you.running)
+        return CMD_NEXT_CMD;
+    s_shop_back.clear(); s_shop_back_value = 0;      // can't route there: give up
+    return CMD_NO_CMD;
+}
+
 static command_type _policy_shop()
 {
     if (_nearest_hostile() || you.gold <= 0)
@@ -3510,6 +3573,8 @@ static command_type _decide()
         result = c, pol = "sweep";
     else if ((c = _policy_explore()) != CMD_NO_CMD)
         result = c, pol = "explore";
+    else if ((c = _policy_shop_return()) != CMD_NO_CMD)
+        result = c, pol = "shop_return";   // current level cleared: revisit a shop
     else if ((c = _policy_descend()) != CMD_NO_CMD)
         result = c, pol = "descend";
     else
