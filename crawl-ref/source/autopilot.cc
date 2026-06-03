@@ -1716,13 +1716,14 @@ static command_type _policy_combat()
         {
             continue;
         }
-        // INNER FLAME: a monster ignited (by a Lair:2 will-o-the-wisp) EXPLODES for
-        // big fire when it dies -- killing it in melee point-blank blows US up (both
-        // recorded Lair:2 deaths were inner-flame blasts, on a cane toad and a komodo
-        // dragon). Don't melee an ignited monster: skip it so we disengage; the
-        // enchantment lapses (no death = no blast) or it dies to something else away
-        // from us. We have no fire resist, so the blast is the real killer here.
-        if (m->has_ench(ENCH_INNER_FLAME))
+        // INNER FLAME: an ignited monster (a Lair:2 will-o-the-wisp casts it) EXPLODES
+        // for fire when it dies, so killing it point-blank blows US up (no rF). Skip
+        // meleeing it -- BUT ONLY if there's another hostile to hit meanwhile (the
+        // flame lapses harmlessly if it doesn't die). Against a LONE ignited monster
+        // skipping just death-kites us (it follows at our speed, no escape, and bleeds
+        // us out -- a lone ignited komodo did exactly this), so there we fight it:
+        // killing it fast from higher HP and eating one blast beats a slow kite death.
+        if (m->has_ench(ENCH_INNER_FLAME) && hostiles.size() > 1)
             continue;
         const command_type c = _combat_step(m);
         if (c != CMD_NO_CMD)
