@@ -18,6 +18,12 @@
  },
  {
   "seed": 2,
+  "place": "D:7",
+  "outcome": "died",
+  "wontpass": "xl6 godless in a SLIME/JELLY PIT -- slime creature (splits) + 5-6 acid jellies + endoplasm surround in the open; acid corrodes gear and a no-berserk MiFi cannot out-attrition the splitting mass"
+ },
+ {
+  "seed": 2,
   "place": "D:8",
   "outcome": "died",
   "wontpass": "xl9 godless vs a NASTY tri-threat (4 killer bees + two-headed ogre + deep elf pyromancer): poison-swarm + giant-club burst + AC-ignoring fire out-trades a no-berserk MiFi even isolated"
