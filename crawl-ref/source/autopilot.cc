@@ -1111,12 +1111,14 @@ static command_type _policy_position()
 // _policy_explore the moment a level runs out of reachable frontier while safe.
 static set<level_id> s_cleared_levels;
 
-// The first rune sub-branch entrance (Swamp/Snake/Shoals/Spider) we have ever seen,
-// recorded as a level_pos so we can interlevel-travel back to it. The entrance can
-// sit on an upper Lair level (seed 30's Swamp entry is on Lair:2) while we descend
-// PAST it to clear the rest of the Lair for XP; once strong / the Lair is exhausted
-// we translevel-travel back here and dive. Empty until an entry is seen.
+// The EASIEST rune sub-branch entrance (Swamp/Snake/Shoals/Spider) seen so far (by
+// _subbranch_difficulty), recorded as a level_pos so we can interlevel-travel back to
+// it. The entrance can sit on an upper Lair level (seed 30's Swamp entry is on Lair:2)
+// while we descend PAST it to clear the Lair for XP; once strong / the Lair is
+// exhausted we translevel-travel back here and dive. s_subbranch_diff caches its score
+// so a later, easier entrance replaces it. Empty until an entry is seen.
 static level_pos s_subbranch;
+static int       s_subbranch_diff = 999;
 
 // True if ASCENDING from the current level lands us somewhere safe to fight: either
 // we leave the branch (depth<=1, onto the already-explored parent level) or the
@@ -1360,6 +1362,17 @@ static command_type _policy_buff()
     if (item_def *p = _find_potion(POT_HASTE))
         if (drink(p))
             return CMD_NEXT_CMD;
+    // Resistance vs an elemental/poison threat (swamp/fire/steam dragons, ice beasts,
+    // adders): a big chunk of their damage is AC-ignoring, so halving it is worth a
+    // potion. Only when we are not already resistant to the relevant element.
+    if (s.max_threat >= MTHRT_TOUGH && !you.duration[DUR_RESISTANCE]
+        && (player_res_fire(false) <= 0 || player_res_cold(false) <= 0
+            || player_res_poison(false) <= 0))
+    {
+        if (item_def *p = _find_potion(POT_RESISTANCE))
+            if (drink(p))
+                return CMD_NEXT_CMD;
+    }
     return CMD_NO_CMD;
 }
 
@@ -2231,8 +2244,14 @@ static command_type _policy_stair_sweep()
 
         // At the anchor: explore the nearest frontier within R of it.
         const coord_def target = _explore_target();
-        if (target.origin())               // nothing unexplored anywhere
+        if (target.origin())               // engine sees nothing unexplored
         {
+            // Don't trust that yet on a water-fragmented level: the permissive flood
+            // (used by _policy_explore) reaches unseen tiles the engine's strict
+            // autoexplore gives up on. Only declare the sweep finished when BOTH agree.
+            const command_type fs = _frontier_step();
+            if (fs != CMD_NO_CMD)
+                return fs;
             finished = true;
             return CMD_NO_CMD;
         }
@@ -2251,6 +2270,34 @@ static bool _is_subbranch_entry(dungeon_feature_type f)
 {
     return f == DNGN_ENTER_SWAMP || f == DNGN_ENTER_SNAKE
         || f == DNGN_ENTER_SHOALS || f == DNGN_ENTER_SPIDER;
+}
+static branch_type _subbranch_of(dungeon_feature_type f)
+{
+    switch (f)
+    {
+    case DNGN_ENTER_SWAMP:  return BRANCH_SWAMP;
+    case DNGN_ENTER_SNAKE:  return BRANCH_SNAKE;
+    case DNGN_ENTER_SHOALS: return BRANCH_SHOALS;
+    case DNGN_ENTER_SPIDER: return BRANCH_SPIDER;
+    default:                return NUM_BRANCHES;
+    }
+}
+// BRANCH SCORING (lower = easier = preferred): pick the EASIEST rune sub-branch to
+// dive for a melee Minotaur, not just the first one seen. Poison branches (Swamp gas,
+// Snake, Spider webs+poison) are heavily penalised when we LACK rPois (their damage is
+// largely AC-ignoring); Shoals (water/ranged, no poison gas) is the melee-friendliest.
+// RNG-free (player_res_poison(false)). Used to choose among known sub-branch entrances.
+static int _subbranch_difficulty(branch_type b)
+{
+    const bool no_rpois = player_res_poison(false) <= 0;
+    switch (b)
+    {
+    case BRANCH_SHOALS: return 8;                       // no poison gas: easiest melee
+    case BRANCH_SNAKE:  return 9  + (no_rpois ? 6 : 0);
+    case BRANCH_SWAMP:  return 10 + (no_rpois ? 6 : 0); // swamp dragon poison GAS
+    case BRANCH_SPIDER: return 11 + (no_rpois ? 4 : 0); // webs + poison
+    default:            return 99;
+    }
 }
 
 // Rune rush (env AP_RUNE_RUSH): in a Lair sub-branch, head straight for the bottom
@@ -2346,11 +2393,24 @@ static command_type _policy_descend()
     // level), and only dive once we are strong (dive_xl) OR the Lair is exhausted.
     if (br == BRANCH_LAIR && !take)
     {
-        if (!s_subbranch.is_valid())
+        // Record the EASIEST known sub-branch entrance on this level (branch scoring),
+        // replacing a previously-recorded harder one. For a melee MiFi without rPois,
+        // Shoals < Snake < Swamp < Spider; so given a choice we dive the friendliest.
+        for (rectangle_iterator ri(1); ri; ++ri)
         {
-            const coord_def se = _nearest_feat(_is_subbranch_entry);
-            if (!se.origin())
-                s_subbranch = level_pos(level_id::current(), se);
+            const coord_def p = *ri;
+            if (!env.map_knowledge(p).known()
+                || !_is_subbranch_entry(env.map_knowledge(p).feat()))
+            {
+                continue;
+            }
+            const int diff = _subbranch_difficulty(
+                                  _subbranch_of(env.map_knowledge(p).feat()));
+            if (diff < s_subbranch_diff)
+            {
+                s_subbranch_diff = diff;
+                s_subbranch = level_pos(level_id::current(), p);
+            }
         }
         const bool cleared_here = s_cleared_levels.count(level_id::current()) > 0;
         const coord_def down = _nearest_feat(_is_stone_down);
@@ -2359,18 +2419,20 @@ static command_type _policy_descend()
 
         if (dive && s_subbranch.is_valid())
         {
-            if (_is_subbranch_entry(hf)) // standing on the entry: dive it
+            // Head to the CHOSEN (easiest) entrance specifically.
+            if (s_subbranch.id == level_id::current())
             {
-                if (you.hp < you.hp_max && !_nearest_hostile())
-                    return CMD_REST;
-                return CMD_GO_DOWNSTAIRS;
+                if (you.pos() == s_subbranch.pos || _is_subbranch_entry(hf))
+                {
+                    if (you.hp < you.hp_max && !_nearest_hostile())
+                        return CMD_REST;          // top off before diving
+                    return CMD_GO_DOWNSTAIRS;
+                }
+                return _travel_to(s_subbranch.pos); // walk to the chosen entry
             }
-            const coord_def se = _nearest_feat(_is_subbranch_entry);
-            if (!se.origin())
-                return _travel_to(se);            // entry on this level
-            if (s_subbranch.id != level_id::current() && !_nearest_hostile())
+            if (!_nearest_hostile())              // entry on another Lair level
             {
-                start_translevel_travel(s_subbranch); // entry on another Lair level
+                start_translevel_travel(s_subbranch);
                 if (you.running)
                     return CMD_NEXT_CMD;
             }
