@@ -4568,9 +4568,8 @@ void autopilot_dump_state()
             d.n, d.adjacent, d.nearest, d.max_threat, d.list.c_str());
         fclose(f);
     }
-
-    if (crawl_state.io_inited)
-        mprf(MSGCH_PLAIN, "autopilot: state dumped to %slatest.txt", dir.c_str());
+    // (No in-game message: Ctrl-V/Ctrl-D dump every step and would spam the log.
+    //  The file update is silent; watch it in another pane.)
 }
 
 // Snapshot the whole game + autopilot nav-memory aside (immutable copy), so an
