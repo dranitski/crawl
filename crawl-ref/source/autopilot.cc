@@ -4807,6 +4807,32 @@ static void _runlog_tick(command_type chosen, const char *policy)
     if (!_runlog_file())
         return;
 
+    // --- FEATURE discovery: newly-known portals / branch entrances / Temple / altars ---
+    // Scans map memory (env.map_knowledge), so it fires the moment a feature is REMEMBERED,
+    // independent of LOS / autoexplore message wording. Deduped by level+coord (a feature is
+    // logged once per level position, even across revisits / reloads within a run).
+    {
+        static set<string> s_feat_seen;
+        const string lv = level_id::current().describe();
+        for (rectangle_iterator ri(0); ri; ++ri)
+        {
+            const dungeon_feature_type f = env.map_knowledge(*ri).feat();
+            if (f == DNGN_UNSEEN)
+                continue;
+            const bool portal = feat_is_portal_entrance(f);
+            const bool branch = feat_is_branch_entrance(f) || f == DNGN_ENTER_TEMPLE;
+            const bool altar  = feat_is_altar(f);
+            if (!portal && !branch && !altar)
+                continue;
+            const string key = make_stringf("%s@%d,%d", lv.c_str(), ri->x, ri->y);
+            if (!s_feat_seen.insert(key).second)
+                continue;
+            _runlog("FEATURE", "%s %s on %s (%d,%d)",
+                    portal ? "PORTAL" : branch ? "BRANCH" : "ALTAR",
+                    dungeon_feature_name(f), lv.c_str(), ri->x, ri->y);
+        }
+    }
+
     // --- ENEMY roster diff + DAMAGE dealt (per-monster hp delta) ---
     static map<int, pair<int,string>> s_seen; // mid -> (hp, name)
     map<int, pair<int,string>> now;
