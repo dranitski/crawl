@@ -1059,12 +1059,10 @@ command_type travel()
 
     command_type result = CMD_NO_CMD;
 
-    if (Options.travel_key_stop && kbhit())
-    {
-        mprf("Key pressed, stopping %s.", you.running.runmode_name().c_str());
-        stop_running();
-        return CMD_NO_CMD;
-    }
+    // Autopilot fork: a keypress must NOT interrupt explore/travel/rest. The autopilot
+    // (and the hand-stepping workflow) issues multi-turn run commands; a stray key — or
+    // the human pressing Ctrl-V to queue the next step — used to abort the run mid-way.
+    // The genuine safety stops below (travel-excluded area, etc.) are kept.
 
     // Excluded squares are only safe if marking stairs, i.e. another level.
     if (is_excluded(you.pos()) && !is_stair_exclusion(you.pos()))

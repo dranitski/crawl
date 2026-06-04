@@ -404,8 +404,9 @@ bool already_learning_spell(int spell)
 
 static command_type _get_running_command()
 {
-    if (Options.travel_key_stop && kbhit()
-        || !in_bounds(you.pos() + you.running.pos))
+    // Autopilot fork: keypresses must NOT interrupt a run/rest (see travel.cc); only the
+    // genuine out-of-bounds safety stop remains.
+    if (!in_bounds(you.pos() + you.running.pos))
     {
         stop_running();
         return CMD_NO_CMD;
