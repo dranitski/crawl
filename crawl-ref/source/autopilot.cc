@@ -2917,22 +2917,51 @@ static bool _same_piece(const item_def &x, const item_def &w)
         && x.plus == w.plus && x.brand == w.brand;
 }
 
-// HACK (documented in CLAUDE.md -- violates the "ordinary commands only" principle on
-// purpose): materialise a KNOWN item straight into inventory so the bot never WALKS
-// across levels to fetch gear -- it SUMMONS the projection winner on demand. Fabricates
-// from the stash-tracker's identified copy via the engine pickup path (zero turn cost,
-// same primitive acquirement uses). Returns the new inv index, or -1 on failure. The
-// physical original on an unvisited level is left in place -- a benign duplicate we
-// never revisit; the dedup collapses it in the table.
-static int _ap_summon_item(const item_def &known)
+// GAME-LOGIC HACK (documented in CLAUDE.md -- intentionally violates the "ordinary
+// commands only" principle): TRUE-MOVE a KNOWN item into inventory at ZERO turn cost,
+// removing the physical original so NO duplicate is ever created. We never WALK to fetch
+// gear -- we fetch the projection winner on demand via the engine's in-memory remote-
+// level mechanism (level_excursion, the same primitive god-companions / shopping / the
+// stash search use). Returns the new inv index, or -1 on failure (stale record / full
+// pack) WITHOUT mutating the world (abort is always safe).
+static int _ap_take_item(const item_def &known, const level_pos &where)
 {
-    item_def it = known;
-    it.pos = you.pos();
-    it.link = NON_ITEM;
-    it.flags |= (ISFLAG_NOTED_ID | ISFLAG_NOTED_GET | ISFLAG_SEEN);
-    identify_item(it);
-    if (!move_item_to_inv(it, true))
+    if (!in_bounds(where.pos))
         return -1;
+
+    // Operate on the item's level. A level_excursion constructed-but-go_to-never-called
+    // is a no-op for the current level; for a remote level it loads it in-memory and the
+    // destructor saves it (item removed) + returns us home. No player move, no turn cost.
+    {
+        const bool cross = (where.id != level_id::current());
+        level_excursion le;
+        if (cross)
+            le.go_to(where.id);
+
+        int link = NON_ITEM;
+        for (int o = env.igrid(where.pos); o != NON_ITEM; o = env.item[o].link)
+            if (_same_piece(env.item[o], known)) { link = o; break; }
+
+        if (link == NON_ITEM)
+        {
+            StashTrack.update_stash(where.pos);     // stale tracker entry -> refresh, abort
+            return -1;                              // NEVER fabricate
+        }
+
+        // ADD FIRST, then destroy: if the pack is full move_item_to_inv fails and the
+        // floor original is left untouched (clean abort, no loss, no duplicate). Only once
+        // the copy is safely in the pack do we remove the physical original.
+        item_def gift = env.item[link];
+        gift.pos  = you.pos();
+        gift.link = NON_ITEM;
+        gift.flags |= (ISFLAG_NOTED_ID | ISFLAG_NOTED_GET | ISFLAG_SEEN);
+        identify_item(gift);
+        if (!move_item_to_inv(gift, true))
+            return -1;                              // pack full -> abort, world unchanged
+        destroy_item(link, false);                  // unlink from grid + clear; no unrand side-effect
+        StashTrack.update_stash(where.pos);         // tracker no longer lists it here
+    } // excursion dtor (if cross) saves the remote level minus the item + returns us home
+
     for (int i = 0; i < ENDOFPACK; ++i)
         if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], known))
             return i;
@@ -2980,14 +3009,14 @@ static command_type _policy_equip_armor()
                 if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], best->it)
                     && get_armour_slot(you.inv[i]) == best->slot && can_equip_item(you.inv[i]))
                 { idx = i; break; }
-            const bool summoned = (idx < 0);
+            const bool materialized = (idx < 0);
             if (idx < 0)
-                idx = _ap_summon_item(best->it);                 // HACK: teleport into pack
+                idx = _ap_take_item(best->it, best->where);      // HACK: true-move into pack
             if (idx >= 0 && try_equip_item(you.inv[idx]))
             {
                 _ap_why(make_stringf("equip projected-best %s (+%.2f survival; %s)",
                             equip_slot_name(best->slot, true), best->gain,
-                            summoned ? "summoned" : "from pack"));
+                            materialized ? "true-moved" : "from pack"));
                 s_armor_table = _render_armor_table();           // refresh -> no stale re-summon
                 return CMD_NEXT_CMD;
             }
