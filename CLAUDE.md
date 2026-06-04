@@ -69,6 +69,8 @@ keys (in-game):
 - **Ctrl-T** — snapshot the exact situation to `util/ap_tests/.snapshots/snap_<place>_t<turn>/` (immutable)
 
 Replay a snapshot by hand: `util/ap_tests/play_snapshot.sh [name]` (default: newest).
+Set `CRAWL_AP_RUNLOG=<path>` (hand-driven or `-autopilot`) to also get a narrative per-turn
+run-log (`<turn> [SYSTEM] text`; see Env knobs).
 `Ctrl-A` toggles full autopilot. The dump reflects the decision AS COMPUTED — pre-execution for
 plain commands, post-hoc for the `CMD_NEXT_CMD` act-then-return policies (quaff/berserk/travel);
 snapshot-before-step on a suspicious turn to make those replayable.
@@ -147,7 +149,10 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
 - **Debug/run:** `CRAWL_AP_DEBUG_DIR` (dump dir, default `../../util/ap_tests/.debug/`),
   `CRAWL_AP_SNAP_DIR` (snapshots), `CRAWL_AUTOPILOT_DELAY=<ms>` (pace), `CRAWL_AUTOPILOT_FAST=1`
   (no rendering), `CRAWL_AUTOPILOT_TELEMETRY=<path>` (JSONL telemetry; keep ON consistently — not
-  RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog).
+  RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog),
+  `CRAWL_AP_RUNLOG=<path>` (human-readable per-turn event log: `<turn> [SYSTEM] text`;
+  systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL + a death dump of
+  DEATH/INVENTORY/WORN/TABLES; off when unset).
 - **Benefit projection (shared):** `AP_W_SURVIVE` / `AP_W_KILL` / `AP_W_RESIST` (unified score weights,
   default 1 / 20 / 0.5; old `AP_SKW_SURVIVE`/`AP_SKW_KILL`/`AP_ARM_RESIST` honoured as aliases),
   `AP_ARM_RECONSIDER_TURNS` (200; recompute cadence for ALL domains), `AP_SKILL_PROJECT_XP` (override the
