@@ -105,7 +105,10 @@ incapacitated foe) → **`hunt_unique`** (pursue a kiting hostile unique — e.g
 even out of LOS so it gets KILLED not abandoned; never leaves the level while it's alive; ~400-turn
 budget) → `equip_gear` (jewel swaps compare a pack ring's add-value vs a worn ring's **removal**-value —
 no A↔B ping-pong) → `shop`/`god`/`rest` → **`read_id`**
-(when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit) → **`stair_first`**
+(when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit) → **`stair_nibble`**
+(on a fresh multi-entrance level, work EVERY parent down-stair entrance — shout + radius-25 clear +
+ascend — before full-clearing; navigation only, combat policies pre-empt; per-level turn budget abandons
+cleanly, never suicides) → **`stair_first`**
 (chart each reachable downstair before full-explore) → **`explore`** → `descend`.
 
 - **Harmless filter (`_ap_harmless`):** every hostile scan skips firewood **and butterflies**
@@ -202,7 +205,7 @@ no A↔B ping-pong) → `shop`/`god`/`rest` → **`read_id`**
 - **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. the unified benefit-projection
   table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
-  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_RUNE_RUSH`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`.
+  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_RUNE_RUSH`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`, `AP_NO_NIBBLE`.
 - **2026-06 fix toggles (all default-ON; set to DISABLE):** `AP_NO_WAIT_APPROACH` (combat wait-for-
   melee-to-close), `AP_NO_LOS_BREAK` (break-LOS vs ranged/caster), `AP_NO_HEAL_GATE` (require a hostile
   before quaffing heal/curing), `AP_NO_BUFF_GATE` (Might/Haste only on real threat), `AP_NO_ACTIVE_ESCAPE`
@@ -212,5 +215,8 @@ no A↔B ping-pong) → `shop`/`god`/`rest` → **`read_id`**
   fighting a unique — the Jeremiah kill tactic). The butterfly/harmless filter, the ram-through, the
   jewel removal-value comparison, the Might reserve, and the never-blind-read-a-cloud/menu-scroll guard
   are always on (strictly correct).
+- **Stair-nibble:** `AP_NO_NIBBLE` (disable the per-entrance routine), `AP_NIBBLE_R` (radius
+  around each arrival stair, default 25), `AP_NIBBLE_BUDGET` (per-level turn backstop before
+  abandoning the routine, default 600).
 - **Diagnostics (→ telemetry):** `AP_SPIN_DIAG`, `AP_COMBAT_DIAG`, `AP_DESCEND_DIAG`, `AP_MAPDUMP`,
   `AP_ALTARDUMP`, `CRAWL_AP_NOMODEL` (verify the fight model is RNG-free), `CRAWL_AUTOPILOT_LOG`.
