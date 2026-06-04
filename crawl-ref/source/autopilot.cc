@@ -1650,16 +1650,11 @@ static command_type _step_toward(const coord_def &target)
                                     // _nearest_down_avoiding probed the stair we stood on)
     if (grid_distance(you.pos(), target) <= 1)
     {
+        // Adjacent: step straight there. Diagonal moves between two wall corners are
+        // LEGAL in DCSS (no orthogonal-blocking rule for the player), so there is no
+        // "squeeze" to guard against -- trust the engine's own move legality.
         const coord_def d = target - you.pos();
-        // A diagonal step between two solid cells is an illegal "squeeze": the
-        // engine silently refuses it (no turn elapses), which used to busy-loop
-        // the autopilot forever. If the direct step would squeeze, fall through
-        // to the pathfinder, which only returns legal moves.
-        const bool squeeze = d.x != 0 && d.y != 0
-            && cell_is_solid(you.pos() + coord_def(d.x, 0))
-            && cell_is_solid(you.pos() + coord_def(0, d.y));
-        if (!squeeze)
-            return direction_to_command(d.x, d.y);
+        return direction_to_command(d.x, d.y);
     }
 
     const double t0 = _cpu();
@@ -3631,67 +3626,6 @@ static coord_def _explore_target()
     return whereto;
 }
 
-// Step toward the nearest UNSEEN tile when the engine's autoexplore (RMODE_EXPLORE)
-// has given up but reachable frontier remains. The engine uses strict traversability
-// (it shies away from shallow-water cost, traps, and exclusions), so on a fragmented
-// level it can declare "explored" while a large reachable area -- and its down-stairs
-// -- sit unvisited (seed 30 on Lair:2: explored 444 tiles, knew 0 of 2 walk-reachable
-// down-stairs; a permissive flood from its position found 85 unseen frontier tiles).
-// This flood is permissive: traverse any tile not KNOWN-solid/deep-water/lava (shallow
-// water, traps, doors OK -- all safe for a MiFi to cross once), and return one step
-// toward the nearest unseen tile. Used only as an explore fallback, when safe.
-static command_type _frontier_step()
-{
-    auto open = [](const coord_def &p) -> bool {
-        if (!env.map_knowledge(p).known())
-            return true;                   // unseen: traverse to reveal it
-        const dungeon_feature_type ft = env.map_knowledge(p).feat();
-        return !(feat_is_solid(ft) || ft == DNGN_DEEP_WATER || ft == DNGN_LAVA);
-    };
-    set<coord_def> seen;
-    vector<coord_def> q, first;
-    seen.insert(you.pos());
-    // Seed with you.pos()'s LEGAL neighbours (validate the squeeze only for the move
-    // we will actually issue); flood permissively from there.
-    for (adjacent_iterator ai(you.pos()); ai; ++ai)
-    {
-        const coord_def n = *ai;
-        if (seen.count(n) || !in_bounds(n) || !open(n))
-            continue;
-        const coord_def d = n - you.pos();
-        if (d.x != 0 && d.y != 0
-            && cell_is_solid(you.pos() + coord_def(d.x, 0))
-            && cell_is_solid(you.pos() + coord_def(0, d.y)))
-        {
-            continue;                      // illegal diagonal squeeze for our move
-        }
-        if (!env.map_knowledge(n).known())
-            return direction_to_command(d.x, d.y);   // adjacent frontier: step in
-        seen.insert(n);
-        q.push_back(n);
-        first.push_back(n);
-    }
-    for (size_t qi = 0; qi < q.size(); ++qi)
-    {
-        const coord_def c = q[qi];
-        for (adjacent_iterator ai(c); ai; ++ai)
-        {
-            const coord_def n = *ai;
-            if (seen.count(n) || !in_bounds(n) || !open(n))
-                continue;
-            if (!env.map_knowledge(n).known())
-            {
-                const coord_def d = first[qi] - you.pos();
-                return direction_to_command(d.x, d.y);   // head toward nearest unseen
-            }
-            seen.insert(n);
-            q.push_back(n);
-            first.push_back(first[qi]);
-        }
-    }
-    return CMD_NO_CMD;
-}
-
 // EXPLORE via the engine's OWN autoexplore (CMD_EXPLORE) and nothing else (USER RULE):
 // it is greedy (visits + grabs item piles before finishing), routes natively, and is
 // the same thing a human triggers with `o`. We FULLY explore before descending --
@@ -3888,14 +3822,8 @@ static command_type _policy_stair_sweep()
 
         // At the anchor: explore the nearest frontier within R of it.
         const coord_def target = _explore_target();
-        if (target.origin())               // engine sees nothing unexplored
+        if (target.origin())               // engine sees nothing unexplored -> done
         {
-            // Don't trust that yet on a water-fragmented level: the permissive flood
-            // (used by _policy_explore) reaches unseen tiles the engine's strict
-            // autoexplore gives up on. Only declare the sweep finished when BOTH agree.
-            const command_type fs = _frontier_step();
-            if (fs != CMD_NO_CMD)
-                return fs;
             finished = true;
             return CMD_NO_CMD;
         }
@@ -4025,9 +3953,15 @@ static coord_def _nearest_down_avoiding()
     // block descent when a farther reachable one exists -- seed 6 cleared D:4 but its
     // closest down-stair was unreachable, so descend kept failing and it oscillated
     // D:3<->D:4 forever). Within reachable, prefer one we have NOT fled a pack through.
-    // Reachability (_step_toward = a pathfind) is the dominant filter; the unreachable
-    // tallies are only a last-resort fallback so the contract (return a known down if
-    // any exists) is preserved.
+    // Reachability is the dominant filter; the unreachable tallies are only a last-resort
+    // fallback so the contract (return a known down if any exists) is preserved. Use ONE
+    // engine flood: fill_travel_point_distance populates the travel_point_distance grid
+    // relative to us, so a stair is reachable iff its cell has a positive distance (our own
+    // square reads 0). This replaces an O(stairs) loop of per-stair pathfinds.
+    fill_travel_point_distance(you.pos());
+    auto reachable = [](const coord_def &p) {
+        return p == you.pos() || travel_point_distance[p.x][p.y] > 0;
+    };
     coord_def reach, reach_avoid, any, any_avoid;
     int rd = INT_MAX, rad = INT_MAX, ad = INT_MAX, aad = INT_MAX;
     for (rectangle_iterator ri(1); ri; ++ri)
@@ -4041,7 +3975,7 @@ static coord_def _nearest_down_avoiding()
         const bool avoid = s_avoid_down.count(level_pos(cur, *ri)) > 0;
         if (avoid) { if (d < aad) { aad = d; any_avoid = *ri; } }
         else       { if (d < ad)  { ad  = d; any       = *ri; } }
-        if (_step_toward(*ri) == CMD_NO_CMD)
+        if (!reachable(*ri))
             continue;                       // known but not pathable -> skip
         if (avoid) { if (d < rad) { rad = d; reach_avoid = *ri; } }
         else       { if (d < rd)  { rd  = d; reach       = *ri; } }
