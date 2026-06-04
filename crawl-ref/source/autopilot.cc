@@ -3016,41 +3016,45 @@ static command_type _frontier_step()
     return CMD_NO_CMD;
 }
 
+// EXPLORE via the engine's OWN autoexplore (CMD_EXPLORE) and nothing else (USER RULE):
+// it is greedy (visits + grabs item piles before finishing), routes natively, and is
+// the same thing a human triggers with `o`. We FULLY explore before descending --
+// descend is gated on the level being CLEARED, and we mark CLEARED only when the engine
+// itself reports "Done exploring." (i.e. autoexplore has nothing left).
+//
+// Detecting that: a CMD_EXPLORE with no remaining target prints "Done exploring."/"Partly
+// explored" and STOPS WITHOUT ELAPSING A GAME TURN (travel.cc). So we issue CMD_EXPLORE
+// and watch the turn counter: if the one we issued last decision advanced no turn, the
+// engine just declared done -> the level is cleared. (We must let CMD_EXPLORE actually
+// RUN rather than pre-checking a target -- a tile-only "done" check declares the level
+// clear while greedy autoexplore would still collect items, which descended too early.)
 static command_type _policy_explore()
 {
-    const coord_def target = _explore_target();
-    if (!target.origin())
+    const level_id here = level_id::current();
+    if (s_cleared_levels.count(here))
+        return CMD_NO_CMD;                 // already fully explored -> descend/etc.
+    // Autoexplore refuses to run with a hostile in view; the higher policies (combat,
+    // peel, ...) own that case. Only drive it when safe.
+    if (_nearest_hostile())
+        return CMD_NO_CMD;
+
+    static level_id s_expl_level;
+    static int s_expl_issue_turn = -1;
+    if (here != s_expl_level) { s_expl_level = here; s_expl_issue_turn = -1; }
+
+    if (s_expl_issue_turn == you.num_turns)
     {
-        const command_type c = _travel_to(target);
-        if (c != CMD_NO_CMD)
-            return c;
-        // The engine picked a frontier tile but travel won't route to it (it shies
-        // from the shallow-water / trap path that leads there) -- fall through to the
-        // permissive frontier push rather than stalling.
+        // The CMD_EXPLORE we issued last decision advanced no game turn => autoexplore
+        // reported "Done exploring." => the level is CLEARED. Record it once (the test
+        // PASS signal + the descend gate).
+        s_cleared_levels.insert(here);
+        if (FILE *f = _telem_file())
+            fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s}\n",
+                    you.num_turns, _json_str(here.describe()).c_str());
+        return CMD_NO_CMD;
     }
-    // Either the engine gave up, or its target is unreachable via safe travel. Push
-    // toward the nearest unseen tile ourselves, but only when safe so crossing a
-    // trap/shallow tile is survivable.
-    // Explore/clear is normally gated on "no hostile in view", but a STANDOFF (only
-    // unreachable foes left -- they can't be fought and can't reach us) must not block
-    // finishing the level: push the frontier and mark CLEARED past them.
-    if (!_nearest_hostile() || s_standoff)
-    {
-        const command_type fs = _frontier_step();
-        if (fs != CMD_NO_CMD)
-            return fs;
-        // Nothing unseen reachable: the level is CLEARED (explored, nothing reachable in
-        // view). Record it (safe to peel/ascend onto) + emit the test PASS signal once.
-        const level_id cl = level_id::current();
-        if (!s_cleared_levels.count(cl))
-        {
-            s_cleared_levels.insert(cl);
-            if (FILE *f = _telem_file())
-                fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s}\n",
-                        you.num_turns, _json_str(cl.describe()).c_str());
-        }
-    }
-    return CMD_NO_CMD;
+    s_expl_issue_turn = you.num_turns;
+    return CMD_EXPLORE;
 }
 
 // Any stair / branch transition -- an escape anchor for the stair-radius sweep.
@@ -3075,8 +3079,10 @@ static bool _is_any_stair(dungeon_feature_type f)
 // (AP_SWEEP_R, default 12) segments the level instead of the old 35 (a no-op).
 static command_type _policy_stair_sweep()
 {
-    if (getenv("AP_NOSWEEP"))
-        return CMD_NO_CMD;                  // A/B: disable the sweep entirely
+    // OFF by default (USER RULE: explore ONLY via the engine's CMD_EXPLORE). Opt in
+    // with AP_SWEEP to A/B the old stair-anchored radius exploration.
+    if (!getenv("AP_SWEEP"))
+        return CMD_NO_CMD;
     static const int R = []{
         const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 12;
         return v > 0 ? v : 12;
