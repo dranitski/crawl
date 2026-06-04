@@ -1178,7 +1178,7 @@ struct arm_cand
 {
     item_def  it;         // projection/display copy (unid -> sanitised to +0, no ego)
     item_def  real;       // the real known item (what we summon)
-    level_id  lev;        // where it sits (current level for inventory)
+    level_pos where;      // where it sits (our position for inventory)
     bool      in_inv = false;
     bool      ided = true; // false => seen on a floor, enchant/ego unknown (info only)
     arm_proj  proj;
@@ -1190,12 +1190,15 @@ struct arm_winner
 {
     equipment_slot slot;
     item_def       it;
+    level_pos      where;
     double         gain = 0;
 };
 static vector<arm_winner> s_arm_winners;
 
 // A known gear item, from inventory or the whole-dungeon stash search.
-struct known_item { item_def it; level_id lev; bool in_inv; };
+// `where` is the physical location (level + coord) so the true-move can fetch it;
+// for inventory items `where` is just our position (never materialised).
+struct known_item { item_def it; level_pos where; bool in_inv; };
 
 // Everything ever seen + inventory: the SAME query the Ctrl-F ".." search uses
 // (StashTrack.get_matching_stashes over all levels), which is robust where
@@ -1204,14 +1207,14 @@ static void _all_known_items(vector<known_item> &out)
 {
     for (int i = 0; i < ENDOFPACK; ++i)
         if (you.inv[i].defined())
-            out.push_back({ you.inv[i], level_id::current(), true });
+            out.push_back({ you.inv[i], level_pos(level_id::current(), you.pos()), true });
 
     text_pattern matchall(".", true);                 // matches every (non-empty) name
     vector<stash_search_result> res;
     StashTrack.get_matching_stashes(matchall, res);    // all levels, "everything seen"
     for (const stash_search_result &r : res)
         if (r.item.defined() && !r.shop)               // skip shop stock + features
-            out.push_back({ r.item, r.pos.id, false });
+            out.push_back({ r.item, r.pos, false });   // r.pos = level_pos (level + coord)
 }
 
 // Gather + DEDUP candidate pieces for a slot from the pre-fetched known set. Includes
@@ -1224,7 +1227,7 @@ static vector<arm_cand> _collect_slot_candidates(equipment_slot slot,
                                                  const vector<known_item> &known)
 {
     vector<arm_cand> cands;
-    auto consider = [&](const item_def &it, level_id lev, bool inv)
+    auto consider = [&](const item_def &it, level_pos where, bool inv)
     {
         if (it.base_type != OBJ_ARMOUR || item_is_equipped(it))
             return;
@@ -1248,16 +1251,16 @@ static vector<arm_cand> _collect_slot_candidates(equipment_slot slot,
                 const bool replace = (ided && !c.ided)            // identified beats unid
                     || (ided == c.ided && disp.plus > c.it.plus); // else higher enchant
                 if (replace)
-                { c.it = disp; c.real = it; c.lev = lev; c.in_inv = inv; c.ided = ided; }
+                { c.it = disp; c.real = it; c.where = where; c.in_inv = inv; c.ided = ided; }
                 return;                                // merged into the slot key
             }
         }
         arm_cand nc;
-        nc.it = disp; nc.real = it; nc.lev = lev; nc.in_inv = inv; nc.ided = ided;
+        nc.it = disp; nc.real = it; nc.where = where; nc.in_inv = inv; nc.ided = ided;
         cands.push_back(nc);
     };
     for (const known_item &k : known)
-        consider(k.it, k.lev, k.in_inv);
+        consider(k.it, k.where, k.in_inv);
     return cands;
 }
 
@@ -1328,7 +1331,7 @@ static string _render_armor_table()
         for (size_t i = 0; i < cands.size(); ++i)
         {
             const arm_cand &c = cands[i];
-            const string loc = c.in_inv ? "pack" : c.lev.describe();
+            const string loc = c.in_inv ? "pack" : c.where.id.describe();
             if (!c.ided)
             {
                 body += make_stringf(
@@ -1352,7 +1355,8 @@ static string _render_armor_table()
         if (best_i >= 0)
         {
             arm_winner aw;
-            aw.slot = slot; aw.it = cands[best_i].real; aw.gain = cands[best_i].proj.score;
+            aw.slot = slot; aw.it = cands[best_i].real; aw.where = cands[best_i].where;
+            aw.gain = cands[best_i].proj.score;
             s_arm_winners.push_back(aw);
         }
     }
