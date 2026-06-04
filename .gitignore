@@ -14,3 +14,7 @@ games.d/
 tools/morgues/0-34-winning-morgues.txt
 morgue-*.txt
 tools/morgues/morgues/
+
+# editor swap files
+*.swp
+*.swo
