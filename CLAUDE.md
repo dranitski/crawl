@@ -85,6 +85,21 @@ prebuild DBs once with `./crawl --builddb`.
 `-autopilot` drives it; **Ctrl-A** toggles. `CRAWL_AUTOPILOT_DELAY=<ms>` paces actions.
 Headless fast mode: `CRAWL_AUTOPILOT_FAST=1` (no rendering; for tests/speed).
 
+## Debug harness — tune the bot BY HAND, turn-by-turn (spec: docs/superpowers/specs/2026-06-04-…)
+Run WITHOUT `-autopilot` (you drive); keys (in `_keycode_to_command`, override their defaults):
+**Ctrl-V** step one autopilot decision + auto-dump why/vars · **Ctrl-D** dump on demand (no turn) ·
+**Ctrl-T** snapshot game+autopilot state aside. Dump → `CRAWL_AP_DEBUG_DIR` (default
+`../../util/ap_tests/.debug/`, relative to the `crawl-ref/source` run dir): `latest.txt` (atomic;
+view with `watch -n0.2 cat util/ap_tests/.debug/latest.txt`) + `decisions.jsonl`. Snapshots →
+`CRAWL_AP_SNAP_DIR` (default `.snapshots/`, never overwritten); replay a throwaway copy by hand with
+`util/ap_tests/play_snapshot.sh [name]`. Per-policy reasons via `_ap_why(...)` (combat target +
+descend stair instrumented; others show pol name — add more on demand). **Post-move model:** the
+dump reflects the decision AS COMPUTED — pre-execution for plain commands, post-hoc for the
+`CMD_NEXT_CMD` act-then-return policies (quaff/berserk/teleport/travel); snapshot-before-step on a
+suspicious turn to make those replayable. (KNOWN, unfixed by request: stepping re-enters the full
+`_decide` incl. the watchdog/turn-cap — sitting ~4000 turns on one level then stepping can suicide;
+and first Ctrl-V runs the one-shot `configured` block that disables the human's confirm prompts.)
+
 ## Test suite — `util/ap_tests/`
 - `cases.json` — the committed case list: `[{"seed","place","outcome", optional "wontpass":"reason"}]`.
   `wontpass` cases are excluded from the pass-rate denominator (still kept + reported).
