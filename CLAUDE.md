@@ -68,7 +68,7 @@ watch -n0.2 cat util/ap_tests/.debug/latest.txt
 keys (in-game):
 - **Ctrl-V** — step the autopilot one decision; auto-dumps policy + why + threat + nav-memory to `latest.txt`
 - **Ctrl-D** — **force-recompute every projection** (`autopilot_recompute_projections(true)`) then re-dump, without taking a turn (so the tables reflect NOW, not the last cached recompute)
-- **Ctrl-T** — snapshot the exact situation to `util/ap_tests/.snapshots/snap_<place>_t<turn>/` (immutable)
+- **Ctrl-T** — snapshot the exact situation to `util/ap_tests/.snapshots/seed<seed>_<place>_t<turn>/` (immutable)
 
 Replay a snapshot by hand: `util/ap_tests/play_snapshot.sh [name]` (default: newest).
 Set `CRAWL_AP_RUNLOG=<path>` (hand-driven or `-autopilot`) to also get a narrative per-turn
@@ -130,11 +130,13 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
     header, then one aligned, headered block per domain. The **currently-worn/wielded piece(s) are listed
     as `[worn]` rows** (added in `_enumerate_domain`, excluded from winner selection) — NOT named in the
     title — so the baseline is a row alongside the alternatives. The acted winner is marked `<- would train`
-    / `would wear` / `would wield`. **Jewel tables** show `AC EV dieR score`: protection/evasion rings get
-    a real analytic **survival** projection (their flat AC/EV applied → dieR, shown without→with the ring),
-    so str/protection/evasion compare on survival; other rings show `-` (no AC/EV) and rank by the
-    `_jewellery_score` heuristic. The jewel `would wear` mark is gated on `_jewel_actionable` (slot free or
-    out-scores the weakest worn jewel) so a ring behind a full higher-scoring slot is never falsely marked.
+    / `would wear` / `would wield`. **Jewel tables** show `AC EV dieR killR score`, each col the ring's
+    marginal effect WITHOUT→WITH it (worn rows show what they currently buy): protection/evasion → real
+    **dieR** (analytic AC/EV via `_archetype_incoming_dpr_def`); strength/dexterity/slaying → real **killR**
+    (DPR recomputed with the stat/slaying delta via `_our_dpr_vs_adj` — note str affects DPR not HP, so it
+    moves killR, NOT dieR); other rings show `-` and rank by `_jewellery_score` (still the ranking score).
+    The jewel `would wear` mark is gated on `_jewel_actionable` (slot free or out-scores the weakest worn
+    jewel) so a ring behind a full higher-scoring slot is never falsely marked.
     Recomputed + CACHED per domain on a real trigger (gear-signature flip / branch change /
     `AP_ARM_RECONSIDER_TURNS`) and after each act; **Ctrl-D force-recomputes** all of it.
 - **GAME-LOGIC HACK — true-move materialize (`_ap_take_item`):** the gear system deliberately VIOLATES

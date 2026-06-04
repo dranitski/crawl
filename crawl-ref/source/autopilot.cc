@@ -717,6 +717,35 @@ static double _our_dpr_vs(int ac, int ev)
     return swings * hit * _post_ac(_our_perhit_damage(), ac);
 }
 
+// Per-hit damage with HYPOTHETICAL stat/slaying deltas -- mirrors _our_perhit_damage
+// EXACTLY (fight.cc stat_modify_damage / apply_weapon_skill / apply_fighting_skill), but
+// with the attack attribute (str for str-weapons, dex for dex-weapons) and slaying shifted,
+// so a ring of strength/dexterity/slaying can be projected onto our offense WITHOUT being
+// equipped (its stat effect is otherwise baked in at equip time). RNG-free.
+static double _perhit_damage_adj(int dstr, int ddex, int dslay)
+{
+    const item_def *w = you.weapon();
+    const skill_type sk = w ? item_attack_skill(*w) : SK_UNARMED_COMBAT;
+    const int base = w ? property(*w, PWPN_DAMAGE) : 3;
+    const bool use_str = weapon_uses_strength(sk);
+    const int attr = (use_str ? you.strength() : you.dex()) + (use_str ? dstr : ddex);
+    int s = base * 100;
+    s = (int)(s * max(1.0, 75 + 2.5 * attr)); s /= 100;     // stat_modify_damage, adjusted attr
+    if (w) s = apply_weapon_skill(s, sk, false);
+    s = apply_fighting_skill(s, false, false);
+    double dmg = s / 100.0;
+    if (w && w->base_type == OBJ_WEAPONS) dmg += w->plus;
+    dmg += you.slaying(false, false) + dslay;               // slaying also adds flat damage
+    return max(0.0, dmg);
+}
+// As _our_dpr_vs, with stat/slaying deltas (slaying also raises the to-hit pool).
+static double _our_dpr_vs_adj(int ac, int ev, int dstr, int ddex, int dslay)
+{
+    const double swings = 10.0 / max(0.1, you.melee_attack_delay().expected());
+    const double hit = _hit_chance_pool_vs_ev(_our_to_hit_pool() + dslay, ev);
+    return swings * hit * _post_ac(_perhit_damage_adj(dstr, ddex, dslay), ac);
+}
+
 // CURATED depth -> representative NON-UNIQUE MELEE archetype (the yardstick we score
 // defensive skills against; melee-only is principled -- AC/EV/SH don't help vs the
 // AC/EV-ignoring caster output). Tunable here.
@@ -1432,29 +1461,42 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
         // the table can show their real SURVIVAL value (dieR) alongside str/other rings
         // (which correctly show no dieR change). Marginal model: this ring's AC/EV added on
         // top of current defences (worn rows skipped -- already included in cur).
-        c.cur  = _read_stats(a);   // live defences (with everything currently worn)
+        c.cur  = _read_stats(a);   // live state (with everything currently worn)
         c.proj = c.cur;
         if (c.real.is_identified())
         {
-            int dac = 0, dev = 0;
-            if (c.real.sub_type == RING_PROTECTION) dac = c.real.plus;
-            else if (c.real.sub_type == RING_EVASION) dev = c.real.plus;
-            if (dac || dev)
+            int dac=0, dev=0, dstr=0, ddex=0, dslay=0;
+            switch (c.real.sub_type)
             {
-                // dieR column = this ring's marginal survival contribution, defences
-                // WITHOUT it -> WITH it. Candidate (not worn): without=live, with=live+ring.
-                // Worn: without=live-ring, with=live (so a worn protection/evasion ring shows
-                // the survival it is currently buying). Lets str/protection/evasion compare.
-                int wo_ac, wo_ev, wi_ac, wi_ev;
-                if (c.worn) { wi_ac=c.cur.ac; wi_ev=c.cur.ev; wo_ac=c.cur.ac-dac; wo_ev=c.cur.ev-dev; }
-                else        { wo_ac=c.cur.ac; wo_ev=c.cur.ev; wi_ac=c.cur.ac+dac; wi_ev=c.cur.ev+dev; }
+            case RING_PROTECTION: dac   = c.real.plus; break;   // +AC  -> dieR (survival)
+            case RING_EVASION:    dev   = c.real.plus; break;   // +EV  -> dieR (survival)
+            case RING_STRENGTH:   dstr  = c.real.plus; break;   // +Str -> DPR  -> killR (offense)
+            case RING_DEXTERITY:  ddex  = c.real.plus; break;   // +Dex -> DPR (dex-weapons) -> killR
+            case RING_SLAYING:    dslay = c.real.plus; break;   // +dam & +to-hit -> killR
+            default: break;                                     // str does NOT change HP -> dieR
+            }
+            if (dac || dev || dstr || ddex || dslay)
+            {
+                // Columns = this ring's marginal effect, WITHOUT it -> WITH it. Candidate
+                // (live excludes it): without=live, with=live+ring. Worn (live includes it):
+                // without=live-ring, with=live -- so a worn ring's row shows what it is
+                // currently buying. mWo/mWi are the multipliers that reach each scenario.
+                const int mWo = c.worn ? -1 : 0;
+                const int mWi = c.worn ?  0 : 1;
                 const int sh = player_shield_class(1, false);
-                const double inc_wo = _archetype_incoming_dpr_def(a, wo_ac, wo_ev*100, sh);
-                const double inc_wi = _archetype_incoming_dpr_def(a, wi_ac, wi_ev*100, sh);
-                c.cur.ac = wo_ac;  c.cur.ev = wo_ev;
-                c.proj.ac = wi_ac; c.proj.ev = wi_ev;
-                c.cur.dieR  = inc_wo > 0.01 ? c.cur.hp  / inc_wo : 999.0;
-                c.proj.dieR = inc_wi > 0.01 ? c.proj.hp / inc_wi : 999.0;
+                // survival: AC/EV -> dieR
+                const int ac_wo=c.cur.ac+mWo*dac, ev_wo=c.cur.ev+mWo*dev;
+                const int ac_wi=c.cur.ac+mWi*dac, ev_wi=c.cur.ev+mWi*dev;
+                const double inc_wo=_archetype_incoming_dpr_def(a, ac_wo, ev_wo*100, sh);
+                const double inc_wi=_archetype_incoming_dpr_def(a, ac_wi, ev_wi*100, sh);
+                c.cur.ac=ac_wo; c.cur.ev=ev_wo; c.proj.ac=ac_wi; c.proj.ev=ev_wi;
+                c.cur.dieR  = inc_wo>0.01 ? c.cur.hp /inc_wo : 999.0;
+                c.proj.dieR = inc_wi>0.01 ? c.proj.hp/inc_wi : 999.0;
+                // offense: Str/Dex/slaying -> DPR -> killR
+                const double od_wo=_our_dpr_vs_adj(a.ac, a.ev, mWo*dstr, mWo*ddex, mWo*dslay);
+                const double od_wi=_our_dpr_vs_adj(a.ac, a.ev, mWi*dstr, mWi*ddex, mWi*dslay);
+                c.cur.killR  = od_wo>0.01 ? a.hp/od_wo : 999.0;
+                c.proj.killR = od_wi>0.01 ? a.hp/od_wi : 999.0;
             }
         }
         c.heur = _jewellery_score(c.real);
@@ -1529,8 +1571,8 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
 
     if (dom.kind == PK_JEWEL)
     {
-        body += make_stringf("  %-26s %-10s %-8s %-8s %-12s %8s\n",
-                    "option", "loc", "AC", "EV", "dieR", "score");
+        body += make_stringf("  %-26s %-10s %-8s %-8s %-12s %-12s %8s\n",
+                    "option", "loc", "AC", "EV", "dieR", "killR", "score");
         // Winner = highest-scoring non-worn IDED candidate that is ACTUALLY wearable (slot
         // free or it out-scores the weakest worn jewel). Without the actionability gate a
         // ring behind a full, higher-scoring slot (e.g. +6 ring of strength behind worn
@@ -1548,10 +1590,11 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
                                 c.disp.name(DESC_PLAIN).c_str(), loc.c_str()); continue; }
             const char *mark = c.worn ? "  [worn]"
                              : ((int) i==wi ? "  <- would wear" : "");
-            body += make_stringf("  %-26s %-10s %-8s %-8s %-12s %8.0f%s\n",
+            body += make_stringf("  %-26s %-10s %-8s %-8s %-12s %-12s %8.0f%s\n",
                         c.real.name(DESC_PLAIN).c_str(), loc.c_str(),
                         fI(c.cur.ac,c.proj.ac).c_str(), fI(c.cur.ev,c.proj.ev).c_str(),
-                        fL(c.cur.dieR,c.proj.dieR).c_str(), c.score, mark);
+                        fL(c.cur.dieR,c.proj.dieR).c_str(), fL(c.cur.killR,c.proj.killR).c_str(),
+                        c.score, mark);
         }
         if (wi>=0){ have_winner=true; winner.kind=PK_JEWEL; winner.slot=dom.slot;
                     winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=cands[wi].score; }
@@ -5743,10 +5786,12 @@ void autopilot_snapshot()
 
     const char *snap_env = getenv("CRAWL_AP_SNAP_DIR");
     const string base = snap_env ? snap_env : "../../util/ap_tests/.snapshots";
-    // A readable, NEVER-overwritten label: snap_<place>_t<turn>[_N].
+    // A readable, NEVER-overwritten label: seed<seed>_<place>_t<turn>[_N] (seed FIRST so
+    // snapshots group by seed: seed-depth-turn).
     string place = level_id::current().describe();  // e.g. "D:4"
     for (char &c : place) if (c == ':' || c == ' ') c = '-';
-    string label = make_stringf("snap_%s_t%d", place.c_str(), you.num_turns);
+    string label = make_stringf("seed%llu_%s_t%d",
+                       (unsigned long long) crawl_state.seed, place.c_str(), you.num_turns);
     string snapdir = base + "/" + label;
     for (int n = 2; dir_exists(snapdir); ++n)        // collision -> suffix, never clobber
         snapdir = base + "/" + label + make_stringf("_%d", n);

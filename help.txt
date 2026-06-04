@@ -20,4 +20,4 @@ ls -t util/ap_tests/.snapshots/
 util/ap_tests/play_snapshot.sh
 
 # restore + replay a specific snapshot
-util/ap_tests/play_snapshot.sh snap_D-4_t2183
+util/ap_tests/play_snapshot.sh seed1_D-4_t2183
