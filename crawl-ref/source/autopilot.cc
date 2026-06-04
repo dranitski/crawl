@@ -63,7 +63,6 @@
 #include "message.h"
 #include "monster.h"
 #include "options.h"
-#include "pattern.h"      // text_pattern (locate a known armour pile for fetch)
 #include "player.h"
 #include "potion-type.h"
 #include "religion.h"
@@ -1176,51 +1175,63 @@ static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
 // One armour candidate for a slot.
 struct arm_cand
 {
-    item_def  it;
+    item_def  it;         // projection/display copy (unid -> sanitised to +0, no ego)
+    item_def  real;       // the real known item (what we summon)
     level_id  lev;        // where it sits (current level for inventory)
     bool      in_inv = false;
+    bool      ided = true; // false => seen on a floor, enchant/ego unknown (info only)
     arm_proj  proj;
 };
 
-// A per-slot winner the fetch policy acts on.
+// A per-slot winner the equip policy acts on (summoned on demand -- see
+// _policy_equip_armor). Always an IDENTIFIED piece.
 struct arm_winner
 {
     equipment_slot slot;
     item_def       it;
-    level_pos      where;     // floor location to travel to (invalid if in_inv)
-    bool           in_inv = false;
     double         gain = 0;
 };
 static vector<arm_winner> s_arm_winners;
 
-// Gather + DEDUP the known candidate pieces for a slot. Identified, equippable, not
-// the currently-worn item. Dedup: artefacts kept individually; otherwise one per
-// (sub_type, ego), keeping the highest enchant. Sources: inventory + every stash
-// item (shops excluded).
+// Gather + DEDUP candidate pieces for a slot. Includes UN-identified floor pieces
+// (scored by base type at +0/no-ego, INFO ONLY -- never auto-summoned, since their real
+// stats are hidden and they'd perpetually re-win) so the table shows everything ever
+// seen; identified pieces are the actionable candidates. Dedup: artefacts each; else one
+// per (sub_type, ego) keeping highest enchant; an identified piece supersedes an
+// unidentified one of the same sub_type. Sources: inventory + every stash item (shops out).
 static vector<arm_cand> _collect_slot_candidates(equipment_slot slot)
 {
     vector<arm_cand> cands;
     auto consider = [&](const item_def &it, level_id lev, bool inv)
     {
-        if (it.base_type != OBJ_ARMOUR || !it.is_identified())
+        if (it.base_type != OBJ_ARMOUR || item_is_equipped(it))
             return;
-        if (item_is_equipped(it) || get_armour_slot(it) != slot || !can_equip_item(it))
+        if (get_armour_slot(it) != slot || !can_equip_item(it))
             return;
-        const bool art = is_artefact(it);
+        const bool ided = it.is_identified();
+        item_def disp = it;
+        if (!ided) { disp.plus = 0; disp.brand = SPARM_NORMAL; }   // assume +0/no-ego
+        const bool art = ided && is_artefact(it);
         if (!art)
         {
             for (arm_cand &c : cands)
             {
-                if (is_artefact(c.it) || c.it.sub_type != it.sub_type
-                    || get_armour_ego_type(c.it) != get_armour_ego_type(it))
-                {
+                if ((c.ided && is_artefact(c.real)) || c.it.sub_type != disp.sub_type)
                     continue;
+                if (c.ided && ided
+                    && get_armour_ego_type(c.real) != get_armour_ego_type(it))
+                {
+                    continue;                          // different egos: keep both
                 }
-                if (it.plus > c.it.plus) { c.it = it; c.lev = lev; c.in_inv = inv; }
-                return;                                    // merged into the slot key
+                const bool replace = (ided && !c.ided)            // identified beats unid
+                    || (ided == c.ided && disp.plus > c.it.plus); // else higher enchant
+                if (replace)
+                { c.it = disp; c.real = it; c.lev = lev; c.in_inv = inv; c.ided = ided; }
+                return;                                // merged into the slot key
             }
         }
-        arm_cand nc; nc.it = it; nc.lev = lev; nc.in_inv = inv;
+        arm_cand nc;
+        nc.it = disp; nc.real = it; nc.lev = lev; nc.in_inv = inv; nc.ided = ided;
         cands.push_back(nc);
     };
     for (int i = 0; i < ENDOFPACK; ++i)
@@ -1231,35 +1242,16 @@ static vector<arm_cand> _collect_slot_candidates(equipment_slot slot)
     return cands;
 }
 
-// Resolve a known floor item to a travel target (level_pos) via the stash tracker.
-static level_pos _resolve_floor_pos(const item_def &it, const level_id &lev)
-{
-    LevelStashes *ls = StashTrack.find_level(lev);
-    if (!ls)
-        return level_pos();
-    vector<stash_search_result> res;
-    text_pattern pat(it.name(DESC_PLAIN), true);
-    ls->get_matching_stashes(pat, res);
-    for (const stash_search_result &r : res)
-    {
-        if (r.shop)
-            continue;
-        if (r.item.base_type == OBJ_ARMOUR && r.item.sub_type == it.sub_type
-            && r.item.plus == it.plus && r.pos.is_valid())
-        {
-            return r.pos;
-        }
-    }
-    return level_pos();
-}
-
-// Render the armor-benefit table AND (re)fill s_arm_winners. Pure w.r.t. game state.
+// Render the armor-benefit table AND (re)fill s_arm_winners (identified winners only).
 static string _render_armor_table()
 {
     s_arm_winners.clear();
     if (!you.on_current_level)
         return "";
     const archetype_info a = _archetype();
+    const int hp = get_real_hp(true, false);
+    const double inc_cur = _archetype_incoming_dpr(a);
+    const double dieR_now = inc_cur > 0.01 ? hp / inc_cur : 999.0;
 
     string body;
     body += make_stringf(
@@ -1268,50 +1260,68 @@ static string _render_armor_table()
         mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev,
         _skw("AP_ARM_SURVIVE", 1.0), _skw("AP_ARM_RESIST", 0.5));
 
+    auto fI = [](int c, int p) { return c == p ? string("-")
+                                    : make_stringf("%d->%d", c, p); };
+
     for (equipment_slot slot : AP_ARMOUR_SLOTS)
     {
         item_def *worn = you.equipment.get_first_slot_item(slot);
         body += make_stringf("%-13s (worn: %s)\n", equip_slot_name(slot, false),
                     worn ? worn->name(DESC_PLAIN).c_str() : "none");
 
+        // baseline row: the currently-worn piece (current stats, score 0).
+        if (worn)
+            body += make_stringf(
+                " - %-24s [worn]  AC %-4d EV %-4d SH %-4d dieR %.1f          score  0.00\n",
+                worn->name(DESC_PLAIN).c_str(),
+                you.armour_class_scaled(100) / 100, you.evasion_scaled(100) / 100,
+                player_displayed_shield_class(), dieR_now);
+
         vector<arm_cand> cands = _collect_slot_candidates(slot);
         if (cands.empty())
         {
-            body += " - (none known)\n";
+            if (!worn)
+                body += " - (none known)\n";
             continue;
         }
+        // score identified candidates; the best identified one is the actionable winner.
         int best_i = -1; double best_sc = 0.0001;          // must beat worn (=0) to win
         for (size_t i = 0; i < cands.size(); ++i)
         {
+            if (!cands[i].ided)
+                continue;
             cands[i].proj = _project_armour(cands[i].it, slot, a, worn);
-            if (cands[i].proj.score > best_sc) { best_sc = cands[i].proj.score; best_i = (int) i; }
+            if (cands[i].proj.score > best_sc)
+            { best_sc = cands[i].proj.score; best_i = (int) i; }
         }
-        auto fI = [](int c, int p) { return c == p ? string("-")
-                                        : make_stringf("%d->%d", c, p); };
         for (size_t i = 0; i < cands.size(); ++i)
         {
-            const arm_proj &p = cands[i].proj;
+            const arm_cand &c = cands[i];
+            const string loc = c.in_inv ? "pack" : c.lev.describe();
+            if (!c.ided)
+            {
+                body += make_stringf(
+                    " - %-24s [%s, unid -- assume +0; grabbed on explore]\n",
+                    c.it.name(DESC_PLAIN).c_str(), loc.c_str());
+                continue;
+            }
+            const arm_proj &p = c.proj;
             string res;
             if (p.rnew.rf) res += "rF+";
             if (p.rnew.rc) res += "rC+";
             if (p.rnew.re) res += "rE+";
             if (p.rnew.rp) res += "rP+";
             body += make_stringf(
-                " - %-22s AC %-7s EV %-7s SH %-7s dieR %.1f->%.1f %-4s score %+.2f%s%s\n",
-                cands[i].it.name(DESC_PLAIN).c_str(),
+                " - %-24s [%s] AC %-7s EV %-7s SH %-7s dieR %.1f->%.1f %-4s score %+.2f%s\n",
+                c.real.name(DESC_PLAIN).c_str(), loc.c_str(),
                 fI(p.ac_cur, p.ac).c_str(), fI(p.ev_cur, p.ev).c_str(),
                 fI(p.sh_cur, p.sh).c_str(), p.dieR_cur, p.dieR_proj, res.c_str(),
-                p.score,
-                cands[i].in_inv ? " [pack]"
-                                : make_stringf(" [%s]", cands[i].lev.describe().c_str()).c_str(),
-                (int) i == best_i ? "  <- would equip" : "");
+                p.score, (int) i == best_i ? "  <- would equip" : "");
         }
         if (best_i >= 0)
         {
-            const arm_cand &w = cands[best_i];
             arm_winner aw;
-            aw.slot = slot; aw.it = w.it; aw.in_inv = w.in_inv; aw.gain = w.proj.score;
-            aw.where = w.in_inv ? level_pos() : _resolve_floor_pos(w.it, w.lev);
+            aw.slot = slot; aw.it = cands[best_i].real; aw.gain = cands[best_i].proj.score;
             s_arm_winners.push_back(aw);
         }
     }
@@ -1325,9 +1335,13 @@ static int _armour_known_sig()
     int sig = 0, n = 0;
     for (ST_ItemIterator si; si; ++si)
     {
-        if (si.shop() || si->base_type != OBJ_ARMOUR || !si->is_identified())
+        if (si.shop() || si->base_type != OBJ_ARMOUR)
             continue;
-        sig ^= si->sub_type * 131 + si->plus * 17 + (int) si->brand * 7;
+        // identified pieces hash their full identity; unidentified (info-only) just
+        // their base type + a bit, so a newly-seen floor type still refreshes the table.
+        sig ^= si->is_identified()
+             ? si->sub_type * 131 + si->plus * 17 + (int) si->brand * 7 + 1
+             : si->sub_type * 131;
         ++n;
     }
     for (int i = 0; i < ENDOFPACK; ++i)
@@ -2863,10 +2877,54 @@ static int _jewellery_score(const item_def &it)
     }
 }
 
-// ARMOR FETCH/EQUIP (default ON; AP_NO_ARMOR_PROJ disables the acting). Acts on the
-// cached per-slot winners (s_arm_winners, refreshed by _maybe_recompute_armor). When
-// safe: equip the highest-gain winner we already hold; else travel to fetch it (only
-// if the gain clears AP_ARM_MIN_GAIN, so we never chase a trivial upgrade cross-level).
+// True if `x` is the same equippable piece as the known `w` (identity, not instance).
+static bool _same_piece(const item_def &x, const item_def &w)
+{
+    return x.defined() && x.base_type == w.base_type && x.sub_type == w.sub_type
+        && x.plus == w.plus && x.brand == w.brand;
+}
+
+// HACK (documented in CLAUDE.md -- violates the "ordinary commands only" principle on
+// purpose): materialise a KNOWN item straight into inventory so the bot never WALKS
+// across levels to fetch gear -- it SUMMONS the projection winner on demand. Fabricates
+// from the stash-tracker's identified copy via the engine pickup path (zero turn cost,
+// same primitive acquirement uses). Returns the new inv index, or -1 on failure. The
+// physical original on an unvisited level is left in place -- a benign duplicate we
+// never revisit; the dedup collapses it in the table.
+static int _ap_summon_item(const item_def &known)
+{
+    item_def it = known;
+    it.pos = you.pos();
+    it.link = NON_ITEM;
+    it.flags |= (ISFLAG_NOTED_ID | ISFLAG_NOTED_GET | ISFLAG_SEEN);
+    identify_item(it);
+    if (!move_item_to_inv(it, true))
+        return -1;
+    for (int i = 0; i < ENDOFPACK; ++i)
+        if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], known))
+            return i;
+    return -1;
+}
+
+// Drop ONE unequipped armour spare onto the floor (drop_item sets ISFLAG_DROPPED, so
+// autopickup + greedy explore skip it -- no re-grab thrash). We summon on demand, so
+// spares need not be carried; this keeps the pack to equipped gear only.
+static bool _ap_drop_one_armour_spare()
+{
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &x = you.inv[i];
+        if (x.defined() && x.base_type == OBJ_ARMOUR && !item_is_equipped(x))
+            return drop_item(i, x.quantity);
+    }
+    return false;
+}
+
+// ARMOR EQUIP (default ON; AP_NO_ARMOR_PROJ disables the acting). Acts on the cached
+// per-slot winners (s_arm_winners). When safe: equip the highest-gain IDENTIFIED winner,
+// SUMMONING it into the pack if we don't already hold it (no walking); then shed every
+// unequipped armour spare. Cache is refreshed after each action so a just-equipped
+// winner is never re-summoned from a stale entry.
 static command_type _policy_equip_armor()
 {
     if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile())
@@ -2876,41 +2934,41 @@ static command_type _policy_equip_armor()
     for (const arm_winner &w : s_arm_winners)
         if (w.gain > 0 && (!best || w.gain > best->gain))
             best = &w;
-    if (!best)
-        return CMD_NO_CMD;
 
-    // Already in the pack? Equip it (prompt-free single-candidate swap path).
-    for (int i = 0; i < ENDOFPACK; ++i)
+    // 1. Equip the winner (unless we already wear that exact piece -- guards against a
+    //    stale cached winner after we just equipped it).
+    if (best)
     {
-        item_def &x = you.inv[i];
-        if (x.defined() && x.base_type == OBJ_ARMOUR && !item_is_equipped(x)
-            && x.sub_type == best->it.sub_type && x.plus == best->it.plus
-            && x.brand == best->it.brand && get_armour_slot(x) == best->slot
-            && can_equip_item(x))
+        const item_def *worn = you.equipment.get_first_slot_item(best->slot);
+        if (!(worn && _same_piece(*worn, best->it)))
         {
-            _ap_why(make_stringf("equip projected-best %s (+%.2f survival)",
-                        equip_slot_name(best->slot, true), best->gain));
-            if (try_equip_item(x))
+            int idx = -1;
+            for (int i = 0; i < ENDOFPACK; ++i)
+                if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], best->it)
+                    && get_armour_slot(you.inv[i]) == best->slot && can_equip_item(you.inv[i]))
+                { idx = i; break; }
+            const bool summoned = (idx < 0);
+            if (idx < 0)
+                idx = _ap_summon_item(best->it);                 // HACK: teleport into pack
+            if (idx >= 0 && try_equip_item(you.inv[idx]))
+            {
+                _ap_why(make_stringf("equip projected-best %s (+%.2f survival; %s)",
+                            equip_slot_name(best->slot, true), best->gain,
+                            summoned ? "summoned" : "from pack"));
+                s_armor_table = _render_armor_table();           // refresh -> no stale re-summon
                 return CMD_NEXT_CMD;
+            }
         }
     }
 
-    // On a floor somewhere: only chase it if the gain is worth a detour.
-    if (best->in_inv || best->gain < _skw("AP_ARM_MIN_GAIN", 0.10)
-        || !best->where.is_valid())
+    // 2. Pack should hold equipped armour only: drop one unequipped spare per turn.
+    if (_ap_drop_one_armour_spare())
     {
-        return CMD_NO_CMD;
+        _ap_why("drop armour spare (re-summon on demand)");
+        s_armor_table = _render_armor_table();
+        return CMD_NEXT_CMD;
     }
-    if (best->where.id == level_id::current())
-    {
-        _ap_why(make_stringf("fetch projected-best %s on this level",
-                    equip_slot_name(best->slot, true)));
-        return _travel_to(best->where.pos);            // reachability-safe travel
-    }
-    _ap_why(make_stringf("fetch projected-best %s from %s",
-                equip_slot_name(best->slot, true), best->where.id.describe().c_str()));
-    start_translevel_travel(best->where);
-    return you.running ? CMD_NEXT_CMD : CMD_NO_CMD;
+    return CMD_NO_CMD;
 }
 
 // Equip the best WEAPON / jewellery we own, when safe. Armour (body + aux + offhand)

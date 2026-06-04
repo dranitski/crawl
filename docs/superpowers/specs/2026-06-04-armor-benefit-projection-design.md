@@ -1,10 +1,34 @@
 # Armor-benefit projection + auto-fetch/equip — design
 
 **Date:** 2026-06-04
-**Status:** implemented (auto-fetch/equip + cached tables; live-tested seeds 1/3/7)
+**Status:** implemented, then revised (v2 below); live-tested seeds 1/3/7/11/17/… (summon verified).
 **Builds on:** the skill-investment projection (2026-06-04-skill-investment-projection-design.md) —
 reuses `_archetype()`, the `dieR`/`killR` survivability translation, and the cached debug-dump
 section pattern. Also reuses the debug harness `autopilot_dump_state()` / `latest.txt`.
+
+## v2 revision (supersedes the cross-level fetch + identified-only candidate set)
+
+After the first cut, two changes (user-directed):
+
+1. **Item-teleport instead of travel.** The cross-level fetch (`start_translevel_travel` +
+   `_resolve_floor_pos`) is removed. `_policy_equip_armor` now **summons** the winning piece straight
+   into inventory via `_ap_summon_item` — a deliberate game-logic HACK that fabricates the item from
+   the stash-tracker's identified copy through `move_item_to_inv` (the acquirement primitive, zero
+   turn cost), then equips it. No walking. After equipping all winners it **drops every unequipped
+   armour spare** (`drop_item` → `ISFLAG_DROPPED`, so autopickup/greedy-explore don't re-grab),
+   keeping the pack to equipped gear only; anything needed later is re-summoned. Known limitation: the
+   physical original on an unvisited level remains → a benign world duplicate (table dedup hides it).
+   This is the only intentional state mutation in the autopilot; documented in CLAUDE.md.
+2. **Unidentified pieces shown (info-only).** The candidate set now also lists floor pieces whose
+   enchant/ego is unknown, scored by base type at +0/no-ego — but they are **never auto-summoned**
+   (hidden stats would let them perpetually re-win and thrash + duplicate); they're acquired normally
+   on explore, which IDs them. Only **identified** candidates are actionable winners. Each occupied
+   slot also gets a `[worn]` baseline row. Stale-winner re-summon is prevented by an "already-worn"
+   guard + a cache refresh after every equip/drop. `AP_ARM_MIN_GAIN` is dropped (summon is instant;
+   any positive-gain identified winner is taken).
+
+The sections below describe the original v1 design; where they say "travel to fetch" / "identified
+only", read the v2 rules above.
 
 ## Purpose
 

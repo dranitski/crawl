@@ -96,16 +96,29 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   Shields-if-equipped) using REAL engine math, scores each by survival/kill rounds vs a curated
   depth archetype, and trains the single best at 100%. The dump's SKILL BENEFIT PROJECTION table
   shows it (`NOW` = current focus, `*` = would-pick). `AP_NO_AUTO_SKILLS` reverts to engine training.
-- **Armor projection + auto-fetch/equip (default ON):** mirrors skills — for every armour slot it
-  enumerates the KNOWN dungeon pieces (stash tracker, minus shops + inventory; identified only;
-  deduped: artefacts each, else one-per-`(sub_type,ego)` keeping highest enchant), projects equipping
-  each (AC/EV/SH via an exact content-swap of the worn item read through the engine getters; analytic
-  for empty slots), scores by archetype `dieR` + net-new resist, picks a per-slot winner, and (when
-  safe) equips it from pack or **travels cross-level to fetch it** (`_policy_equip_armor`). The dump's
-  ARMOR BENEFIT PROJECTION table shows it. Recomputed + CACHED only on a real trigger (new identified
-  armour seen / branch change / `AP_ARM_RECONSIDER_TURNS`); the SKILL table is cached the same way
-  (refreshed on the switcher's reconsider, not every dump). `AP_NO_ARMOR_PROJ` keeps the table but
-  stops the acting.
+- **Armor projection + summon/equip (default ON):** mirrors skills — for every armour slot it
+  enumerates the KNOWN dungeon pieces (stash tracker, minus shops + inventory; deduped: artefacts
+  each, else one-per-`(sub_type,ego)` keeping highest enchant), projects equipping each (AC/EV/SH via
+  an exact content-swap of the worn item read through the engine getters; analytic for empty slots),
+  scores by archetype `dieR` + net-new resist, and picks a per-slot winner. Table layout: a `[worn]`
+  baseline row per occupied slot, then **identified** candidates (scored + winnable), then
+  **unidentified** floor pieces as INFO-ONLY rows (`[D:n, unid -- assume +0]` — never auto-summoned,
+  since their hidden stats would let them perpetually re-win and thrash; they get picked up normally
+  on explore, which IDs them). `_policy_equip_armor`, when safe: equips the best identified winner,
+  **SUMMONING it straight into the pack if not held** (the item-teleport HACK, below — NO walking),
+  then drops every unequipped armour spare (pack = equipped gear only; we re-summon on demand). The
+  dump's ARMOR BENEFIT PROJECTION shows it. Recomputed + CACHED on a real trigger (new armour seen /
+  branch change / `AP_ARM_RECONSIDER_TURNS`) and after each equip/drop; SKILL table cached the same
+  way. `AP_NO_ARMOR_PROJ` keeps the table but stops the acting.
+- **GAME-LOGIC HACK — item teleport (`_ap_summon_item`):** the armor system deliberately VIOLATES the
+  "read state + ordinary commands only" principle: instead of travelling to a known floor item, it
+  **fabricates the item directly into inventory** from the stash-tracker's identified copy (via the
+  engine pickup primitive `move_item_to_inv`, zero turn cost — same call acquirement uses). This
+  eliminates long cross-level walks while keeping the compare-against-all-ever-seen logic. Trade-off:
+  the physical original on an unvisited level is left in place, so the summon makes a benign world
+  DUPLICATE we never revisit (the table dedup collapses it). Dropped spares get `ISFLAG_DROPPED`, so
+  autopickup + greedy explore don't re-grab them (no thrash). This is the ONLY intentional game-state
+  mutation in the autopilot — everything else still uses published state + player APIs.
 - **Nav-memory persistence:** the cleared-levels set + sub-branch/Lair entrances + avoid-set are
   mirrored into `you.props` each turn (`_persist_ap_state`) and restored once on load
   (`_restore_ap_state`) so ascend/peel/stairdance survive a reload.
@@ -121,9 +134,9 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog).
 - **Skill switcher:** `AP_NO_AUTO_SKILLS` (disable), `AP_SKW_SURVIVE` / `AP_SKW_KILL` (score weights,
   default 1 / 20), `AP_SKILL_RECONSIDER_TURNS` (200), `AP_SKILL_PROJECT_XP` (override N).
-- **Armor projection:** `AP_NO_ARMOR_PROJ` (stop fetch/equip; keep table), `AP_ARM_SURVIVE` /
-  `AP_ARM_RESIST` (score weights, default 1 / 0.5), `AP_ARM_MIN_GAIN` (0.10; min winner survival-gain
-  to chase a cross-level fetch), `AP_ARM_RECONSIDER_TURNS` (200; safety-net recompute cadence).
+- **Armor projection:** `AP_NO_ARMOR_PROJ` (stop summon/equip/drop; keep table), `AP_ARM_SURVIVE` /
+  `AP_ARM_RESIST` (score weights, default 1 / 0.5), `AP_ARM_RECONSIDER_TURNS` (200; safety-net
+  recompute cadence).
 - **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. both projection tables) to
   `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
