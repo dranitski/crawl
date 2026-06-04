@@ -1429,7 +1429,10 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
     }
 
     // --- gear domains ---
-    item_def *worn = you.equipment.get_first_slot_item(dom.slot);
+    // Weapon lives in its own slot (the domain carries SLOT_UNUSED), so read the wielded
+    // item directly; armour/jewellery read their equipment slot.
+    item_def *worn = dom.kind == PK_WEAPON ? you.weapon()
+                                           : you.equipment.get_first_slot_item(dom.slot);
     body += make_stringf("\n%s  (%s: %s)\n", dom.title,
                 dom.kind==PK_WEAPON ? "wielded" : "worn",
                 worn ? worn->name(DESC_PLAIN).c_str() : "none");
