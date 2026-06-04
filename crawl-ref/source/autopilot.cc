@@ -4516,6 +4516,7 @@ static coord_def         s_nib_anchor;         // arrival up-stair on L (the CLE
 static set<level_pos>    s_nib_used;            // parent down-stairs already worked (L-1 coords)
 static int               s_nib_start_turn = 0;  // you.num_turns when the routine for L began
 static bool              s_nib_arrived = false; // arrival detection -> (re)anchor needed
+static bool              s_nib_need_mark = false;// mark the parent down-stair we ascended onto once
 static int               s_nib_prev_down = 0;   // down-stairs known on the level we were on LAST tick
 static map<level_id,int> s_nib_parent_down;     // L -> parent L-1's down-stair count (captured at descent)
 
@@ -4557,6 +4558,8 @@ static command_type _policy_stair_nibble()
                     s_nib_level      = here;
                     s_nib_used.clear();
                     s_nib_start_turn = you.num_turns;
+                    _runlog("NIBBLE", "start %s (parent has %d down-stair entrances)",
+                            here.describe().c_str(), s_nib_parent_down[here]);
                 }
             }
             if (s_nib_level == here)           // (re)anchor on the up-stair we landed on
@@ -4584,6 +4587,8 @@ static command_type _policy_stair_nibble()
     if (you.num_turns - s_nib_start_turn > budget)
     {
         _ap_why("nibble: budget exhausted -> abandon (normal explore/descend resumes)");
+        _runlog("NIBBLE", "abandon %s (budget %d turns exhausted, %d entrances worked)",
+                s_nib_level.describe().c_str(), budget, (int) s_nib_used.size());
         s_nibbled.insert(s_nib_level);
         s_nib_level = level_id();
         return CMD_NO_CMD;
@@ -4612,7 +4617,8 @@ static command_type _policy_stair_nibble()
     {
         if (you.pos() == s_nib_anchor && _is_up_stair(env.grid(you.pos())))
         {
-            s_nib_phase = NIB_GOTONEXT;
+            s_nib_phase     = NIB_GOTONEXT;
+            s_nib_need_mark = true;   // mark the parent down-stair we land on as worked
             _ap_why("nibble: ascend from the arrival stair to reach the next entrance");
             return CMD_GO_UPSTAIRS;
         }
@@ -4624,7 +4630,8 @@ static command_type _policy_stair_nibble()
         // Anchor lost/unreachable: fall back to the nearest up-stair (still a valid entrance).
         if (_is_up_stair(env.grid(you.pos())))
         {
-            s_nib_phase = NIB_GOTONEXT;
+            s_nib_phase     = NIB_GOTONEXT;
+            s_nib_need_mark = true;
             _ap_why("nibble: ascend (fallback up-stair) to reach the next entrance");
             return CMD_GO_UPSTAIRS;
         }
@@ -4632,6 +4639,8 @@ static command_type _policy_stair_nibble()
         if (up.origin())
         {
             _ap_why("nibble: no reachable up-stair -> complete");
+            _runlog("NIBBLE", "complete %s (no reachable up-stair, %d entrances worked)",
+                    s_nib_level.describe().c_str(), (int) s_nib_used.size());
             s_nibbled.insert(s_nib_level);
             s_nib_level = level_id();
             return CMD_NO_CMD;
@@ -4645,8 +4654,31 @@ static command_type _policy_stair_nibble()
     {
         if (here != parent)
             return CMD_NO_CMD;     // not on the parent (e.g. a shaft) -> let others act
-        if (_is_stone_down(env.grid(you.pos())))
+        // Mark ONLY the down-stair we ascended onto (the entrance just worked) as used --
+        // once, right after the ascent. Do NOT re-mark every tick: that would mark the NEXT
+        // target the instant travel reaches it, so it would never get descended.
+        if (s_nib_need_mark && _is_stone_down(env.grid(you.pos())))
+        {
             s_nib_used.insert(level_pos(here, you.pos()));
+            s_nib_need_mark = false;
+            // (no _ap_why: the descend/travel below sets the visible reason this tick)
+        }
+
+        // Standing ON an UNUSED down-stair = we reached a fresh entrance -> descend it.
+        // (The candidate search below uses _step_toward, which returns CMD_NO_CMD for the
+        // tile under our feet, so the stair we are standing on is never picked as `best`;
+        // this branch is what actually re-descends to the next arrival point.)
+        if (_is_stone_down(env.grid(you.pos()))
+            && !s_nib_used.count(level_pos(here, you.pos())))
+        {
+            s_nib_used.insert(level_pos(here, you.pos()));
+            _ap_why(make_stringf("nibble: descend to the next entrance @(%d,%d) (used %d)",
+                                 you.pos().x, you.pos().y, (int) s_nib_used.size()));
+            _runlog("NIBBLE", "descend entrance @(%d,%d) of %s -> work %s (used %d)",
+                    you.pos().x, you.pos().y, here.describe().c_str(),
+                    s_nib_level.describe().c_str(), (int) s_nib_used.size());
+            return CMD_GO_DOWNSTAIRS;  // -> arrival on L; arrival detection re-anchors
+        }
 
         coord_def best; int best_d = INT_MAX;
         for (rectangle_iterator ri(1); ri; ++ri)
@@ -4668,18 +4700,15 @@ static command_type _policy_stair_nibble()
         if (best.origin())
         {
             _ap_why("nibble: all entrances worked -> complete");
+            _runlog("NIBBLE", "complete %s (%d entrances worked) -> normal explore/descend",
+                    s_nib_level.describe().c_str(), (int) s_nib_used.size());
             s_nibbled.insert(s_nib_level);
             s_nib_level = level_id();
             return CMD_NO_CMD;     // normal explore/descend resumes (full-clear L, dive to L+1)
         }
-        if (grid_distance(you.pos(), best) > 1)
-        {
-            _ap_why(make_stringf("nibble: go to next entrance down-stair @(%d,%d)",
-                                 best.x, best.y));
-            return _travel_to(best);
-        }
-        _ap_why("nibble: descend to the next entrance");
-        return CMD_GO_DOWNSTAIRS;  // -> arrival on L; arrival detection re-anchors via s_nib_arrived
+        _ap_why(make_stringf("nibble: go to next entrance down-stair @(%d,%d)",
+                             best.x, best.y));
+        return _travel_to(best);   // arrive on it -> the descend branch above fires next tick
     }
 
     return CMD_NO_CMD;
