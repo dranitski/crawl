@@ -715,12 +715,17 @@ static monster_type _depth_archetype()
 {
     const level_id here = level_id::current();
     if (here.branch == BRANCH_LAIR)
-        return MONS_BLACK_BEAR;
+        return MONS_DEATH_YAK;
+    // COMMON, MELEE, MODERATE per-hit threats that escalate with depth (deliberately
+    // NOT the rare/huge-hit ogres/giants -- a single lucky big tick over-weights
+    // defence). Each gives killR headroom (HP) + non-trivial incoming so both the
+    // survive and kill terms stay meaningful. The dump's yardstick line shows them.
     const int d = here.depth;            // 1-based within branch (D:n for the Dungeon)
-    if (d <= 3)  return MONS_ORC;
-    if (d <= 6)  return MONS_ORC_WARRIOR;
-    if (d <= 9)  return MONS_OGRE;
-    return MONS_TWO_HEADED_OGRE;
+    if (d <= 2)  return MONS_GNOLL;          // 13 HP, d6
+    if (d <= 4)  return MONS_ORC_WARRIOR;    // 28 HP, d12
+    if (d <= 7)  return MONS_WOLF;           // 22 HP, d12, fast
+    if (d <= 10) return MONS_TROLL;          // 38 HP, 3 x ~17
+    return MONS_DEEP_TROLL;                  // 55 HP, 3 x ~22
 }
 
 struct archetype_info
