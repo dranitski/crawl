@@ -39,6 +39,7 @@
 #include "god-type.h"
 #include "cloud.h"
 #include "coordit.h"
+#include "describe.h"     // damage_rating (skill-benefit projection: real engine damage)
 #include "disable-type.h"
 #include "nearby-danger.h"
 #include "end.h"
@@ -428,28 +429,43 @@ static double _our_swings_per_round()
     return spr;
 }
 
-// Probability (0..1) our melee lands on m. Pure analytic replica of the engine's
-// to-hit-vs-EV model (attack.cc calc_pre_roll_to_hit + fight.cc _to_hit_hit_chance)
-// from m->evasion() -- no monster_info/melee_attack construction (those touch RNG).
-static double _our_hit_chance(monster *m)
+// Our melee to-hit POOL (the engine's player branch of calc_pre_roll_to_hit,
+// attack.cc): a verified copy, monster-independent. The engine then rolls
+// random2(pool) and lands if the roll >= target EV. Reads you.skill(...), so it
+// responds to a skill override (used by the skill-benefit projection's `acc`).
+static int _our_to_hit_pool()
 {
     const item_def *w = you.weapon();
     const skill_type sk = w ? item_attack_skill(*w) : SK_UNARMED_COMBAT;
-    double to_land = 15 + you.dex() / 2
-                     + you.skill(SK_FIGHTING, 1) + you.skill(sk, 1);
+    int to_land = 15 + you.dex() / 2
+                  + you.skill(SK_FIGHTING, 1) + you.skill(sk, 1);
     if (w && w->base_type == OBJ_WEAPONS)
         to_land += w->plus + property(*w, PWPN_HIT);
     else if (!w)
         to_land += 6; // UC accuracy compensation
     if (you.duration[DUR_VERTIGO])
         to_land -= 5;
+    return to_land;
+}
+
+// Probability (0..1) a to-hit POOL lands vs a target EV (fight.cc _to_hit_hit_chance
+// mean, with the 2.5% auto hit/miss floor). Pure; no RNG.
+static double _hit_chance_pool_vs_ev(int to_land, int ev)
+{
     if (to_land <= 0)
         return 0.0125;
-    const int ev = m->evasion();
     if (ev <= 0)
         return 0.9875;
-    const double raw = min(1.0, max(0.0, (to_land - ev) / to_land));
-    return raw * 0.9875 + (1.0 - raw) * 0.0125; // Bayes w/ 2.5% auto hit/miss
+    const double raw = min(1.0, max(0.0, (to_land - ev) / (double) to_land));
+    return raw * 0.9875 + (1.0 - raw) * 0.0125;
+}
+
+// Probability (0..1) our melee lands on m. Pure analytic replica of the engine's
+// to-hit-vs-EV model (attack.cc calc_pre_roll_to_hit + fight.cc _to_hit_hit_chance)
+// from m->evasion() -- no monster_info/melee_attack construction (those touch RNG).
+static double _our_hit_chance(monster *m)
+{
+    return _hit_chance_pool_vs_ev(_our_to_hit_pool(), m->evasion());
 }
 
 // Our expected DPR against a pack: primary at full damage plus war-axe cleave
@@ -644,6 +660,338 @@ static fight_eval _eval_fight(monster *primary)
     const double margin = 1.5 + 0.25 * max(0, e.pack - 2); // variance ~ pack size
     e.winnable = e.clear_rounds * margin < e.die_rounds;
     return e;
+}
+
+// ===========================================================================
+// SKILL-BENEFIT PROJECTION + 100%-FOCUS AUTO-SWITCHER
+// (spec: docs/superpowers/specs/2026-06-04-skill-investment-projection-design.md)
+// Uses REAL engine math throughout (damage_rating / attack_delay().expected() /
+// armour_class_scaled / evasion_scaled / player_shield_class(random=false) /
+// get_real_hp), all RNG-free, by temporarily overriding you.skill_points/skills.
+// ===========================================================================
+
+// Expected per-swing damage (pre-AC). Same real engine multipliers as the in-game
+// "Damage rating" (describe.cc damage_rating): stat_modify_damage / apply_weapon_skill
+// / apply_fighting_skill, all random=false -> exact means -- but kept at x100 precision
+// so a sub-level skill projection still moves the number (damage_rating truncates to
+// int and would show no change). Responds to a skill override.
+static double _our_perhit_damage()
+{
+    const item_def *w = you.weapon();
+    const skill_type sk = w ? item_attack_skill(*w) : SK_UNARMED_COMBAT;
+    const int base = w ? property(*w, PWPN_DAMAGE) : 3;
+    int s = base * 100;
+    s = stat_modify_damage(s, sk);
+    if (w)
+        s = apply_weapon_skill(s, sk, false);
+    s = apply_fighting_skill(s, false, false);
+    double dmg = s / 100.0;
+    if (w && w->base_type == OBJ_WEAPONS)
+        dmg += w->plus;
+    dmg += you.slaying(false, false);
+    return max(0.0, dmg);
+}
+
+// Our pre-AC expected DPR = per-swing damage x swings/round (10 / real attack delay,
+// which includes the shield delay-penalty so Shields' speed effect is captured).
+static double _our_raw_dpr()
+{
+    const double swings = 10.0 / max(0.1, you.melee_attack_delay().expected());
+    return _our_perhit_damage() * swings;
+}
+
+// Our expected DPR against a target of given AC/EV (post-AC, post hit-chance).
+static double _our_dpr_vs(int ac, int ev)
+{
+    const double swings = 10.0 / max(0.1, you.melee_attack_delay().expected());
+    const double hit = _hit_chance_pool_vs_ev(_our_to_hit_pool(), ev);
+    return swings * hit * _post_ac(_our_perhit_damage(), ac);
+}
+
+// CURATED depth -> representative NON-UNIQUE MELEE archetype (the yardstick we score
+// defensive skills against; melee-only is principled -- AC/EV/SH don't help vs the
+// AC/EV-ignoring caster output). Tunable here.
+static monster_type _depth_archetype()
+{
+    const level_id here = level_id::current();
+    if (here.branch == BRANCH_LAIR)
+        return MONS_BLACK_BEAR;
+    const int d = here.depth;            // 1-based within branch (D:n for the Dungeon)
+    if (d <= 3)  return MONS_ORC;
+    if (d <= 6)  return MONS_ORC_WARRIOR;
+    if (d <= 9)  return MONS_OGRE;
+    return MONS_TWO_HEADED_OGRE;
+}
+
+struct archetype_info
+{
+    monster_type mt = MONS_PROGRAM_BUG;
+    int hp = 1, ac = 0, ev = 0, speed = 10, to_hit = 0;
+};
+static archetype_info _archetype()
+{
+    archetype_info a;
+    a.mt = _depth_archetype();
+    const monsterentry *me = get_monster_data(a.mt);
+    a.hp     = max(1, mons_avg_hp(a.mt));
+    a.ac     = me ? me->AC : 0;
+    a.ev     = me ? me->ev : 0;
+    a.speed  = (me && me->speed > 0) ? me->speed : 10;
+    a.to_hit = mon_to_hit_base(mons_class_hit_dice(a.mt),
+                               mons_class_flag(a.mt, M_FIGHTER));
+    return a;
+}
+
+// Probability (0..1) our shield blocks an attacker whose to-hit pool is `at_to_hit`.
+// Deterministic mean, mirroring fight.cc _to_hit_shield_chance (pro_block formula)
+// with the player as defender and con = attacker shield_bypass_ability (15 + tohit/2).
+static double _player_block_chance(int at_to_hit)
+{
+    const int sh = player_shield_class(1, false);   // raw, random=false -> deterministic
+    if (sh <= 2)
+        return 0.0;
+    const int pro_mult = (sh - 1) / 2;
+    const double pro = (double)(pro_mult * (sh - pro_mult - 1)) / (double) sh;
+    const double con = 15 + at_to_hit / 2.0;
+    if (con <= 0.0)
+        return 0.0;
+    return min(1.0, max(0.0, pro / con));
+}
+
+// Archetype's expected incoming melee DPR against US (per-attack post our-AC, x our
+// hit-avoidance via EV, x (1-block) via SH, x its action cadence). Class data only.
+static double _archetype_incoming_dpr(const archetype_info &a)
+{
+    const monsterentry *me = get_monster_data(a.mt);
+    if (!me)
+        return 0.0;
+    const int my_ac = you.armour_class_scaled(100) / 100;
+    double per_round = 0.0;
+    for (int s = 0; s < MAX_NUM_ATTACKS; ++s)
+    {
+        const mon_attack_def &at = me->attack[s];
+        if (at.type == AT_NONE)
+            continue;
+        per_round += _post_ac((at.damage + 1) / 2.0, my_ac);   // per-attack AC roll
+    }
+    const double hit   = mon_to_hit_pct(a.to_hit, you.evasion_scaled(100)) / 100.0;
+    const double block = _player_block_chance(a.to_hit);
+    const double cadence = a.speed / 10.0;
+    return cadence * hit * (1.0 - block) * per_round;
+}
+
+// One projected skill's before/after stats (raw + survivability vs the archetype).
+struct skill_benefit
+{
+    skill_type sk = SK_NONE;
+    double cur_level = 0, proj_level = 0;
+    double dpr_cur = 0, dpr_proj = 0;
+    int    acc_cur = 0, acc_proj = 0;
+    int    hp_cur = 0,  hp_proj = 0;
+    int    ac_cur = 0,  ac_proj = 0, ev_cur = 0, ev_proj = 0, sh_cur = 0, sh_proj = 0;
+    double die_cur = 0, die_proj = 0, kill_cur = 0, kill_proj = 0;
+};
+
+// Snapshot the full stat vector (uses current you.skill state) vs the archetype.
+static void _read_skill_stats(const archetype_info &a, double &dpr, int &acc, int &hp,
+                              int &ac, int &ev, int &sh, double &die, double &kill)
+{
+    dpr = _our_raw_dpr();
+    acc = _our_to_hit_pool();
+    hp  = get_real_hp(true, false);
+    ac  = you.armour_class_scaled(100) / 100;
+    ev  = you.evasion_scaled(100) / 100;
+    sh  = player_displayed_shield_class();
+    const double incoming = _archetype_incoming_dpr(a);
+    const double our_dpr  = _our_dpr_vs(a.ac, a.ev);
+    die  = incoming > 0.01 ? hp / incoming : 999.0;
+    kill = our_dpr  > 0.01 ? a.hp / our_dpr : 999.0;
+}
+
+// Constant N (skill-points) ~ the level-1->2 cost; AP_SKILL_PROJECT_XP overrides.
+static unsigned int _project_xp_n()
+{
+    if (const char *e = getenv("AP_SKILL_PROJECT_XP"))
+    {
+        const int v = atoi(e);
+        if (v > 0)
+            return (unsigned int) v;
+    }
+    const unsigned int l2 = skill_exp_needed(2, SK_FIGHTING, you.species);
+    const unsigned int l1 = skill_exp_needed(1, SK_FIGHTING, you.species);
+    return l2 > l1 ? l2 - l1 : 100u;
+}
+
+// Project +N skill-points into ONE skill: recompute every stat via real engine
+// getters, then RESTORE skill_points + cached level. Read-only net effect.
+static skill_benefit _project_skill(skill_type sk, const archetype_info &a,
+                                    unsigned int N)
+{
+    skill_benefit b;
+    b.sk = sk;
+    b.cur_level = you.skill(sk, 10, true) / 10.0;
+    _read_skill_stats(a, b.dpr_cur, b.acc_cur, b.hp_cur, b.ac_cur, b.ev_cur,
+                      b.sh_cur, b.die_cur, b.kill_cur);
+
+    const unsigned int saved_pts = you.skill_points[sk];
+    const auto saved_lvl = you.skills[sk];
+    you.skill_points[sk] = saved_pts + N;
+    you.skills[sk] = calc_skill_level_change(sk, saved_lvl, you.skill_points[sk]);
+
+    b.proj_level = you.skill(sk, 10, true) / 10.0;
+    _read_skill_stats(a, b.dpr_proj, b.acc_proj, b.hp_proj, b.ac_proj, b.ev_proj,
+                      b.sh_proj, b.die_proj, b.kill_proj);
+
+    you.skill_points[sk] = saved_pts;     // restore
+    you.skills[sk] = saved_lvl;
+    return b;
+}
+
+// Allowed set: Fighting, wielded-weapon skill, Dodging, Armour, Shields-if-equipped.
+static vector<skill_type> _allowed_skills()
+{
+    vector<skill_type> v;
+    auto add = [&](skill_type s)
+    {
+        if (s != SK_NONE && !is_useless_skill(s)
+            && find(v.begin(), v.end(), s) == v.end())
+        {
+            v.push_back(s);
+        }
+    };
+    add(SK_FIGHTING);
+    const item_def *w = you.weapon();
+    add(w ? item_attack_skill(*w) : SK_UNARMED_COMBAT);
+    add(SK_DODGING);
+    add(SK_ARMOUR);
+    if (you.shield())
+        add(SK_SHIELDS);
+    return v;
+}
+
+static double _skw(const char *knob, double def)
+{
+    if (const char *e = getenv(knob))
+        return atof(e);
+    return def;
+}
+
+// Comparable score: value of surviving longer + value of killing faster, both in
+// rounds vs the archetype. AC/EV/SH/HP auto-weight via die_rounds; weapon via kill.
+static double _skill_score(const skill_benefit &b)
+{
+    return _skw("AP_SKW_SURVIVE", 1.0) * (b.die_proj - b.die_cur)
+         + _skw("AP_SKW_KILL",    1.0) * (b.kill_cur - b.kill_proj);
+}
+
+// The skill currently receiving the most training (the 100% focus, or the top
+// auto-training share) -- the dump's NOW marker.
+static skill_type _current_trained_skill()
+{
+    skill_type best = SK_NONE;
+    unsigned int bestw = 0;
+    for (int i = 0; i < NUM_SKILLS; ++i)
+    {
+        const skill_type s = (skill_type) i;
+        if (you.training[s] > bestw) { bestw = you.training[s]; best = s; }
+    }
+    return best;
+}
+
+// AUTO-SWITCHER (default ON; AP_NO_AUTO_SKILLS disables). Reconsider every
+// AP_SKILL_RECONSIDER_TURNS (200) game turns, or when the allowed set changes;
+// train the single highest-scoring skill at 100%.
+static void _maybe_switch_skill()
+{
+    if (getenv("AP_NO_AUTO_SKILLS") || !you.on_current_level)
+        return;
+    static int last_recon = INT_MIN;
+    static int last_hash  = -1;
+    int recon = 200;
+    if (const char *e = getenv("AP_SKILL_RECONSIDER_TURNS"))
+    {
+        const int v = atoi(e);
+        if (v > 0) recon = v;
+    }
+    const item_def *w = you.weapon();
+    const int hash = (w ? (int) item_attack_skill(*w) : 99) * 2 + (you.shield() ? 1 : 0);
+    if (you.num_turns - last_recon < recon && hash == last_hash)
+        return;
+    last_recon = you.num_turns;
+    last_hash = hash;
+
+    const archetype_info a = _archetype();
+    const unsigned int N = _project_xp_n();
+    skill_type best = SK_NONE;
+    double bestscore = -1e18;
+    for (skill_type s : _allowed_skills())
+    {
+        const double sc = _skill_score(_project_skill(s, a, N));
+        if (sc > bestscore) { bestscore = sc; best = s; }
+    }
+    if (best == SK_NONE)
+        return;
+    you.auto_training = false;
+    for (int i = 0; i < NUM_SKILLS; ++i)
+        you.train[(skill_type) i] = TRAINING_DISABLED;
+    you.train[best] = TRAINING_ENABLED;
+    reset_training();
+}
+
+// Append the skill-benefit projection table to a debug dump (read-only).
+static void _append_skill_projection(string &body)
+{
+    if (!you.on_current_level)
+        return;
+    const archetype_info a = _archetype();
+    const unsigned int N = _project_xp_n();
+    const skill_type now = _current_trained_skill();
+
+    vector<skill_benefit> bs;
+    skill_type winner = SK_NONE;
+    double best = -1e18;
+    for (skill_type s : _allowed_skills())
+    {
+        skill_benefit b = _project_skill(s, a, N);
+        const double sc = _skill_score(b);
+        if (sc > best) { best = sc; winner = s; }
+        bs.push_back(b);
+    }
+
+    auto fL = [](double c, double p)
+        { return c == p ? string("-") : make_stringf("%.1f->%.1f", c, p); };
+    auto fI = [](int c, int p)
+        { return c == p ? string("-") : make_stringf("%d->%d", c, p); };
+
+    body += make_stringf(
+        "\n-- SKILL BENEFIT PROJECTION (+%u skp ~ L1->L2; w_survive/w_kill = %.2g/%.2g) --\n",
+        N, _skw("AP_SKW_SURVIVE", 1.0), _skw("AP_SKW_KILL", 1.0));
+    body += make_stringf(
+        "   yardstick: %s  [HP %d, AC %d, EV %d, spd %d]   (100%% ONE skill; NOW=focus)\n",
+        mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev, a.speed);
+    body += make_stringf(
+        "%-12s %-4s %-11s %-11s %-8s %-8s %-6s %-6s %-6s | %-13s %-13s %8s\n",
+        "skill", "mark", "lvl->proj", "DPR", "acc", "HP", "AC", "EV", "SH",
+        "dieR", "killR", "score");
+    for (const skill_benefit &b : bs)
+    {
+        const double sc = _skill_score(b);
+        body += make_stringf(
+            "%-12s %-4s %-11s %-11s %-8s %-8s %-6s %-6s %-6s | %-13s %-13s %8.2f%s\n",
+            skill_name(b.sk),
+            b.sk == now ? "NOW" : "",
+            fL(b.cur_level, b.proj_level).c_str(),
+            fL(b.dpr_cur, b.dpr_proj).c_str(),
+            fI(b.acc_cur, b.acc_proj).c_str(),
+            fI(b.hp_cur, b.hp_proj).c_str(),
+            fI(b.ac_cur, b.ac_proj).c_str(),
+            fI(b.ev_cur, b.ev_proj).c_str(),
+            fI(b.sh_cur, b.sh_proj).c_str(),
+            fL(b.die_cur, b.die_proj).c_str(),
+            fL(b.kill_cur, b.kill_proj).c_str(),
+            sc,
+            b.sk == winner ? "  <- would train" : "");
+    }
 }
 
 // --- inventory lookups for the consumable policies ---
@@ -4184,6 +4532,8 @@ void autopilot_dump_state()
     body += make_stringf("standoff: %d   lure_fled: %d\n",
                 s_standoff ? 1 : 0, s_lure_fled ? 1 : 0);
 
+    _append_skill_projection(body);
+
     // Atomic replace so a watching reader never sees a torn file.
     const string latest = dir + "latest.txt";
     const string tmp    = latest + ".tmp";
@@ -4418,6 +4768,12 @@ static command_type _decide()
         you.train[SK_SHIELDS]  = TRAINING_ENABLED;
         reset_training();
     }
+
+    // SKILL AUTO-SWITCHER (default ON; AP_NO_AUTO_SKILLS disables): every ~200 turns,
+    // train the single skill whose +N-XP projection most improves the survival/kill
+    // margin vs the depth archetype. Runs after the AP_SKILLS block so that opt-in
+    // static focus, if set, is superseded by the dynamic choice.
+    _maybe_switch_skill();
 
     // If we just bailed UP a stair to dodge a nasty pack (stair_lure), we now stand
     // on the down-stair that leads back to it. Record it so the descend policy picks
