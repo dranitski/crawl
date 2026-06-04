@@ -63,12 +63,13 @@
 #include "message.h"
 #include "monster.h"
 #include "options.h"
+#include "pattern.h"      // text_pattern (whole-dungeon "everything seen" stash query)
 #include "player.h"
 #include "potion-type.h"
 #include "religion.h"
 #include "shopping.h"
 #include "shop-type.h"
-#include "stash.h"        // ST_ItemIterator / StashTrack (known dungeon items)
+#include "stash.h"        // StashTrack.get_matching_stashes (whole-dungeon known items)
 #include "skills.h"
 #include "skill-type.h"
 #include "state.h"
@@ -1193,13 +1194,34 @@ struct arm_winner
 };
 static vector<arm_winner> s_arm_winners;
 
-// Gather + DEDUP candidate pieces for a slot. Includes UN-identified floor pieces
-// (scored by base type at +0/no-ego, INFO ONLY -- never auto-summoned, since their real
-// stats are hidden and they'd perpetually re-win) so the table shows everything ever
-// seen; identified pieces are the actionable candidates. Dedup: artefacts each; else one
-// per (sub_type, ego) keeping highest enchant; an identified piece supersedes an
-// unidentified one of the same sub_type. Sources: inventory + every stash item (shops out).
-static vector<arm_cand> _collect_slot_candidates(equipment_slot slot)
+// A known gear item, from inventory or the whole-dungeon stash search.
+struct known_item { item_def it; level_id lev; bool in_inv; };
+
+// Everything ever seen + inventory: the SAME query the Ctrl-F ".." search uses
+// (StashTrack.get_matching_stashes over all levels), which is robust where
+// ST_ItemIterator dies early. Match-all pattern; shop stock excluded.
+static void _all_known_items(vector<known_item> &out)
+{
+    for (int i = 0; i < ENDOFPACK; ++i)
+        if (you.inv[i].defined())
+            out.push_back({ you.inv[i], level_id::current(), true });
+
+    text_pattern matchall(".", true);                 // matches every (non-empty) name
+    vector<stash_search_result> res;
+    StashTrack.get_matching_stashes(matchall, res);    // all levels, "everything seen"
+    for (const stash_search_result &r : res)
+        if (r.item.defined() && !r.shop)               // skip shop stock + features
+            out.push_back({ r.item, r.pos.id, false });
+}
+
+// Gather + DEDUP candidate pieces for a slot from the pre-fetched known set. Includes
+// UN-identified floor pieces (scored by base type at +0/no-ego, INFO ONLY -- never
+// auto-summoned, since their real stats are hidden and they'd perpetually re-win) so the
+// table shows everything ever seen; identified pieces are the actionable candidates.
+// Dedup: artefacts each; else one per (sub_type, ego) keeping highest enchant; an
+// identified piece supersedes an unidentified one of the same sub_type.
+static vector<arm_cand> _collect_slot_candidates(equipment_slot slot,
+                                                 const vector<known_item> &known)
 {
     vector<arm_cand> cands;
     auto consider = [&](const item_def &it, level_id lev, bool inv)
@@ -1234,11 +1256,8 @@ static vector<arm_cand> _collect_slot_candidates(equipment_slot slot)
         nc.it = disp; nc.real = it; nc.lev = lev; nc.in_inv = inv; nc.ided = ided;
         cands.push_back(nc);
     };
-    for (int i = 0; i < ENDOFPACK; ++i)
-        consider(you.inv[i], level_id::current(), true);
-    for (ST_ItemIterator si; si; ++si)
-        if (!si.shop())
-            consider(*si, si.place(), false);
+    for (const known_item &k : known)
+        consider(k.it, k.lev, k.in_inv);
     return cands;
 }
 
@@ -1253,12 +1272,24 @@ static string _render_armor_table()
     const double inc_cur = _archetype_incoming_dpr(a);
     const double dieR_now = inc_cur > 0.01 ? hp / inc_cur : 999.0;
 
+    vector<known_item> known;
+    _all_known_items(known);
+
+    // Diagnostic: how much armour the whole-dungeon search actually surfaced.
+    int kn_id = 0, kn_unid = 0;
+    for (const known_item &k : known)
+        if (k.it.base_type == OBJ_ARMOUR)
+            (k.it.is_identified() ? kn_id : kn_unid)++;
+
     string body;
     body += make_stringf(
         "\n-- ARMOR BENEFIT PROJECTION (yardstick: %s [HP%d AC%d EV%d]; "
         "w_survive/w_resist=%.2g/%.2g) --\n",
         mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev,
         _skw("AP_ARM_SURVIVE", 1.0), _skw("AP_ARM_RESIST", 0.5));
+    body += make_stringf(
+        "   [known armour (whole dungeon + pack): %d identified + %d unidentified]\n",
+        kn_id, kn_unid);
 
     auto fI = [](int c, int p) { return c == p ? string("-")
                                     : make_stringf("%d->%d", c, p); };
@@ -1277,7 +1308,7 @@ static string _render_armor_table()
                 you.armour_class_scaled(100) / 100, you.evasion_scaled(100) / 100,
                 player_displayed_shield_class(), dieR_now);
 
-        vector<arm_cand> cands = _collect_slot_candidates(slot);
+        vector<arm_cand> cands = _collect_slot_candidates(slot, known);
         if (cands.empty())
         {
             if (!worn)
@@ -1328,28 +1359,26 @@ static string _render_armor_table()
     return body;
 }
 
-// Recompute + cache the armor table on a real trigger: branch change, a newly-seen
-// identified armour (cheap signature), or the AP_ARM_RECONSIDER_TURNS cadence.
+// Recompute + cache the armor table on a real trigger: branch change, newly-seen armour,
+// or the AP_ARM_RECONSIDER_TURNS cadence. CHEAP (runs every turn): hash inventory armour
+// identities + the count of items on the CURRENT level only (a newly-seen floor piece
+// lands on the current level, so its arrival flips the signature). Whole-dungeon
+// enumeration happens only on the actual recompute, in _render_armor_table.
 static int _armour_known_sig()
 {
     int sig = 0, n = 0;
-    for (ST_ItemIterator si; si; ++si)
-    {
-        if (si.shop() || si->base_type != OBJ_ARMOUR)
-            continue;
-        // identified pieces hash their full identity; unidentified (info-only) just
-        // their base type + a bit, so a newly-seen floor type still refreshes the table.
-        sig ^= si->is_identified()
-             ? si->sub_type * 131 + si->plus * 17 + (int) si->brand * 7 + 1
-             : si->sub_type * 131;
-        ++n;
-    }
     for (int i = 0; i < ENDOFPACK; ++i)
     {
         const item_def &x = you.inv[i];
         if (x.defined() && x.base_type == OBJ_ARMOUR && x.is_identified())
         { sig ^= x.sub_type * 131 + x.plus * 17 + (int) x.brand * 7 + 9001; ++n; }
     }
+    text_pattern matchall(".", true);
+    vector<stash_search_result> res;
+    StashTrack.get_matching_stashes(matchall, res, /*curr_lev=*/true);
+    for (const stash_search_result &r : res)
+        if (r.item.defined() && r.item.base_type == OBJ_ARMOUR && !r.shop)
+            ++n;
     return sig * 1000 + n;
 }
 static void _maybe_recompute_armor()

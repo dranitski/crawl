@@ -36,7 +36,9 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
 - Small engine hooks: **`end.cc`** (death telemetry), **`initfile.cc`** (`-autopilot` CLI flag),
   **`prompt.cc`** (auto-answer yes/no for unattended play), **`package.cc`** (save-file path for
   snapshots), **`shopping.cc/.h`** + **`player-stats.cc`** (helpers the bot reads),
-  **`Makefile`/`Makefile.obj`** (build `autopilot.o`).
+  **`stash.h`** (made `StashTracker::get_matching_stashes` public — visibility only — so the armour
+  projection can run the whole-dungeon "everything seen" query), **`Makefile`/`Makefile.obj`** (build
+  `autopilot.o`).
 - **`util/ap_tests/play_snapshot.sh`** — replay a snapshot by hand (copies it to a throwaway dir,
   launches crawl WITHOUT `-autopilot`).
 - **`util/ap_tests/.debug/`** (gitignored) — live dump: `latest.txt` (current decision, atomic) +
@@ -97,7 +99,10 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   depth archetype, and trains the single best at 100%. The dump's SKILL BENEFIT PROJECTION table
   shows it (`NOW` = current focus, `*` = would-pick). `AP_NO_AUTO_SKILLS` reverts to engine training.
 - **Armor projection + summon/equip (default ON):** mirrors skills — for every armour slot it
-  enumerates the KNOWN dungeon pieces (stash tracker, minus shops + inventory; deduped: artefacts
+  enumerates the KNOWN dungeon pieces via the **whole-dungeon stash search**
+  (`StashTrack.get_matching_stashes` with a match-all pattern — the same query Ctrl-F ".." runs; we
+  do NOT use `ST_ItemIterator`, which silently terminates early when a level's first stash is a
+  featureless feature → table collapsed to inventory-only) plus inventory, minus shops; deduped: artefacts
   each, else one-per-`(sub_type,ego)` keeping highest enchant), projects equipping each (AC/EV/SH via
   an exact content-swap of the worn item read through the engine getters; analytic for empty slots),
   scores by archetype `dieR` + net-new resist, and picks a per-slot winner. Table layout: a `[worn]`

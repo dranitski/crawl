@@ -267,10 +267,15 @@ public:
     void dump(const char *filename, bool identify = false) const;
 
     void remove_shop(const level_pos &pos);
-private:
+
+    // Public so callers (the autopilot's armour projection) can run the same
+    // whole-dungeon "everything ever seen" query the Ctrl-F ".." search uses, instead
+    // of ST_ItemIterator (which terminates early if a level's first stash is a
+    // featureless feature). curr_lev=true restricts to the current level.
     void get_matching_stashes(const base_pattern &search,
                               vector<stash_search_result> &results,
                               bool curr_lev = false) const;
+private:
     bool display_search_results(vector<stash_search_result> &results,
                                 bool& sort_by_dist,
                                 bool& filter_useless,
