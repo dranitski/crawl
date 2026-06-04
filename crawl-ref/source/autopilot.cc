@@ -742,13 +742,38 @@ struct archetype_info
     monster_type mt = MONS_PROGRAM_BUG;
     int hp = 1, ac = 0, ev = 0, speed = 10, to_hit = 0;
 };
+
+// Expected AC from the BODY ARMOUR a monster actually spawns wearing (mon-gear.cc
+// make_mons_armour). The class-data AC (me->AC) is 0 for armour-deriving humanoids
+// -- e.g. orc warrior, AC 0 in mon-data but it always spawns in chain mail/plate --
+// so without this bump the yardstick is unrealistically soft: monster::armour_bonus
+// adds property(armour, PARM_AC)+plus to AC, and with target AC~=0 the _post_ac term
+// gives big-base-damage weapons no advantage, over-rating fast/accurate low-damage
+// weapons (a +N hand axe out-scoring a war axe). Only types that DO spawn armoured
+// get a bump; natural animals (wolf/troll/yak/gnoll) return 0 -- their class AC is
+// already real. AC read from engine data; enchant left at +0 (random, ~0 at depth).
+static int _archetype_worn_ac(monster_type mt)
+{
+    switch (mt)
+    {
+    // make_mons_armour: random_choose(ARM_CHAIN_MAIL, ARM_PLATE_ARMOUR) -> mean AC
+    case MONS_ORC_WARRIOR:
+    case MONS_ORC_KNIGHT:
+    case MONS_ORC_WARLORD:
+        return (armour_prop(ARM_CHAIN_MAIL, PARM_AC)
+                + armour_prop(ARM_PLATE_ARMOUR, PARM_AC)) / 2;
+    default:
+        return 0;
+    }
+}
+
 static archetype_info _archetype()
 {
     archetype_info a;
     a.mt = _depth_archetype();
     const monsterentry *me = get_monster_data(a.mt);
     a.hp     = max(1, mons_avg_hp(a.mt));
-    a.ac     = me ? me->AC : 0;
+    a.ac     = (me ? me->AC : 0) + _archetype_worn_ac(a.mt);
     a.ev     = me ? me->ev : 0;
     a.speed  = (me && me->speed > 0) ? me->speed : 10;
     a.to_hit = mon_to_hit_base(mons_class_hit_dice(a.mt),
