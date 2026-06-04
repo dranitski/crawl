@@ -136,7 +136,12 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
     **strength** moves BOTH **dieR** (str shrinks the body-armour EV penalty — `adjusted_body_armour_penalty`
     ÷ (str+3) — at x100 EV precision so the sub-integer gain survives) AND **killR** (str → melee DPR); it
     does NOT touch HP. **Dexterity** → EV + dex-weapon DPR; **protection/evasion** → flat AC/EV → dieR;
-    **slaying** → +dam/+to-hit → killR. Other rings show `-`. Ranking score stays `_jewellery_score`.
+    **slaying** → +dam/+to-hit → killR. Other rings show `-`. **HYBRID score (`_jewel_value`):** combat
+    rings (protection/evasion/strength/dex/slaying) score by the REAL `_proj_score` (dieR+killR, same units
+    as armour/weapon); resist/utility rings (rPois/rF/willpower/reflection/regen/…) keep the
+    `_jewellery_score` heuristic. The same `_jewel_value` drives the would-wear winner pick AND the
+    `_jewel_actionable` / weakest-worn-jewel checks so they always agree. (Shop buy-priority still uses the
+    raw heuristic — a separate purchasing concern.)
     The jewel `would wear` mark is gated on `_jewel_actionable` (slot free or out-scores the weakest worn
     jewel) so a ring behind a full higher-scoring slot is never falsely marked.
     Recomputed + CACHED per domain on a real trigger (gear-signature flip / branch change /

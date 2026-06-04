@@ -925,6 +925,27 @@ static proj_stats _stats_with_jewel(const archetype_info &a,
     return s;
 }
 
+// A jewel's combat-relevant deltas: flat AC/EV (protection/evasion), stat (strength/dex),
+// slaying. Returns true if the piece has any -> it gets the REAL combat projection
+// (_proj_score over dieR+killR); false (resist/utility/unid) -> the _jewellery_score heuristic.
+static bool _jewel_combat_deltas(const item_def &it, int &dstr, int &ddex,
+                                 int &dac, int &dev, int &dslay)
+{
+    dstr=ddex=dac=dev=dslay=0;
+    if (it.base_type != OBJ_JEWELLERY || !it.is_identified())
+        return false;
+    switch (it.sub_type)
+    {
+    case RING_PROTECTION: dac   = it.plus; break;
+    case RING_EVASION:    dev   = it.plus; break;
+    case RING_STRENGTH:   dstr  = it.plus; break;
+    case RING_DEXTERITY:  ddex  = it.plus; break;
+    case RING_SLAYING:    dslay = it.plus; break;
+    default: return false;
+    }
+    return (dstr || ddex || dac || dev || dslay);
+}
+
 // Unified score weights. New names AP_W_*; the old AP_SKW_* / AP_ARM_* names are honoured
 // as back-compat aliases (same defaults), so existing tuning knobs keep working.
 static double _w(const char *primary, const char *alias, double def)
@@ -1470,6 +1491,7 @@ static vector<proj_cand> _enumerate_domain(const proj_domain &dom,
 }
 
 static int _jewellery_score(const item_def &it);   // defined below (~2884); heuristic
+static double _jewel_value(const item_def &it);     // hybrid: real proj_score, else heuristic
 static bool _jewel_actionable(equipment_slot slot, const item_def &it);  // defined below
 
 // Kind-dispatched projection filling cur/proj/score for one candidate. PK_SKILL injects
@@ -1499,34 +1521,25 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
         // top of current defences (worn rows skipped -- already included in cur).
         c.cur  = _read_stats(a);   // live state (with everything currently worn)
         c.proj = c.cur;
-        if (c.real.is_identified())
+        int dstr=0, ddex=0, dac=0, dev=0, dslay=0;
+        const bool combat = _jewel_combat_deltas(c.real, dstr, ddex, dac, dev, dslay);
+        if (combat)
         {
-            int dac=0, dev=0, dstr=0, ddex=0, dslay=0;
-            switch (c.real.sub_type)
-            {
-            case RING_PROTECTION: dac   = c.real.plus; break;   // +AC (flat) -> dieR
-            case RING_EVASION:    dev   = c.real.plus; break;   // +EV (flat) -> dieR
-            case RING_STRENGTH:   dstr  = c.real.plus; break;   // +Str -> EV (armour penalty) + DPR
-            case RING_DEXTERITY:  ddex  = c.real.plus; break;   // +Dex -> EV + dex-weapon DPR
-            case RING_SLAYING:    dslay = c.real.plus; break;   // +dam & +to-hit -> killR
-            default: break;
-            }
-            if (dac || dev || dstr || ddex || dslay)
-            {
-                // Columns = this ring's marginal effect, WITHOUT it -> WITH it. Candidate
-                // (live excludes it): without=live, with=live+ring. Worn (live includes it):
-                // without=live-ring, with=live -- so a worn ring's row shows what it is
-                // currently buying. _stats_with_jewel reads the REAL getters under the stat
-                // shift, so strength's EV-penalty effect (-> dieR) AND damage (-> killR) are
-                // both captured exactly.
-                const int mWo = c.worn ? -1 : 0;
-                const int mWi = c.worn ?  0 : 1;
-                c.cur  = _stats_with_jewel(a, mWo*dstr, mWo*ddex, mWo*dac, mWo*dev, mWo*dslay);
-                c.proj = _stats_with_jewel(a, mWi*dstr, mWi*ddex, mWi*dac, mWi*dev, mWi*dslay);
-            }
+            // Columns = this ring's marginal effect, WITHOUT it -> WITH it. Candidate
+            // (live excludes it): without=live, with=live+ring. Worn (live includes it):
+            // without=live-ring, with=live -- so a worn ring's row shows what it is currently
+            // buying. _stats_with_jewel reads the REAL getters under the stat shift, so
+            // strength's EV-penalty effect (-> dieR) AND damage (-> killR) are both exact.
+            const int mWo = c.worn ? -1 : 0;
+            const int mWi = c.worn ?  0 : 1;
+            c.cur  = _stats_with_jewel(a, mWo*dstr, mWo*ddex, mWo*dac, mWo*dev, mWo*dslay);
+            c.proj = _stats_with_jewel(a, mWi*dstr, mWi*ddex, mWi*dac, mWi*dev, mWi*dslay);
         }
         c.heur = _jewellery_score(c.real);
-        c.score = c.heur;
+        // HYBRID score: combat rings by the real projection (same dieR+killR units as the
+        // armour/weapon domains); resist/utility rings (rPois/rF/willpower/reflection/...) by
+        // the heuristic. _jewel_value mirrors this for the actionability / weakest-worn checks.
+        c.score = combat ? _proj_score(c.cur, c.proj, 0) : c.heur;
         return;
     }
     if (c.kind == PK_WEAPON)
@@ -3207,6 +3220,22 @@ static int _jewellery_score(const item_def &it)
     }
 }
 
+// HYBRID jewel value (the single comparator used for ranking, the would-wear winner pick, and
+// the actionability / weakest-worn-jewel checks -- so all of them agree). A combat ring
+// (protection/evasion/strength/dex/slaying) is worth its REAL marginal projection: _proj_score
+// over the dieR (AC/EV, incl. strength's armour-EV-penalty effect) + killR (str/dex/slaying ->
+// DPR) it buys on top of the current state -- same units as the armour/weapon/skill domains. A
+// resist/utility ring (rPois/rF/willpower/reflection/regen/...) has no dieR/killR handle, so it
+// keeps the _jewellery_score heuristic. The two scales (~5-40) are broadly comparable.
+static double _jewel_value(const item_def &it)
+{
+    int ds, dd, da, de, dl;
+    if (!_jewel_combat_deltas(it, ds, dd, da, de, dl))
+        return _jewellery_score(it);
+    const archetype_info a = _archetype();
+    return _proj_score(_read_stats(a), _stats_with_jewel(a, ds, dd, da, de, dl), 0);
+}
+
 // True if `x` is the same equippable piece as the known `w` (identity, not instance).
 static bool _same_piece(const item_def &x, const item_def &w)
 {
@@ -3291,9 +3320,9 @@ static bool _jewel_slot_free(equipment_slot slot)
 // Weakest-scoring currently-worn piece of a jewellery slot-type (for a full-slot swap).
 static item_def *_weakest_worn_jewel(equipment_slot slot)
 {
-    item_def *worst = nullptr; int worst_v = INT_MAX;
+    item_def *worst = nullptr; double worst_v = 1e18;
     for (item_def *j : you.equipment.get_slot_items(slot))
-        if (j) { const int v = _jewellery_score(*j); if (v < worst_v) { worst_v = v; worst = j; } }
+        if (j) { const double v = _jewel_value(*j); if (v < worst_v) { worst_v = v; worst = j; } }
     return worst;
 }
 
@@ -3307,7 +3336,7 @@ static bool _jewel_actionable(equipment_slot slot, const item_def &it)
     if (_jewel_slot_free(slot))
         return true;
     const item_def *weak = _weakest_worn_jewel(slot);
-    return weak && _jewellery_score(it) > _jewellery_score(*weak);
+    return weak && _jewel_value(it) > _jewel_value(*weak);
 }
 
 // UNIFIED GEAR ACT (default ON; AP_NO_ARMOR_PROJ disables). Acts on the cached per-domain
@@ -3385,7 +3414,7 @@ static command_type _policy_equip_gear()
                 else if (best->kind == PK_JEWEL && !_jewel_slot_free(best->slot))
                 {
                     item_def *weak = _weakest_worn_jewel(best->slot);
-                    if (weak && _jewellery_score(best->it) > _jewellery_score(*weak))
+                    if (weak && _jewel_value(best->it) > _jewel_value(*weak))
                     {
                         const string wn = weak->name(DESC_PLAIN, false, true);
                         unequip_item(*weak, false, false);
