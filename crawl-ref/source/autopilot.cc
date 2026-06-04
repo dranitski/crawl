@@ -889,6 +889,42 @@ static proj_stats _read_stats(const archetype_info &a)
     return s;
 }
 
+// Full proj_stats for a HYPOTHETICAL stat/AC/EV/slaying shift -- the exact, all-effects-
+// captured projection for a jewellery piece. Stat deltas (dstr/ddex) are applied to
+// you.base_stats so the REAL engine getters recompute every downstream effect: strength
+// lowers the body-armour EV penalty (adjusted_body_armour_penalty divides by str+3) AND
+// raises melee damage; dexterity raises EV and dex-weapon damage. Flat AC/EV (rings of
+// protection/evasion -- not stats) and slaying (+dam & +to-hit) are added as deltas. The
+// base-stat bump is restored before returning. RNG-free (evasion_scaled(100) is exact).
+static proj_stats _stats_with_jewel(const archetype_info &a,
+        int dstr, int ddex, int dac, int dev, int dslay)
+{
+    const int8_t s0 = you.base_stats[STAT_STR];
+    const int8_t d0 = you.base_stats[STAT_DEX];
+    you.base_stats[STAT_STR] = (int8_t) min((int) MAX_STAT_VALUE, s0 + dstr);
+    you.base_stats[STAT_DEX] = (int8_t) min((int) MAX_STAT_VALUE, d0 + ddex);
+
+    proj_stats s;
+    s.dpr = _our_raw_dpr();
+    s.acc = _our_to_hit_pool() + dslay;
+    s.hp  = get_real_hp(true, false);
+    s.ac  = you.armour_class_scaled(100) / 100 + dac;
+    // EV at x100 precision for dieR -- strength's EV gain (a reduced body-armour penalty)
+    // is often sub-integer and would vanish if truncated before the incoming-DPR roll.
+    const int ev_scaled = you.evasion_scaled(100) + dev * 100;
+    s.ev  = ev_scaled / 100;            // integer EV for display
+    s.sh  = player_displayed_shield_class();
+    const int sh_raw = player_shield_class(1, false);
+    const double inc = _archetype_incoming_dpr_def(a, s.ac, ev_scaled, sh_raw);
+    const double od  = _our_dpr_vs_adj(a.ac, a.ev, 0, 0, dslay);   // str/dex via base_stats
+    s.dieR  = inc > 0.01 ? s.hp / inc : 999.0;
+    s.killR = od  > 0.01 ? a.hp / od  : 999.0;
+
+    you.base_stats[STAT_STR] = s0;
+    you.base_stats[STAT_DEX] = d0;
+    return s;
+}
+
 // Unified score weights. New names AP_W_*; the old AP_SKW_* / AP_ARM_* names are honoured
 // as back-compat aliases (same defaults), so existing tuning knobs keep working.
 static double _w(const char *primary, const char *alias, double def)
@@ -1468,35 +1504,25 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
             int dac=0, dev=0, dstr=0, ddex=0, dslay=0;
             switch (c.real.sub_type)
             {
-            case RING_PROTECTION: dac   = c.real.plus; break;   // +AC  -> dieR (survival)
-            case RING_EVASION:    dev   = c.real.plus; break;   // +EV  -> dieR (survival)
-            case RING_STRENGTH:   dstr  = c.real.plus; break;   // +Str -> DPR  -> killR (offense)
-            case RING_DEXTERITY:  ddex  = c.real.plus; break;   // +Dex -> DPR (dex-weapons) -> killR
+            case RING_PROTECTION: dac   = c.real.plus; break;   // +AC (flat) -> dieR
+            case RING_EVASION:    dev   = c.real.plus; break;   // +EV (flat) -> dieR
+            case RING_STRENGTH:   dstr  = c.real.plus; break;   // +Str -> EV (armour penalty) + DPR
+            case RING_DEXTERITY:  ddex  = c.real.plus; break;   // +Dex -> EV + dex-weapon DPR
             case RING_SLAYING:    dslay = c.real.plus; break;   // +dam & +to-hit -> killR
-            default: break;                                     // str does NOT change HP -> dieR
+            default: break;
             }
             if (dac || dev || dstr || ddex || dslay)
             {
                 // Columns = this ring's marginal effect, WITHOUT it -> WITH it. Candidate
                 // (live excludes it): without=live, with=live+ring. Worn (live includes it):
                 // without=live-ring, with=live -- so a worn ring's row shows what it is
-                // currently buying. mWo/mWi are the multipliers that reach each scenario.
+                // currently buying. _stats_with_jewel reads the REAL getters under the stat
+                // shift, so strength's EV-penalty effect (-> dieR) AND damage (-> killR) are
+                // both captured exactly.
                 const int mWo = c.worn ? -1 : 0;
                 const int mWi = c.worn ?  0 : 1;
-                const int sh = player_shield_class(1, false);
-                // survival: AC/EV -> dieR
-                const int ac_wo=c.cur.ac+mWo*dac, ev_wo=c.cur.ev+mWo*dev;
-                const int ac_wi=c.cur.ac+mWi*dac, ev_wi=c.cur.ev+mWi*dev;
-                const double inc_wo=_archetype_incoming_dpr_def(a, ac_wo, ev_wo*100, sh);
-                const double inc_wi=_archetype_incoming_dpr_def(a, ac_wi, ev_wi*100, sh);
-                c.cur.ac=ac_wo; c.cur.ev=ev_wo; c.proj.ac=ac_wi; c.proj.ev=ev_wi;
-                c.cur.dieR  = inc_wo>0.01 ? c.cur.hp /inc_wo : 999.0;
-                c.proj.dieR = inc_wi>0.01 ? c.proj.hp/inc_wi : 999.0;
-                // offense: Str/Dex/slaying -> DPR -> killR
-                const double od_wo=_our_dpr_vs_adj(a.ac, a.ev, mWo*dstr, mWo*ddex, mWo*dslay);
-                const double od_wi=_our_dpr_vs_adj(a.ac, a.ev, mWi*dstr, mWi*ddex, mWi*dslay);
-                c.cur.killR  = od_wo>0.01 ? a.hp/od_wo : 999.0;
-                c.proj.killR = od_wi>0.01 ? a.hp/od_wi : 999.0;
+                c.cur  = _stats_with_jewel(a, mWo*dstr, mWo*ddex, mWo*dac, mWo*dev, mWo*dslay);
+                c.proj = _stats_with_jewel(a, mWi*dstr, mWi*ddex, mWi*dac, mWi*dev, mWi*dslay);
             }
         }
         c.heur = _jewellery_score(c.real);

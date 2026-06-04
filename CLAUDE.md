@@ -131,10 +131,12 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
     as `[worn]` rows** (added in `_enumerate_domain`, excluded from winner selection) — NOT named in the
     title — so the baseline is a row alongside the alternatives. The acted winner is marked `<- would train`
     / `would wear` / `would wield`. **Jewel tables** show `AC EV dieR killR score`, each col the ring's
-    marginal effect WITHOUT→WITH it (worn rows show what they currently buy): protection/evasion → real
-    **dieR** (analytic AC/EV via `_archetype_incoming_dpr_def`); strength/dexterity/slaying → real **killR**
-    (DPR recomputed with the stat/slaying delta via `_our_dpr_vs_adj` — note str affects DPR not HP, so it
-    moves killR, NOT dieR); other rings show `-` and rank by `_jewellery_score` (still the ranking score).
+    marginal effect WITHOUT→WITH it (worn rows show what they currently buy). `_stats_with_jewel` bumps
+    `you.base_stats` and reads the REAL getters, so EVERY stat effect is captured exactly: a ring of
+    **strength** moves BOTH **dieR** (str shrinks the body-armour EV penalty — `adjusted_body_armour_penalty`
+    ÷ (str+3) — at x100 EV precision so the sub-integer gain survives) AND **killR** (str → melee DPR); it
+    does NOT touch HP. **Dexterity** → EV + dex-weapon DPR; **protection/evasion** → flat AC/EV → dieR;
+    **slaying** → +dam/+to-hit → killR. Other rings show `-`. Ranking score stays `_jewellery_score`.
     The jewel `would wear` mark is gated on `_jewel_actionable` (slot free or out-scores the weakest worn
     jewel) so a ring behind a full higher-scoring slot is never falsely marked.
     Recomputed + CACHED per domain on a real trigger (gear-signature flip / branch change /
