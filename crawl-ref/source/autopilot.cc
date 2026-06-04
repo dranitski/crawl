@@ -1216,6 +1216,7 @@ struct proj_cand
     level_pos  where;                // physical location (gear)
     bool       in_inv = false;
     bool       ided = true;          // false => unid floor piece (info only)
+    bool       worn = false;         // currently equipped -> shown as a baseline row, never a winner
     equipment_slot slot = SLOT_UNUSED;
     // projection results
     proj_stats cur, proj;
@@ -1373,10 +1374,38 @@ static vector<proj_cand> _enumerate_domain(const proj_domain &dom,
     };
     for (const known_item &kk : known)
         consider(kk.it, kk.where, kk.in_inv);
+
+    // The `matches` predicate skips equipped items, so the currently-worn/wielded piece(s)
+    // would otherwise never get a row. Add them explicitly (flagged `worn`) so the table
+    // lists the baseline being compared against as a row instead of only naming it in the
+    // header. Worn rows are excluded from winner selection in _render_domain.
+    {
+        vector<item_def*> wornv;
+        if (dom.kind == PK_WEAPON)
+        {
+            if (item_def *w = you.weapon())
+                wornv.push_back(w);
+        }
+        else if (dom.kind == PK_ARMOUR || dom.kind == PK_JEWEL)
+        {
+            for (item_def *w : you.equipment.get_slot_items(dom.slot))
+                if (w)
+                    wornv.push_back(w);
+        }
+        for (item_def *w : wornv)
+        {
+            proj_cand c; c.kind = dom.kind; c.slot = dom.slot;
+            c.disp = *w; c.real = *w; c.in_inv = true; c.worn = true;
+            c.where = level_pos(level_id::current(), you.pos());
+            c.ided = w->is_identified();
+            out.push_back(c);
+        }
+    }
     return out;
 }
 
 static int _jewellery_score(const item_def &it);   // defined below (~2884); heuristic
+static bool _jewel_actionable(equipment_slot slot, const item_def &it);  // defined below
 
 // Kind-dispatched projection filling cur/proj/score for one candidate. PK_SKILL injects
 // +N skill-points; PK_ARMOUR uses the content-swap/analytic _project_armour. PK_WEAPON
@@ -1397,10 +1426,37 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
     }
     if (c.kind == PK_JEWEL)
     {
-        // Ring/amulet effects (slaying/str/resist) are baked into you.stat[] at equip
-        // time, so the content-swap can't read them -> score by the existing heuristic.
-        c.cur  = _read_stats(a);
+        // Most ring/amulet effects (slaying/str/resist) are baked into you.stat[] at equip
+        // time, invisible to a content-swap -> ranked by the heuristic (the score column).
+        // BUT rings of protection/evasion give a flat AC/EV we CAN apply analytically, so
+        // the table can show their real SURVIVAL value (dieR) alongside str/other rings
+        // (which correctly show no dieR change). Marginal model: this ring's AC/EV added on
+        // top of current defences (worn rows skipped -- already included in cur).
+        c.cur  = _read_stats(a);   // live defences (with everything currently worn)
         c.proj = c.cur;
+        if (c.real.is_identified())
+        {
+            int dac = 0, dev = 0;
+            if (c.real.sub_type == RING_PROTECTION) dac = c.real.plus;
+            else if (c.real.sub_type == RING_EVASION) dev = c.real.plus;
+            if (dac || dev)
+            {
+                // dieR column = this ring's marginal survival contribution, defences
+                // WITHOUT it -> WITH it. Candidate (not worn): without=live, with=live+ring.
+                // Worn: without=live-ring, with=live (so a worn protection/evasion ring shows
+                // the survival it is currently buying). Lets str/protection/evasion compare.
+                int wo_ac, wo_ev, wi_ac, wi_ev;
+                if (c.worn) { wi_ac=c.cur.ac; wi_ev=c.cur.ev; wo_ac=c.cur.ac-dac; wo_ev=c.cur.ev-dev; }
+                else        { wo_ac=c.cur.ac; wo_ev=c.cur.ev; wi_ac=c.cur.ac+dac; wi_ev=c.cur.ev+dev; }
+                const int sh = player_shield_class(1, false);
+                const double inc_wo = _archetype_incoming_dpr_def(a, wo_ac, wo_ev*100, sh);
+                const double inc_wi = _archetype_incoming_dpr_def(a, wi_ac, wi_ev*100, sh);
+                c.cur.ac = wo_ac;  c.cur.ev = wo_ev;
+                c.proj.ac = wi_ac; c.proj.ev = wi_ev;
+                c.cur.dieR  = inc_wo > 0.01 ? c.cur.hp  / inc_wo : 999.0;
+                c.proj.dieR = inc_wi > 0.01 ? c.proj.hp / inc_wi : 999.0;
+            }
+        }
         c.heur = _jewellery_score(c.real);
         c.score = c.heur;
         return;
@@ -1467,30 +1523,35 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
         return body;
     }
 
-    // --- gear domains ---
-    // Weapon lives in its own slot (the domain carries SLOT_UNUSED), so read the wielded
-    // item directly; armour/jewellery read their equipment slot.
-    item_def *worn = dom.kind == PK_WEAPON ? you.weapon()
-                                           : you.equipment.get_first_slot_item(dom.slot);
-    body += make_stringf("\n%s  (%s: %s)\n", dom.title,
-                dom.kind==PK_WEAPON ? "wielded" : "worn",
-                worn ? worn->name(DESC_PLAIN).c_str() : "none");
+    // --- gear domains --- the currently-worn/wielded piece(s) are listed as `[worn]` rows
+    // (added in _enumerate_domain), not named in the header.
+    body += make_stringf("\n%s\n", dom.title);
 
     if (dom.kind == PK_JEWEL)
     {
-        body += make_stringf("  %-26s %-10s %8s\n", "option", "loc", "score");
+        body += make_stringf("  %-26s %-10s %-8s %-8s %-12s %8s\n",
+                    "option", "loc", "AC", "EV", "dieR", "score");
+        // Winner = highest-scoring non-worn IDED candidate that is ACTUALLY wearable (slot
+        // free or it out-scores the weakest worn jewel). Without the actionability gate a
+        // ring behind a full, higher-scoring slot (e.g. +6 ring of strength behind worn
+        // protection+evasion) was falsely marked "would wear" though it never gets equipped.
         int wi=-1; double wbest=0.0001;
         for (size_t i=0;i<cands.size();++i)
-            if (cands[i].ided && cands[i].score > wbest) { wbest=cands[i].score; wi=(int) i; }
+            if (!cands[i].worn && cands[i].ided && cands[i].score > wbest
+                && _jewel_actionable(dom.slot, cands[i].real))
+            { wbest=cands[i].score; wi=(int) i; }
         for (size_t i=0;i<cands.size();++i)
         {
             const proj_cand &c = cands[i];
-            const string loc = c.in_inv ? "pack" : c.where.id.describe();
-            if (!c.ided) { body += make_stringf("  %-26s [%s, unid -- grabbed on explore]\n",
+            const string loc = c.worn ? "worn" : c.in_inv ? "pack" : c.where.id.describe();
+            if (!c.ided) { body += make_stringf("  %-26s %-10s [unid -- grabbed on explore]\n",
                                 c.disp.name(DESC_PLAIN).c_str(), loc.c_str()); continue; }
-            body += make_stringf("  %-26s %-10s %8.0f%s\n",
-                        c.real.name(DESC_PLAIN).c_str(), loc.c_str(), c.score,
-                        (int) i==wi ? "  <- would wear" : "");
+            const char *mark = c.worn ? "  [worn]"
+                             : ((int) i==wi ? "  <- would wear" : "");
+            body += make_stringf("  %-26s %-10s %-8s %-8s %-12s %8.0f%s\n",
+                        c.real.name(DESC_PLAIN).c_str(), loc.c_str(),
+                        fI(c.cur.ac,c.proj.ac).c_str(), fI(c.cur.ev,c.proj.ev).c_str(),
+                        fL(c.cur.dieR,c.proj.dieR).c_str(), c.score, mark);
         }
         if (wi>=0){ have_winner=true; winner.kind=PK_JEWEL; winner.slot=dom.slot;
                     winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=cands[wi].score; }
@@ -1504,14 +1565,15 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
         : make_stringf("  %-26s %-8s %-8s %-8s %-12s %8s\n","option","AC","EV","SH","dieR","score");
     int wi=-1; double wbest=0.0001;
     for (size_t i=0;i<cands.size();++i)
-        if (cands[i].ided && cands[i].score > wbest) { wbest=cands[i].score; wi=(int) i; }
+        if (!cands[i].worn && cands[i].ided && cands[i].score > wbest) { wbest=cands[i].score; wi=(int) i; }
     for (size_t i=0;i<cands.size();++i)
     {
         const proj_cand &c = cands[i];
-        const string loc = c.in_inv ? "pack" : c.where.id.describe();
+        const string loc = c.worn ? "worn" : c.in_inv ? "pack" : c.where.id.describe();
         if (!c.ided){ body += make_stringf("  %-26s [%s, unid -- assume +0; grabbed on explore]\n",
                             c.disp.name(DESC_PLAIN).c_str(), loc.c_str()); continue; }
-        const char *mark = (int) i==wi ? (wpn ? "  <- would wield" : "  <- would wear") : "";
+        const char *mark = c.worn ? "  [worn]"
+                         : ((int) i==wi ? (wpn ? "  <- would wield" : "  <- would wear") : "");
         if (wpn)
             body += make_stringf("  %-26s %-7s %-7s %-12s %+8.2f%s\n",
                         c.real.name(DESC_PLAIN).c_str(),
@@ -6116,6 +6178,27 @@ static command_type _decide()
     g_ap_last.pol     = pol ? pol : "?";
     g_ap_last.why     = g_ap_why;
     _runlog_tick(result, pol);
+
+    // PERIODIC CHECKPOINT: snapshot the live game every CRAWL_AP_CHECKPOINT_TURNS turns
+    // (default 200; set 0 to disable -- e.g. unattended sweeps that shouldn't fill the
+    // snapshot dir) so a bad decision can be replayed from the nearest prior checkpoint.
+    // Fires once when the turn counter crosses a multiple of the interval (handles the
+    // multi-turn jumps when the engine runs autoexplore/travel between autopilot calls).
+    {
+        static int s_chk_interval = -1;     // <0 = unread; resolved once from the env
+        static int s_chk_last     = 0;      // turn of the last checkpoint
+        if (s_chk_interval < 0)
+        {
+            const char *e = getenv("CRAWL_AP_CHECKPOINT_TURNS");
+            s_chk_interval = e ? atoi(e) : 200;
+            if (s_chk_interval < 0) s_chk_interval = 0;
+        }
+        if (s_chk_interval > 0 && you.num_turns - s_chk_last >= s_chk_interval)
+        {
+            s_chk_last = you.num_turns;
+            autopilot_snapshot();
+        }
+    }
 
     // SPIN DIAGNOSTIC (AP_SPIN_DIAG): when the busy-loop counter climbs, dump the
     // exact refused command + situation so the wedge can be root-caused.

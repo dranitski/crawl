@@ -39,7 +39,9 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
   **`prompt.cc`** (auto-answer yes/no for unattended play), **`package.cc`** (save-file path for
   snapshots), **`shopping.cc/.h`** + **`player-stats.cc`** (helpers the bot reads),
   **`stash.h`** (made `StashTracker::get_matching_stashes` public — visibility only — so the gear
-  projection can run the whole-dungeon "everything seen" query), **`Makefile`/`Makefile.obj`** (build
+  projection can run the whole-dungeon "everything seen" query), **`travel.cc`/`delay.cc`** (removed the
+  `kbhit()` "Key pressed, stopping <run>" interrupt so a stray key / hand-stepping never aborts a
+  multi-turn explore/travel/rest; genuine safety stops kept), **`Makefile`/`Makefile.obj`** (build
   `autopilot.o`).
 - **`util/ap_tests/play_snapshot.sh`** — replay a snapshot by hand (copies it to a throwaway dir,
   launches crawl WITHOUT `-autopilot`).
@@ -125,10 +127,16 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
     100% training to the winner. Caches refresh after each act. `AP_NO_ARMOR_PROJ` keeps the tables but
     stops the acting; `AP_NO_AUTO_SKILLS` reverts skills to engine training.
   - **Table:** one shared `-- BENEFIT PROJECTION (yardstick …; w_surv/kill/res = …) [known: N id + M unid] --`
-    header, then one aligned, headered block per domain; the winner row is marked `<- would train` /
-    `would wear` / `would wield` (no `NOW`, no `[worn]` tag, no per-table yardstick). Recomputed + CACHED
-    per domain on a real trigger (gear-signature flip / branch change / `AP_ARM_RECONSIDER_TURNS`) and
-    after each act; **Ctrl-D force-recomputes** all of it (`autopilot_recompute_projections(force)`).
+    header, then one aligned, headered block per domain. The **currently-worn/wielded piece(s) are listed
+    as `[worn]` rows** (added in `_enumerate_domain`, excluded from winner selection) — NOT named in the
+    title — so the baseline is a row alongside the alternatives. The acted winner is marked `<- would train`
+    / `would wear` / `would wield`. **Jewel tables** show `AC EV dieR score`: protection/evasion rings get
+    a real analytic **survival** projection (their flat AC/EV applied → dieR, shown without→with the ring),
+    so str/protection/evasion compare on survival; other rings show `-` (no AC/EV) and rank by the
+    `_jewellery_score` heuristic. The jewel `would wear` mark is gated on `_jewel_actionable` (slot free or
+    out-scores the weakest worn jewel) so a ring behind a full higher-scoring slot is never falsely marked.
+    Recomputed + CACHED per domain on a real trigger (gear-signature flip / branch change /
+    `AP_ARM_RECONSIDER_TURNS`) and after each act; **Ctrl-D force-recomputes** all of it.
 - **GAME-LOGIC HACK — true-move materialize (`_ap_take_item`):** the gear system deliberately VIOLATES
   the "ordinary commands only" principle to avoid cross-level walks: it **physically relocates** the
   winning known item into inventory at zero turn cost — `level_excursion` to the item's level (in-memory,
@@ -150,9 +158,11 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   `CRAWL_AP_SNAP_DIR` (snapshots), `CRAWL_AUTOPILOT_DELAY=<ms>` (pace), `CRAWL_AUTOPILOT_FAST=1`
   (no rendering), `CRAWL_AUTOPILOT_TELEMETRY=<path>` (JSONL telemetry; keep ON consistently — not
   RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog),
-  `CRAWL_AP_RUNLOG=<path>` (human-readable per-turn event log: `<turn> [SYSTEM] text`;
-  systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL + an end-state dump (INVENTORY/WORN/TABLES)
-  on death AND on watchdog/terminate, prefixed DEATH/TERMINATE; off when unset).
+  `CRAWL_AP_CHECKPOINT_TURNS` (auto-snapshot cadence, default 200; 0 disables — set 0 for
+  unattended sweeps so `.snapshots` isn't filled), `CRAWL_AP_RUNLOG=<path>` (human-readable
+  per-turn event log: `<turn> [SYSTEM] text`; systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL/FEATURE
+  (FEATURE = newly-known portals/branches/Temple/altars from map memory) + an end-state dump
+  (INVENTORY/WORN/TABLES) on death AND on watchdog/terminate, prefixed DEATH/TERMINATE; off when unset).
 - **Benefit projection (shared):** `AP_W_SURVIVE` / `AP_W_KILL` / `AP_W_RESIST` (unified score weights,
   default 1 / 20 / 0.5; old `AP_SKW_SURVIVE`/`AP_SKW_KILL`/`AP_ARM_RESIST` honoured as aliases),
   `AP_ARM_RECONSIDER_TURNS` (200; recompute cadence for ALL domains), `AP_SKILL_PROJECT_XP` (override the
