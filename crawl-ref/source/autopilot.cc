@@ -4831,7 +4831,9 @@ static void _runlog_tick(command_type chosen, const char *policy)
 void autopilot_record_death(const scorefile_entry &se)
 {
     FILE *f = _telem_file();
-    if (!f)
+    // The JSONL telemetry record and the human-readable run-log death dump are gated
+    // independently; bail only if NEITHER sink is enabled.
+    if (!f && !_runlog_file())
         return;
 
     const level_id here = level_id::current();
@@ -4841,6 +4843,8 @@ void autopilot_record_death(const scorefile_entry &se)
     const int dtype = se.get_death_type();
     const string cause = se.death_description(scorefile_entry::DDV_LOGVERBOSE);
 
+    if (f)
+    {
     fprintf(f,
         "{\"k\":\"death\",\"turn\":%d,\"place\":%s,\"br\":%d,\"lvl\":%d,"
         "\"xl\":%d,\"runes\":%d,\"dtype\":%d,\"cause\":%s,"
@@ -4859,6 +4863,64 @@ void autopilot_record_death(const scorefile_entry &se)
         d.n, d.adjacent, d.nearest, d.max_threat, d.sum_threat, d.list.c_str(),
         _resource_json().c_str(), _hp_window_json().c_str());
     fflush(f);
+    }
+
+    // Rich human-readable death dump for the equip/drop/skill audit (CRAWL_AP_RUNLOG).
+    if (_runlog_file())
+    {
+        _runlog("DEATH", "%s | turn %d %s XL%d HP%d/%d AC%d EV%d SH%d str%d int%d dex%d",
+                cause.c_str(), you.num_turns, here.describe().c_str(),
+                you.experience_level, you.hp, you.hp_max,
+                you.armour_class(), you.evasion(), player_shield_class(1, false),
+                you.strength(), you.intel(), you.dex());
+
+        // Every carried item by true identity; equipped marked.
+        string worn;
+        for (int i = 0; i < ENDOFPACK; ++i)
+        {
+            const item_def &it = you.inv[i];
+            if (!it.defined())
+                continue;
+            const bool eq = item_is_equipped(it);
+            _runlog("INVENTORY", "%s%s", it.name(DESC_INVENTORY, false, true).c_str(),
+                    eq ? "  [equipped]" : "");
+            if (eq)
+                worn += make_stringf("%s%s", worn.empty() ? "" : " | ",
+                                     it.name(DESC_PLAIN, false, true).c_str());
+        }
+        _runlog("WORN", "%s", worn.empty() ? "(nothing equipped)" : worn.c_str());
+
+        // Full benefit-projection tables, force-recomputed at the death state, so each
+        // domain's winner row reflects what the bot SHOULD have worn/wielded/trained.
+        autopilot_recompute_projections(true);
+        const archetype_info a = _archetype();
+        int kid = 0, kun = 0; vector<known_item> kn; _all_known_items(kn);
+        for (const known_item &k : kn)
+            if (k.it.base_type == OBJ_ARMOUR || k.it.base_type == OBJ_WEAPONS
+                || k.it.base_type == OBJ_JEWELLERY)
+                (k.it.is_identified() ? kid : kun)++;
+        _runlog("TABLES", "yardstick %s [HP%d AC%d EV%d]  w_surv/kill/res=%.2g/%.2g/%.2g  "
+                "[known %d id + %d unid]", mons_type_name(a.mt, DESC_PLAIN).c_str(),
+                a.hp, a.ac, a.ev,
+                _w("AP_W_SURVIVE", "AP_SKW_SURVIVE", 1.0),
+                _w("AP_W_KILL", "AP_SKW_KILL", 20.0),
+                _w("AP_W_RESIST", "AP_ARM_RESIST", 0.5), kid, kun);
+        // Emit each domain table line-by-line so it reads cleanly under the TABLES tag.
+        for (int di = 0; di < AP_NDOM; ++di)
+        {
+            const string &t = s_dom_table[di];
+            size_t pos = 0;
+            while (pos < t.size())
+            {
+                size_t nl = t.find('\n', pos);
+                if (nl == string::npos) nl = t.size();
+                if (nl > pos)
+                    _runlog("TABLES", "%s", t.substr(pos, nl - pos).c_str());
+                pos = nl + 1;
+            }
+        }
+        if (FILE *rf = _runlog_file()) fflush(rf);
+    }
 }
 
 // Give up on a run we can't make progress on, so a trapped character never
