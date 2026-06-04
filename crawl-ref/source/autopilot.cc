@@ -4495,6 +4495,90 @@ static command_type _policy_stair_first()
     return _travel_to(best);
 }
 
+// ---- STAIR-NIBBLE ROUTINE (user-specified) ------------------------------------
+// Work a fresh level from EVERY entrance before full-clearing it. DCSS stone stairs are
+// paired+reversible: descending the parent level L-1's down-stair i lands us on L's up-stair
+// i, and ascending it returns to that same down-stair. So to reach a DIFFERENT (possibly
+// disconnected) part of L we ascend, traverse the already-cleared parent to a different
+// down-stair, and descend it. At each arrival point arrival_shout pulls near-stair packs (it
+// runs above us), the combat policies kill them, then we explore radius AP_NIBBLE_R around the
+// arrival stair; once that entrance is clear we ascend FROM THE ARRIVAL STAIR (so the parent
+// down-stair we land on is exactly the entrance we just worked), mark it used, walk to the next
+// unused parent down-stair, and descend. When every parent down-stair has been used we mark L
+// nibbled and yield to normal explore/descend (which full-clears L and dives to L+1, re-arming
+// the routine for L+1). Navigation only -- all fighting stays with the higher policies. Backstop:
+// AP_NIBBLE_BUDGET turns/level, then abandon (NEVER suicide). Off-switch AP_NO_NIBBLE.
+enum ap_nib_phase { NIB_CLEAR = 0, NIB_ASCEND = 1, NIB_GOTONEXT = 2 };
+static set<level_id>     s_nibbled;            // levels whose routine is complete/abandoned
+static level_id          s_nib_level;          // level L being nibbled (invalid id = inactive)
+static int               s_nib_phase = NIB_CLEAR;
+static coord_def         s_nib_anchor;         // arrival up-stair on L (the CLEAR_RADIUS anchor)
+static set<level_pos>    s_nib_used;            // parent down-stairs already worked (L-1 coords)
+static int               s_nib_start_turn = 0;  // you.num_turns when the routine for L began
+static bool              s_nib_arrived = false; // arrival detection -> (re)anchor needed
+static int               s_nib_prev_down = 0;   // down-stairs known on the level we were on LAST tick
+static map<level_id,int> s_nib_parent_down;     // L -> parent L-1's down-stair count (captured at descent)
+
+// Count stone down-stairs currently KNOWN on the level we are standing on.
+static int _down_stairs_known()
+{
+    int n = 0;
+    for (rectangle_iterator ri(1); ri; ++ri)
+        if (env.map_knowledge(*ri).known()
+            && _is_stone_down(env.map_knowledge(*ri).feat()))
+        {
+            ++n;
+        }
+    return n;
+}
+
+static command_type _policy_stair_nibble()
+{
+    if (getenv("AP_NO_NIBBLE"))
+        return CMD_NO_CMD;
+    const level_id here = level_id::current();
+
+    // (Re)anchor whenever arrival detection saw us descend onto a deeper level.
+    if (s_nib_arrived)
+    {
+        s_nib_arrived = false;
+        if (!s_nibbled.count(here))
+        {
+            if (s_nib_level != here)           // a NEW level to consider nibbling
+            {
+                const int pd = s_nib_parent_down.count(here) ? s_nib_parent_down[here] : 0;
+                if (here.depth < 2 || pd < 2)  // branch-entry/D:1, or single entrance -> skip
+                {
+                    s_nibbled.insert(here);
+                    s_nib_level = level_id();
+                }
+                else
+                {
+                    s_nib_level      = here;
+                    s_nib_used.clear();
+                    s_nib_start_turn = you.num_turns;
+                }
+            }
+            if (s_nib_level == here)           // (re)anchor on the up-stair we landed on
+            {
+                s_nib_anchor = you.pos();
+                s_nib_phase  = NIB_CLEAR;
+            }
+        }
+    }
+
+    // Active on L for CLEAR/ASCEND, or on the parent for GOTO_NEXT.
+    const level_id parent = s_nib_level.is_valid()
+        ? level_id(s_nib_level.branch, s_nib_level.depth - 1) : level_id();
+    const bool active = s_nib_level.is_valid() && !s_nibbled.count(s_nib_level)
+        && (here == s_nib_level
+            || (s_nib_phase == NIB_GOTONEXT && here == parent));
+    if (!active)
+        return CMD_NO_CMD;
+
+    return CMD_NO_CMD;   // phases filled in by Task 2
+}
+
 // SHOUT-AND-WAIT ON ARRIVAL (issue 4): the instant we descend onto a fresh, clear level
 // (we land on an up-stair), yell ONCE to pull any near-stair pack to us, then WAIT a
 // bounded number of turns so they arrive on the just-cleared stair tile (peelable) rather
