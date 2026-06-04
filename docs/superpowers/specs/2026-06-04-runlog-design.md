@@ -109,6 +109,25 @@ One `_runlog("SKILL", …)` at the skills-domain act site:
    (DECISION model vs next-turn DAMAGE), bad combat target / equip / skill picks,
    stucks / wasted turns, unused escape resources before damage spikes.
 
+## Death-time debugging dump (for the equip/drop audit)
+The user's primary review target is the **EQUIP/SKILL/drop** system: was the bot properly
+geared when it died? So on death, append a rich `RUNLOG` block to `run.log`:
+- `DEATH` line: cause, turn, place, XL, HP/AC/EV/SH, str/int/dex.
+- `INVENTORY` lines — **every carried item by true identity** (`item.name(DESC_INVENTORY,
+  false, true)`), grouped: worn/wielded marked `[equipped]`, rest as pack. This shows what
+  the bot was holding vs. wearing at death.
+- `WORN` line — the full equipped set across every slot (weapon + each armour slot +
+  rings/amulet), so a missing/empty slot (e.g. naked body armour while a plate sat in the
+  pack) is obvious.
+- `TABLES` block — the full unified benefit-projection dump (the same text
+  `_render_domain` produces for every domain: Skills + 6 armour slots + Weapon +
+  Ring/Amulet), force-recomputed at death so each domain's winner row (`would wear/wield/
+  train`) reflects the death state. This is exactly what `autopilot_dump_state` writes to
+  `latest.txt`; reuse that renderer.
+
+Driven from `autopilot_record_death()` (already called from `end.cc`). Guarded by the same
+`CRAWL_AP_RUNLOG` toggle. Read-only (force-recompute is already RNG-pure).
+
 ## Out of scope (v1)
 - Precise died-vs-fled attribution for ENEMY.
 - Exact per-source damage attribution for player DAMAGE (only net HP delta).
