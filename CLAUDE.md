@@ -24,19 +24,21 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
 - **`docs/superpowers/specs/`** — the design specs behind the features.
 
 ## Key files
-- **`crawl-ref/source/autopilot.cc`** (~5100 lines) — the self-contained brain: the `_decide()`
-  policy chain, an RNG-free fight model (`_eval_fight`/DPR/incoming), the skill-benefit projection
-  + 100%-focus auto-switcher, and the debug dump (`autopilot_dump_state`) / snapshot
+- **`crawl-ref/source/autopilot.cc`** (~5600 lines) — the self-contained brain: the `_decide()`
+  policy chain, an RNG-free fight model (`_eval_fight`/DPR/incoming), the **unified benefit projection**
+  (`_recompute_all_domains` over skills+armour+weapon+jewellery → `_render_domain` → `_policy_equip_gear`,
+  with the `_ap_take_item` true-move), and the debug dump (`autopilot_dump_state`) / snapshot
   (`autopilot_snapshot`) + telemetry.
 - **`crawl-ref/source/autopilot.h`** — public API (`autopilot_next_command`, `autopilot_dump_state`,
-  `autopilot_snapshot`, `autopilot_record_death`, `autopilot_toggle`, `autopilot_pace`).
+  `autopilot_recompute_projections`, `autopilot_snapshot`, `autopilot_record_death`, `autopilot_toggle`,
+  `autopilot_pace`).
 - **`crawl-ref/source/main.cc`** — `_get_next_cmd()` calls the autopilot when idle; in
   `_keycode_to_command()`: **Ctrl-A** toggle + the debug keys **Ctrl-V / Ctrl-D / Ctrl-T** (these
   intercept before the keymap, so no new `command_type`).
 - Small engine hooks: **`end.cc`** (death telemetry), **`initfile.cc`** (`-autopilot` CLI flag),
   **`prompt.cc`** (auto-answer yes/no for unattended play), **`package.cc`** (save-file path for
   snapshots), **`shopping.cc/.h`** + **`player-stats.cc`** (helpers the bot reads),
-  **`stash.h`** (made `StashTracker::get_matching_stashes` public — visibility only — so the armour
+  **`stash.h`** (made `StashTracker::get_matching_stashes` public — visibility only — so the gear
   projection can run the whole-dungeon "everything seen" query), **`Makefile`/`Makefile.obj`** (build
   `autopilot.o`).
 - **`util/ap_tests/play_snapshot.sh`** — replay a snapshot by hand (copies it to a throwaway dir,
@@ -63,7 +65,7 @@ watch -n0.2 cat util/ap_tests/.debug/latest.txt
 ```
 keys (in-game):
 - **Ctrl-V** — step the autopilot one decision; auto-dumps policy + why + threat + nav-memory to `latest.txt`
-- **Ctrl-D** — re-dump current state without taking a turn (e.g. after you move by hand)
+- **Ctrl-D** — **force-recompute every projection** (`autopilot_recompute_projections(true)`) then re-dump, without taking a turn (so the tables reflect NOW, not the last cached recompute)
 - **Ctrl-T** — snapshot the exact situation to `util/ap_tests/.snapshots/snap_<place>_t<turn>/` (immutable)
 
 Replay a snapshot by hand: `util/ap_tests/play_snapshot.sh [name]` (default: newest).
@@ -87,43 +89,52 @@ eliminate stucks.
 (bail a pack up a cleared level, reroute via `s_avoid_down`) → `stairdance` (peel a pack 1-2 at a
 time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a corridor/corner) →
 `buff` (Berserk/Finesse/Heroism) → `combat` (summoner-first, then ranged, then kill-weakest) →
-`equip_armor`/`gear`/`shop`/`god`/`rest` (rest to full before exploring) → **`explore`** → `descend`.
+`equip_gear` (unified benefit-projection act: armour+weapon+jewellery) → `shop`/`god`/`rest`
+(rest to full before exploring) → **`explore`** → `descend`.
 
 - **Explore = the engine's own `CMD_EXPLORE` only** (greedy: visits + grabs item piles, routes
   natively). A level is marked **`cleared`** when autoexplore reports "Done exploring." (a zero-turn
   no-op). Descend is gated on `cleared`, so the bot fully explores before descending. (The old
   custom frontier flood + stair-sweep are off; `AP_SWEEP` re-enables the sweep for A/B.)
-- **Skill training (default ON):** every `AP_SKILL_RECONSIDER_TURNS` (200) turns the bot projects
-  +N skill-points into each allowed skill (Fighting / wielded-weapon / Dodging / Armour /
-  Shields-if-equipped) using REAL engine math, scores each by survival/kill rounds vs a curated
-  depth archetype, and trains the single best at 100%. The dump's SKILL BENEFIT PROJECTION table
-  shows it (`NOW` = current focus, `*` = would-pick). `AP_NO_AUTO_SKILLS` reverts to engine training.
-- **Armor projection + summon/equip (default ON):** mirrors skills — for every armour slot it
-  enumerates the KNOWN dungeon pieces via the **whole-dungeon stash search**
-  (`StashTrack.get_matching_stashes` with a match-all pattern — the same query Ctrl-F ".." runs; we
-  do NOT use `ST_ItemIterator`, which silently terminates early when a level's first stash is a
-  featureless feature → table collapsed to inventory-only) plus inventory, minus shops; deduped: artefacts
-  each, else one-per-`(sub_type,ego)` keeping highest enchant), projects equipping each (AC/EV/SH via
-  an exact content-swap of the worn item read through the engine getters; analytic for empty slots),
-  scores by archetype `dieR` + net-new resist, and picks a per-slot winner. Table layout: a `[worn]`
-  baseline row per occupied slot, then **identified** candidates (scored + winnable), then
-  **unidentified** floor pieces as INFO-ONLY rows (`[D:n, unid -- assume +0]` — never auto-summoned,
-  since their hidden stats would let them perpetually re-win and thrash; they get picked up normally
-  on explore, which IDs them). `_policy_equip_armor`, when safe: equips the best identified winner,
-  **SUMMONING it straight into the pack if not held** (the item-teleport HACK, below — NO walking),
-  then drops every unequipped armour spare (pack = equipped gear only; we re-summon on demand). The
-  dump's ARMOR BENEFIT PROJECTION shows it. Recomputed + CACHED on a real trigger (new armour seen /
-  branch change / `AP_ARM_RECONSIDER_TURNS`) and after each equip/drop; SKILL table cached the same
-  way. `AP_NO_ARMOR_PROJ` keeps the table but stops the acting.
-- **GAME-LOGIC HACK — item teleport (`_ap_summon_item`):** the armor system deliberately VIOLATES the
-  "read state + ordinary commands only" principle: instead of travelling to a known floor item, it
-  **fabricates the item directly into inventory** from the stash-tracker's identified copy (via the
-  engine pickup primitive `move_item_to_inv`, zero turn cost — same call acquirement uses). This
-  eliminates long cross-level walks while keeping the compare-against-all-ever-seen logic. Trade-off:
-  the physical original on an unvisited level is left in place, so the summon makes a benign world
-  DUPLICATE we never revisit (the table dedup collapses it). Dropped spares get `ISFLAG_DROPPED`, so
-  autopickup + greedy explore don't re-grab them (no thrash). This is the ONLY intentional game-state
-  mutation in the autopilot — everything else still uses published state + player APIs.
+- **Unified benefit projection (default ON):** ONE pipeline drives skills + all gear. Over a set of
+  **domains** — `Skills`, the 6 armour slots (`Body`/`Offhand`(shield)/`Helmet`/`Gloves`/`Boots`/`Cloak`),
+  `Weapon`, and the two jewellery slot-types (`Ring`/`Amulet`) — it runs
+  **enumerate → project → score → render → act** (`AP_DOMAINS[]`, `_enumerate_domain`/`_project_cand`/
+  `_render_domain`/`_recompute_all_domains`). Shared stat vector `proj_stats` + one scorer `_proj_score`
+  = `w_surv·ΔdieR + w_kill·ΔkillR + w_res·net-new-resist` (weights `AP_W_SURVIVE`/`AP_W_KILL`/`AP_W_RESIST`
+  = 1/20/0.5; the old `AP_SKW_*`/`AP_ARM_*` names still work as aliases). dieR = HP/archetype-incoming-DPR
+  at our defences; killR = archetype-HP/our-DPR; both vs a curated depth archetype.
+  - **Projection mechanism per domain:** skills inject +N skill-points (`_project_skill`); armour +
+    weapon **content-swap** the worn/wielded `item_def` in place, read the engine getters, restore
+    (exact, RNG-free; analytic AC/EV/SH for empty armour slots). A **two-hander** drops the offhand, so
+    we analytically zero the shield's SH and add its EV back before computing dieR. **Weapons are
+    melee-only** (`OBJ_WEAPONS` ∩ `is_melee_weapon`; ranged + magic staves `OBJ_STAVES` are never
+    enumerated). **Jewellery is NOT projected** (ring/amulet effects are baked into `you.stat[]` at
+    equip time, invisible to the content-swap) — it is scored by the `_jewellery_score` heuristic.
+  - **Candidates** = inventory + the **whole-dungeon stash search** (`StashTrack.get_matching_stashes`,
+    the Ctrl-F ".." query — robust where `ST_ItemIterator` dies early), minus shops; deduped (artefacts
+    each; else one per `(sub_type,ego/brand)` keeping highest enchant; identified supersedes unid).
+    **Unidentified** floor pieces are INFO-ONLY rows (never auto-acted; they'd perpetually re-win on
+    hidden stats — grabbed normally on explore, which IDs them).
+  - **Acting (`_policy_equip_gear`, when safe):** equip the single highest-gain gear winner across all
+    domains — **true-moving** it into the pack if not held (below) — making room first (a 2-hander frees
+    the offhand; a full jewel slot sheds its weakest-scoring worn piece, atomically), then drops one
+    spare per base type (pack = equipped gear only; re-materialise on demand). Skills "act" by setting
+    100% training to the winner. Caches refresh after each act. `AP_NO_ARMOR_PROJ` keeps the tables but
+    stops the acting; `AP_NO_AUTO_SKILLS` reverts skills to engine training.
+  - **Table:** one shared `-- BENEFIT PROJECTION (yardstick …; w_surv/kill/res = …) [known: N id + M unid] --`
+    header, then one aligned, headered block per domain; the winner row is marked `<- would train` /
+    `would wear` / `would wield` (no `NOW`, no `[worn]` tag, no per-table yardstick). Recomputed + CACHED
+    per domain on a real trigger (gear-signature flip / branch change / `AP_ARM_RECONSIDER_TURNS`) and
+    after each act; **Ctrl-D force-recomputes** all of it (`autopilot_recompute_projections(force)`).
+- **GAME-LOGIC HACK — true-move materialize (`_ap_take_item`):** the gear system deliberately VIOLATES
+  the "ordinary commands only" principle to avoid cross-level walks: it **physically relocates** the
+  winning known item into inventory at zero turn cost — `level_excursion` to the item's level (in-memory,
+  no player move), `move_item_to_inv` a copy into the pack, then `destroy_item(link,false)` the floor
+  original + `update_stash`. It **adds before destroying**, so a full pack aborts without losing the item,
+  and aborts (never fabricates) if the tracker entry is stale — **no duplicates, ever** (the old
+  fabricate-a-copy hack made a world duplicate; this does not). Dropped spares get `ISFLAG_DROPPED` so
+  autopickup + greedy explore skip them. This is the ONLY intentional game-state mutation in the autopilot.
 - **Nav-memory persistence:** the cleared-levels set + sub-branch/Lair entrances + avoid-set are
   mirrored into `you.props` each turn (`_persist_ap_state`) and restored once on load
   (`_restore_ap_state`) so ascend/peel/stairdance survive a reload.
@@ -137,13 +148,13 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   `CRAWL_AP_SNAP_DIR` (snapshots), `CRAWL_AUTOPILOT_DELAY=<ms>` (pace), `CRAWL_AUTOPILOT_FAST=1`
   (no rendering), `CRAWL_AUTOPILOT_TELEMETRY=<path>` (JSONL telemetry; keep ON consistently — not
   RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog).
-- **Skill switcher:** `AP_NO_AUTO_SKILLS` (disable), `AP_SKW_SURVIVE` / `AP_SKW_KILL` (score weights,
-  default 1 / 20), `AP_SKILL_RECONSIDER_TURNS` (200), `AP_SKILL_PROJECT_XP` (override N).
-- **Armor projection:** `AP_NO_ARMOR_PROJ` (stop summon/equip/drop; keep table), `AP_ARM_SURVIVE` /
-  `AP_ARM_RESIST` (score weights, default 1 / 0.5), `AP_ARM_RECONSIDER_TURNS` (200; safety-net
-  recompute cadence).
-- **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. both projection tables) to
-  `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
+- **Benefit projection (shared):** `AP_W_SURVIVE` / `AP_W_KILL` / `AP_W_RESIST` (unified score weights,
+  default 1 / 20 / 0.5; old `AP_SKW_SURVIVE`/`AP_SKW_KILL`/`AP_ARM_RESIST` honoured as aliases),
+  `AP_ARM_RECONSIDER_TURNS` (200; recompute cadence for ALL domains), `AP_SKILL_PROJECT_XP` (override the
+  +N skill-points). `AP_NO_AUTO_SKILLS` reverts skills to engine training; `AP_NO_ARMOR_PROJ` keeps every
+  table but stops the acting (equip/wield/wear/drop) across all gear domains.
+- **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. the unified benefit-projection
+  table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
   `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_RUNE_RUSH`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`.
 - **Diagnostics (→ telemetry):** `AP_SPIN_DIAG`, `AP_COMBAT_DIAG`, `AP_DESCEND_DIAG`, `AP_MAPDUMP`,
