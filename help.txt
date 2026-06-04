@@ -1,0 +1,23 @@
+# build the binary
+cd crawl-ref/source && make -j"$(nproc)"
+
+# run crawl with a seed + background (you drive, no autopilot)
+cd crawl-ref/source && ./crawl -name s1 -species Mi -background Fi -extra-opt-first "weapon=war axe" -seed 1
+
+# full autopilot headless run with run-log (rm save first for a fresh game)
+cd crawl-ref/source && rm -f saves/seed1.cs && CRAWL_AP_RUNLOG=../../util/ap_tests/.debug/run.log CRAWL_AUTOPILOT_FAST=1 CRAWL_AP_MAX_TURNS=20000 ./crawl -autopilot -name seed1 -species Mi -background Fi -extra-opt-first "weapon=war axe" -seed 1
+
+# see the last run's full log
+less util/ap_tests/.debug/run.log
+
+# cause of death / features / gear actions in the log
+grep -E '\[DEATH\]|\[FEATURE\]|\[EQUIP\]' util/ap_tests/.debug/run.log
+
+# list snapshots / checkpoints (newest first)
+ls -t util/ap_tests/.snapshots/
+
+# restore + replay newest snapshot by hand (no autopilot)
+util/ap_tests/play_snapshot.sh
+
+# restore + replay a specific snapshot
+util/ap_tests/play_snapshot.sh snap_D-4_t2183
