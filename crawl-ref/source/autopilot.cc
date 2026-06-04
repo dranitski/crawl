@@ -7142,6 +7142,11 @@ static command_type _decide()
         result = c, pol = "buy_escape";
     else if ((c = _policy_seek_lair()) != CMD_NO_CMD)
         result = c, pol = "seek_lair";
+    // stair-nibble: on a fresh multi-entrance level, work every parent down-stair entrance
+    // (shout+radius-clear+ascend) before full-clearing. Owns navigation only; the combat
+    // policies above still pre-empt every tick. Self-gates (inert once the level is nibbled).
+    else if ((c = _policy_stair_nibble()) != CMD_NO_CMD)
+        result = c, pol = "nibble";
     // stair_first runs just above explore: chart each reachable downstair (clearing
     // near-stair packs en route via the policies above) before the full-level sweep.
     else if ((c = _policy_stair_first()) != CMD_NO_CMD)
