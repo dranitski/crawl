@@ -805,20 +805,48 @@ struct skill_benefit
     double die_cur = 0, die_proj = 0, kill_cur = 0, kill_proj = 0;
 };
 
-// Snapshot the full stat vector (uses current you.skill state) vs the archetype.
-static void _read_skill_stats(const archetype_info &a, double &dpr, int &acc, int &hp,
-                              int &ac, int &ev, int &sh, double &die, double &kill)
+// Shared stat vector (current OR projected) vs the depth archetype. dieR = rounds the
+// archetype needs to kill us at our defences; killR = rounds we need to kill it.
+struct proj_stats
 {
-    dpr = _our_raw_dpr();
-    acc = _our_to_hit_pool();
-    hp  = get_real_hp(true, false);
-    ac  = you.armour_class_scaled(100) / 100;
-    ev  = you.evasion_scaled(100) / 100;
-    sh  = player_displayed_shield_class();
-    const double incoming = _archetype_incoming_dpr(a);
-    const double our_dpr  = _our_dpr_vs(a.ac, a.ev);
-    die  = incoming > 0.01 ? hp / incoming : 999.0;
-    kill = our_dpr  > 0.01 ? a.hp / our_dpr : 999.0;
+    double dpr = 0;        // our raw DPR (display)
+    int    acc = 0;        // our to-hit pool (display)
+    int    hp = 0, ac = 0, ev = 0, sh = 0;
+    double dieR = 0, killR = 0;
+};
+static proj_stats _read_stats(const archetype_info &a)
+{
+    proj_stats s;
+    s.dpr = _our_raw_dpr();
+    s.acc = _our_to_hit_pool();
+    s.hp  = get_real_hp(true, false);
+    s.ac  = you.armour_class_scaled(100) / 100;
+    s.ev  = you.evasion_scaled(100) / 100;
+    s.sh  = player_displayed_shield_class();
+    const double inc = _archetype_incoming_dpr(a);     // incoming at our LIVE defences
+    const double od  = _our_dpr_vs(a.ac, a.ev);
+    s.dieR  = inc > 0.01 ? s.hp / inc : 999.0;
+    s.killR = od  > 0.01 ? a.hp / od  : 999.0;
+    return s;
+}
+
+// Unified score weights. New names AP_W_*; the old AP_SKW_* / AP_ARM_* names are honoured
+// as back-compat aliases (same defaults), so existing tuning knobs keep working.
+static double _w(const char *primary, const char *alias, double def)
+{
+    if (const char *e = getenv(primary)) return atof(e);
+    if (alias) if (const char *e = getenv(alias)) return atof(e);
+    return def;
+}
+// Shared score for ANY domain: value of surviving longer + value of killing faster +
+// value of net-new resist pips, all in archetype-rounds. Armour moves dieR (kill term ~0);
+// weapon moves killR (survive term ~0 for 1-handers); a 2-hander's shield loss moves dieR
+// too; skills can move both. net_res = new resist pips a piece grants over what's worn.
+static double _proj_score(const proj_stats &cur, const proj_stats &proj, int net_res)
+{
+    return _w("AP_W_SURVIVE", "AP_SKW_SURVIVE", 1.0)  * (proj.dieR - cur.dieR)
+         + _w("AP_W_KILL",    "AP_SKW_KILL",   20.0)  * (cur.killR - proj.killR)
+         + _w("AP_W_RESIST",  "AP_ARM_RESIST",  0.5)  * net_res;
 }
 
 // Constant N (skill-points) ~ the level-1->2 cost; AP_SKILL_PROJECT_XP overrides.
@@ -843,8 +871,11 @@ static skill_benefit _project_skill(skill_type sk, const archetype_info &a,
     skill_benefit b;
     b.sk = sk;
     b.cur_level = you.skill(sk, 10, true) / 10.0;
-    _read_skill_stats(a, b.dpr_cur, b.acc_cur, b.hp_cur, b.ac_cur, b.ev_cur,
-                      b.sh_cur, b.die_cur, b.kill_cur);
+    {
+        const proj_stats sc = _read_stats(a);
+        b.dpr_cur=sc.dpr; b.acc_cur=sc.acc; b.hp_cur=sc.hp; b.ac_cur=sc.ac;
+        b.ev_cur=sc.ev; b.sh_cur=sc.sh; b.die_cur=sc.dieR; b.kill_cur=sc.killR;
+    }
 
     const unsigned int saved_pts = you.skill_points[sk];
     const auto saved_lvl = you.skills[sk];
@@ -852,8 +883,11 @@ static skill_benefit _project_skill(skill_type sk, const archetype_info &a,
     you.skills[sk] = calc_skill_level_change(sk, saved_lvl, you.skill_points[sk]);
 
     b.proj_level = you.skill(sk, 10, true) / 10.0;
-    _read_skill_stats(a, b.dpr_proj, b.acc_proj, b.hp_proj, b.ac_proj, b.ev_proj,
-                      b.sh_proj, b.die_proj, b.kill_proj);
+    {
+        const proj_stats sp = _read_stats(a);
+        b.dpr_proj=sp.dpr; b.acc_proj=sp.acc; b.hp_proj=sp.hp; b.ac_proj=sp.ac;
+        b.ev_proj=sp.ev; b.sh_proj=sp.sh; b.die_proj=sp.dieR; b.kill_proj=sp.killR;
+    }
 
     you.skill_points[sk] = saved_pts;     // restore
     you.skills[sk] = saved_lvl;
@@ -898,8 +932,10 @@ static double _skw(const char *knob, double def)
 // AP_SKW_KILL / AP_SKW_SURVIVE.
 static double _skill_score(const skill_benefit &b)
 {
-    return _skw("AP_SKW_SURVIVE", 1.0) * (b.die_proj - b.die_cur)
-         + _skw("AP_SKW_KILL",   20.0) * (b.kill_cur - b.kill_proj);
+    proj_stats cur, proj;
+    cur.dieR = b.die_cur;   cur.killR = b.kill_cur;
+    proj.dieR = b.die_proj; proj.killR = b.kill_proj;
+    return _proj_score(cur, proj, 0);
 }
 
 // The skill currently receiving the most training (the 100% focus, or the top
@@ -1168,8 +1204,10 @@ static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
     p.rnew.rf = max(0, rc.rf - rw.rf); p.rnew.rc = max(0, rc.rc - rw.rc);
     p.rnew.re = max(0, rc.re - rw.re); p.rnew.rp = max(0, rc.rp - rw.rp);
     const int net = p.rnew.rf + p.rnew.rc + p.rnew.re + p.rnew.rp;
-    p.score = _skw("AP_ARM_SURVIVE", 1.0) * (p.dieR_proj - p.dieR_cur)
-            + _skw("AP_ARM_RESIST",  0.5) * net;
+    proj_stats cur, proj;
+    cur.dieR = p.dieR_cur;   proj.dieR = p.dieR_proj;
+    cur.killR = proj.killR = 0;                 // armour does not change our DPR
+    p.score = _proj_score(cur, proj, net);
     return p;
 }
 
