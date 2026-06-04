@@ -3845,6 +3845,39 @@ static bool _jewel_actionable(equipment_slot slot, const item_def &it)
 // decision so no other domain re-fills the slot first). Then drop one spare per base type so
 // the pack converges to equipped gear only. Caches refresh after each action so a just-
 // equipped winner is never re-acted from a stale entry.
+// Equip oscillation breaker. The benefit projection can rate a one-slot A<->B swap as a GAIN in
+// BOTH directions (add-value vs removal-value asymmetry, or EV / diminishing-return nonlinearity),
+// so equip_gear would flip the same slot forever -- standing still, earning no XP -> the progress
+// watchdog SUICIDES the run (observed as a +4.38<->+4.74 ring / scale-mail-of-death churn at D:8).
+// If we are about to RE-equip an item we equipped very recently (it must therefore have been
+// displaced since), we are cycling: refuse the swap and let the rest of the cascade make real
+// progress. Items never recently equipped (a genuinely new/better piece) are unaffected, so real
+// upgrades still happen; only the degenerate back-and-forth is suppressed. _equip_note() records an
+// actual equip; _equip_cycling() both prunes stale entries and reports a repeat.
+static vector<pair<string,int>> s_equip_recent;   // (item signature, num_turns when equipped)
+
+static bool _equip_cycling(const item_def &it)
+{
+    const string sig = it.name(DESC_PLAIN, false, true);
+    bool cycling = false;
+    vector<pair<string,int>> kept;
+    for (const auto &e : s_equip_recent)
+        if (you.num_turns - e.second <= 100)      // an oscillation fires ~1 swap/turn; a real
+        {                                          // later re-equip is far apart -> pruned out
+            if (e.first == sig)
+                cycling = true;
+            kept.push_back(e);
+        }
+    s_equip_recent.swap(kept);
+    return cycling;
+}
+static void _equip_note(const item_def &it)
+{
+    s_equip_recent.push_back({ it.name(DESC_PLAIN, false, true), you.num_turns });
+    if (s_equip_recent.size() > 12)
+        s_equip_recent.erase(s_equip_recent.begin());
+}
+
 static command_type _policy_equip_gear()
 {
     if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile())
@@ -3886,6 +3919,15 @@ static command_type _policy_equip_gear()
                             : you.equipment.get_first_slot_item(best->slot);
         if (!(cur && _same_piece(*cur, best->it)))     // not already wearing/wielding it
         {
+            // Oscillation guard: refuse to re-equip something we just had on (A<->B churn).
+            if (_equip_cycling(best->it))
+            {
+                _ap_why(make_stringf("equip: %s would re-swap (oscillation) -> hold gear",
+                                     best->it.name(DESC_PLAIN, false, true).c_str()));
+                _runlog("EQUIP", "suppress oscillating swap to %s (proj gain +%.2f)",
+                        best->it.name(DESC_PLAIN, false, true).c_str(), best->gain);
+                return CMD_NO_CMD;   // yield -> explore/descend make real progress, no churn
+            }
             // Resolve the winner in the pack -- true-moving it in if not held -- BEFORE
             // shedding any blocker, so a stale/failed materialize can never leave us with a
             // bare slot (shield off / ring out) and nothing equipped.
@@ -3924,6 +3966,7 @@ static command_type _policy_equip_gear()
                 }
                 if (room && try_equip_item(you.inv[idx]))
                 {
+                    _equip_note(best->it);   // record this equip for the oscillation breaker
                     _ap_why(make_stringf("equip projected-best %s (+%.2f; %s)",
                                 best->kind == PK_WEAPON ? "weapon"
                                     : equip_slot_name(best->slot, true),
@@ -5090,6 +5133,25 @@ static command_type _policy_portal()
     return CMD_NO_CMD;
 }
 
+// Rest-to-full-before-descending must NEVER busy-spin. The engine refuses CMD_REST (0 game
+// turns elapse) when a monster the autopilot's hostile-scan can't see is nearby -- most often
+// an INVISIBLE caster (an orc wizard that "flickers and vanishes" then keeps casting). The bot
+// then re-asks to rest forever on a frozen turn -> watchdog SUICIDE. So: only issue a descend
+// rest if the PREVIOUS one actually elapsed a turn; if it didn't (refused), give up resting and
+// take the stairs. A multi-turn rest advances num_turns, so genuine resting keeps going; a
+// 0-turn refusal flips this to false and we descend instead.
+static bool _descend_rest_progresses()
+{
+    static int last_turn = -1;
+    if (you.num_turns == last_turn)   // last decision asked to rest, no turn passed -> refused
+    {
+        last_turn = -1;
+        return false;
+    }
+    last_turn = you.num_turns;
+    return true;
+}
+
 static command_type _policy_descend()
 {
     const branch_type br = level_id::current().branch;
@@ -5195,8 +5257,9 @@ static command_type _policy_descend()
             {
                 if (you.pos() == s_subbranch.pos || _is_subbranch_entry(hf))
                 {
-                    if (you.hp < you.hp_max && !_nearest_hostile())
-                        return CMD_REST;          // top off before diving
+                    if (you.hp < you.hp_max && !_nearest_hostile()
+                        && _descend_rest_progresses())
+                        return CMD_REST;          // top off before diving (never spin)
                     return CMD_GO_DOWNSTAIRS;
                 }
                 return _travel_to(s_subbranch.pos); // walk to the chosen entry
@@ -5216,8 +5279,9 @@ static command_type _policy_descend()
 
     if (take)
     {
-        // Top off to full before diving into the unknown (only when safe).
-        if (you.hp < you.hp_max && !_nearest_hostile())
+        // Top off to full before diving into the unknown (only when safe, and never spin:
+        // an invisible caster the hostile-scan misses makes CMD_REST a 0-turn no-op).
+        if (you.hp < you.hp_max && !_nearest_hostile() && _descend_rest_progresses())
         {
             _ap_why("descend: rest to full before taking this downstair");
             return CMD_REST;
