@@ -4301,6 +4301,30 @@ static const char *_msgch_name(msg_channel_type ch)
     }
 }
 
+// A long-lived tee: the engine broadcasts every mpr() to all registered tees, so this
+// captures exactly what a human sees, with the correct live num_turns, including during
+// multi-turn autoexplore/travel. Installed once, never destroyed.
+struct ap_runlog_tee : public msg::tee
+{
+    // The engine broadcasts each message via append() (with a trailing '\n'); trim it.
+    void append(const string &s, msg_channel_type ch) override
+    {
+        string line = s;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+            line.pop_back();
+        if (!line.empty())
+            _runlog("GAME", "(%s) %s", _msgch_name(ch), line.c_str());
+    }
+};
+
+// Install the GAME tee exactly once, only when the run-log is enabled.
+static void _runlog_install_tee()
+{
+    static ap_runlog_tee *t = nullptr;
+    if (!t && _runlog_file())
+        t = new ap_runlog_tee();   // registers itself in current_message_tees; intentionally leaked
+}
+
 // ----------------------------------------------------------------------------
 // Telemetry — structured per-turn snapshots + an authoritative death record.
 //
@@ -5359,6 +5383,7 @@ static command_type _decide();
 
 command_type autopilot_next_command()
 {
+    _runlog_install_tee();   // no-op unless CRAWL_AP_RUNLOG set; installs once
     const double t0 = _cpu();
     ++s_decide_calls;
     const command_type r = _decide();
