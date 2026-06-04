@@ -3146,6 +3146,19 @@ static item_def *_weakest_worn_jewel(equipment_slot slot)
     return worst;
 }
 
+// A jewel winner is ACTIONABLE only if its slot has a free socket, or it out-scores the
+// weakest jewel currently worn in that slot. Without this gate a higher-scored-but-unwearable
+// ring (full slot, worn rings score higher) is materialized, fails the room check, is dropped
+// as a spare, then re-enumerated as a candidate and re-picked -> an infinite materialize/drop
+// spin (seed 1 D:6: a +6 ring of strength behind a ring slot full of protection+evasion).
+static bool _jewel_actionable(equipment_slot slot, const item_def &it)
+{
+    if (_jewel_slot_free(slot))
+        return true;
+    const item_def *weak = _weakest_worn_jewel(slot);
+    return weak && _jewellery_score(it) > _jewellery_score(*weak);
+}
+
 // UNIFIED GEAR ACT (default ON; AP_NO_ARMOR_PROJ disables). Acts on the cached per-domain
 // winners (s_dom_winner[]). When safe, highest-gain gear domain first: equip/wield/wear the
 // winner -- TRUE-MOVING it into the pack if not held -- making room first (a 2-hander frees
@@ -3174,6 +3187,10 @@ static command_type _policy_equip_gear()
             if ((w.kind == PK_JEWEL) != jewel_pass)
                 continue;
             if (jewel_pass && no_jewel)
+                continue;
+            // Skip a jewel we couldn't actually equip (full slot, no worn jewel it beats):
+            // materializing it would only feed the drop/re-materialize spin.
+            if (w.kind == PK_JEWEL && !_jewel_actionable(w.slot, w.it))
                 continue;
             if (!b || w.gain > b->gain)
                 b = &w;
