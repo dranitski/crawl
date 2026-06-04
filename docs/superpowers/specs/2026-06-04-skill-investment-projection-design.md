@@ -105,7 +105,12 @@ The archetype's stats come from **class data** (no live monster, no RNG): `get_m
 → `attack[]` (per-attack damage) + `AC` + `ev` + `speed`; HD via `mons_class_hit_dice(mt)`; its
 average HP from the class hit-dice. A `_archetype_incoming_dpr()` adapts `_incoming_melee_dpr`'s
 math to these class fields (to-hit via `mon_to_hit_base(HD, fighter)` vs our EV, damage via
-`_post_ac` vs our AC, × `speed/10`).
+`_post_ac` vs our AC, × `speed/10`) **and multiplies by `(1 − block_chance)`** so Shields' block
+shows up in `dieR` — `block_chance` from the engine's deterministic shield estimator (fight.cc,
+`player_shield_class`/`shield_bonus` vs the archetype's `15 + to_hit/2` bypass). Our own
+kill-side DPR (`killR = archetype_HP / our_DPR`) uses `damage_rating` × `10/melee_attack_delay().expected()`
+post the archetype's AC — and since `melee_attack_delay` includes the shield delay-penalty,
+training Shields lowers `killR` too.
 
 ## Component 1 — projection core
 
@@ -119,8 +124,8 @@ struct skill_benefit {
     int    hp_cur,  hp_proj;             // get_real_hp(true,false)
     int    ac_cur,  ac_proj, ev_cur, ev_proj, sh_cur, sh_proj;
     // survivability vs the curated archetype, baseline → projected:
-    double die_cur, die_proj;            // your_HP / archetype_incoming_DPR
-    double clr_cur, clr_proj;            // archetype_HP / your_DPR(post archetype AC)
+    double die_cur, die_proj;            // your_HP / archetype_incoming_DPR (SH reduces incoming via block)
+    double kill_cur, kill_proj;          // archetype_HP / your_DPR (SH speeds swings via reduced delay penalty)
 };
 static skill_benefit _project_skill(skill_type sk, unsigned int N);
 static vector<skill_benefit> _project_all_skills();
@@ -141,18 +146,20 @@ the score with the active weights and marks two things:
   `NOW`≠`*` ⇒ a switch is pending at the next boundary.
 
 ```
--- SKILL BENEFIT PROJECTION (+<N> skp ≈ L1→L2; archetype D:5 orc warrior; w_kill/w_survive = 1/1) --
-                            (training: 100% ONE skill at a time; NOW = current focus)
-skill         lvl→proj   DPR        acc    HP     AC    EV    SH   | dieR        clrR        score
+-- SKILL BENEFIT PROJECTION (+<N> skp ≈ L1→L2; w_survive/w_kill = 1/1) --
+   yardstick: D:5 orc warrior  [HP 35, AC 4, EV 5, dmg ~9/hit, spd 10]   (training: 100% ONE skill)
+skill         lvl→proj   DPR        acc    HP     AC    EV    SH   | dieR        killR       score
 Axes  NOW     8.3→9.1    12.4→13.8  61→63  -      -     -     -    | 6.7→6.7     2.3→2.1     0.20
 Fighting      6.0→7.2    12.4→12.9  61→64  61→66  -     -     -    | 6.7→7.3     2.3→2.2     0.70
 Armour    *   4.1→5.4    -          -      -      18→20 -     -    | 6.7→7.5     -           0.80   <- would train
 Dodging       3.2→4.6    -          -      -      -     11→13 -    | 6.7→7.2     -           0.50
-Shields       2.0→3.5    -          -      -      -     -     5→7  | 6.7→7.1     -           0.40
+Shields       2.0→3.5    -          -      -      -     -     5→7  | 6.7→7.0     2.3→2.2     0.45
 ```
 
-`-` = unchanged from baseline. `dieR` (rounds you survive the archetype) and `clrR` (rounds to kill
-it) are the comparable currency. Header echoes N, the chosen archetype, and the active weights.
+`-` = unchanged from baseline. The **yardstick line** names the archetype being scored against and
+its key stats. `dieR` (rounds you survive it) and `killR` (rounds to kill it) are the comparable
+currency. **Shields moves both columns:** dieR via shield-block, killR via the reduced attack-delay
+penalty (training Shields speeds your swings). Header echoes N and the active weights.
 
 ## Component 3 — auto-switcher (ON by default; `AP_NO_AUTO_SKILLS` disables)
 
@@ -165,11 +172,12 @@ Runs once per game turn near the top of `_decide()`, reconsidering only when due
 - **Score (two comparable knobs — the survivability work collapses the six raw-stat weights into
   this):**
   ```
-  score = AP_SKW_SURVIVE · Δdie_rounds  +  AP_SKW_KILL · (−Δclear_rounds)
+  score = AP_SKW_SURVIVE · Δdie_rounds  +  AP_SKW_KILL · (−Δkill_rounds)
   ```
   where Δ = projected − baseline vs the curated archetype. Defaults `AP_SKW_SURVIVE=1.0`,
-  `AP_SKW_KILL=1.0` (placeholders). AC/EV/SH/HP are auto-weighted by their *real* survival
-  contribution (they all feed Δdie_rounds); weapon skill feeds Δclear_rounds; Fighting feeds both.
+  `AP_SKW_KILL=1.0` (placeholders). AC/EV/HP and Shields-block auto-weight by their real survival
+  contribution (Δdie_rounds); weapon skill feeds Δkill_rounds; Fighting and Shields feed both
+  (Fighting: HP + damage; Shields: block + reduced attack-delay penalty).
 - No persistence: training lives in the save; first decision after load reconsiders and
   re-asserts deterministically.
 
