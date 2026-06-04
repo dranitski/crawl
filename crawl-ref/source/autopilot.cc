@@ -921,7 +921,7 @@ static skill_type _current_trained_skill()
 // train the single highest-scoring skill at 100%.
 // Returns true on the calls that actually RECONSIDER (so _decide can refresh the
 // cached skill table on the same trigger), false on the cheap pass-through calls.
-static bool _maybe_switch_skill()
+static bool _maybe_switch_skill(bool force)
 {
     if (getenv("AP_NO_AUTO_SKILLS") || !you.on_current_level)
         return false;
@@ -935,7 +935,7 @@ static bool _maybe_switch_skill()
     }
     const item_def *w = you.weapon();
     const int hash = (w ? (int) item_attack_skill(*w) : 99) * 2 + (you.shield() ? 1 : 0);
-    if (you.num_turns - last_recon < recon && hash == last_hash)
+    if (!force && you.num_turns - last_recon < recon && hash == last_hash)
         return false;
     last_recon = you.num_turns;
     last_hash = hash;
@@ -1385,7 +1385,7 @@ static int _armour_known_sig()
             ++n;
     return sig * 1000 + n;
 }
-static void _maybe_recompute_armor()
+static void _maybe_recompute_armor(bool force)
 {
     if (!you.on_current_level)
         return;
@@ -1400,7 +1400,7 @@ static void _maybe_recompute_armor()
     }
     const branch_type br = level_id::current().branch;
     const int sig = _armour_known_sig();
-    if (you.num_turns - last_recon < recon && sig == last_sig && br == last_branch)
+    if (!force && you.num_turns - last_recon < recon && sig == last_sig && br == last_branch)
         return;
     last_recon = you.num_turns; last_sig = sig; last_branch = br;
     s_armor_table = _render_armor_table();
@@ -4956,6 +4956,17 @@ static void _restore_ap_state()
 
 // ---- DEBUG HARNESS: state dump + snapshot (bound to keys in main.cc) ----------
 
+// Recompute every projection domain and refresh its cached table. force=true bypasses
+// the change-signature/cadence gates (used by Ctrl-D so the dump always reflects NOW).
+void autopilot_recompute_projections(bool force)
+{
+    if (!you.on_current_level)
+        return;
+    if (_maybe_switch_skill(force))
+        s_skill_table = _render_skill_table();
+    _maybe_recompute_armor(force);
+}
+
 // Dump the last decision + live state to <CRAWL_AP_DEBUG_DIR>/latest.txt (atomic,
 // for a `watch cat` pane) and append a JSONL line to decisions.jsonl. Default dir
 // is ../../util/ap_tests/.debug (relative to the crawl-ref/source run dir).
@@ -5261,13 +5272,9 @@ static command_type _decide()
     // margin vs the depth archetype. Runs after the AP_SKILLS block so that opt-in
     // static focus, if set, is superseded by the dynamic choice. Refresh the cached
     // skill table on the same trigger the switcher reconsiders on (not every dump).
-    if (_maybe_switch_skill())
-        s_skill_table = _render_skill_table();
-
-    // ARMOR PROJECTION: recompute + cache the per-slot winners on a real trigger
-    // (new identified armour seen / branch change / cadence). _policy_equip_armor
-    // (in the dispatch below) acts on the cached winners.
-    _maybe_recompute_armor();
+    // Recompute every projection on its own change-signature/cadence (non-forcing).
+    // The equip policy (in the dispatch below) acts on the cached winners.
+    autopilot_recompute_projections(false);
 
     // If we just bailed UP a stair to dodge a nasty pack (stair_lure), we now stand
     // on the down-stair that leads back to it. Record it so the descend policy picks

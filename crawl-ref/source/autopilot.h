@@ -40,6 +40,11 @@ void autopilot_poll_input();
 // in main.cc so a human single-stepping the bot can see what it decided and why.
 void autopilot_dump_state();
 
+// Recompute every projection (skills + all gear domains) and refresh their cached
+// tables. force=true bypasses the per-domain change-signature/cadence gates (Ctrl-D);
+// force=false honours them (the per-turn _decide path).
+void autopilot_recompute_projections(bool force);
+
 // DEBUG HARNESS: snapshot the full game + autopilot nav-memory aside (a non-exit
 // save copied into CRAWL_AP_SNAP_DIR), so an exact situation can be replayed by
 // hand after a logic change. Bound to a key in main.cc.

@@ -2819,6 +2819,7 @@ static command_type _keycode_to_command(keycode_type key)
         return c;
     }
     case CONTROL('D'):
+        autopilot_recompute_projections(true);   // fresh recompute, then dump
         autopilot_dump_state();
         return CMD_NEXT_CMD;
     case CONTROL('T'):
