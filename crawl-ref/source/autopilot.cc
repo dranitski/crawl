@@ -94,6 +94,7 @@ static inline void _ap_why(const string &s) { g_ap_why = s; }
 
 // Run-log emit (defined near the telemetry section). Forward-declared so the gear/skill
 // act sites earlier in the file can call it. No-op unless CRAWL_AP_RUNLOG is set.
+static FILE *_runlog_file();
 static void _runlog(const char *sys, const char *fmt, ...);
 
 // DEBUG HARNESS: the most recent decision _decide() reached, captured for
@@ -3661,6 +3662,36 @@ static command_type _frontier_step()
 // engine just declared done -> the level is cleared. (We must let CMD_EXPLORE actually
 // RUN rather than pre-checking a target -- a tile-only "done" check declares the level
 // clear while greedy autoexplore would still collect items, which descended too early.)
+// Nearest KNOWN, flood-reachable tile (other than our own square) that borders an UNSEEN
+// tile -- an explore "frontier anchor". Used to NUDGE the bot past an autoexplore STALL
+// (e.g. parked on a shop-entrance tile, seed 1 D:4) toward real unexplored territory.
+// RNG-pure (map-knowledge only); diagonals are legitimate moves, so the flood is 8-way over
+// known, non-solid, non-water/lava tiles. Returns origin() when no reachable unseen frontier
+// remains => the level is genuinely explored ("Done exploring.").
+static coord_def _nearest_frontier_anchor()
+{
+    set<coord_def> seen; vector<coord_def> q{you.pos()}; seen.insert(you.pos());
+    for (size_t qi = 0; qi < q.size(); ++qi)
+    {
+        const coord_def c = q[qi];
+        if (c != you.pos())                       // a tile we can actually move toward
+            for (adjacent_iterator ai(c); ai; ++ai)
+                if (in_bounds(*ai) && !env.map_knowledge(*ai).known())
+                    return c;
+        for (adjacent_iterator ai(c); ai; ++ai)
+        {
+            const coord_def n = *ai;
+            if (!in_bounds(n) || seen.count(n) || !env.map_knowledge(n).known())
+                continue;
+            const dungeon_feature_type ft = env.map_knowledge(n).feat();
+            if (feat_is_solid(ft) || ft == DNGN_DEEP_WATER || ft == DNGN_LAVA)
+                continue;
+            seen.insert(n); q.push_back(n);
+        }
+    }
+    return coord_def();
+}
+
 static command_type _policy_explore()
 {
     const level_id here = level_id::current();
@@ -3677,13 +3708,35 @@ static command_type _policy_explore()
 
     if (s_expl_issue_turn == you.num_turns)
     {
-        // The CMD_EXPLORE we issued last decision advanced no game turn => autoexplore
-        // reported "Done exploring." => the level is CLEARED. Record it once (the test
-        // PASS signal + the descend gate).
-        s_cleared_levels.insert(here);
-        if (FILE *f = _telem_file())
-            fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s}\n",
-                    you.num_turns, _json_str(here.describe()).c_str());
+        // The CMD_EXPLORE we issued last decision advanced NO game turn. That is the engine's
+        // "Done exploring." ONLY when no reachable unexplored frontier remains. Autoexplore
+        // ALSO silently zero-turns when it STALLS -- e.g. parked on a shop-entrance tile
+        // (seed 1 D:4) -- leaving reachable frontier + undiscovered down-stairs behind.
+        // Marking such a stall "cleared" gates descend on a level with no known down-stair,
+        // so the bot waits forever until the watchdog quits. Distinguish the two by frontier.
+        const coord_def anchor = _nearest_frontier_anchor();
+        if (anchor.origin())
+        {
+            // Genuinely explored: no reachable unseen frontier remains.
+            s_cleared_levels.insert(here);
+            if (FILE *f = _telem_file())
+                fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s}\n",
+                        you.num_turns, _json_str(here.describe()).c_str());
+            _runlog("CLEAR", "cleared %s (no reachable frontier)", here.describe().c_str());
+            return CMD_NO_CMD;
+        }
+        // Stalled with frontier left: NUDGE toward it via the engine pathfinder (start_travel
+        // to a concrete coord is robust where autoexplore's own target-pick stalled). Do NOT
+        // mark cleared. If we cannot even path to the frontier, leave cleared UNSET and pass
+        // down -- a genuine nav gap then surfaces via the watchdog (USER RULE: never hide it).
+        _ap_why(make_stringf("explore: nudge past stall toward frontier @(%d,%d)",
+                             anchor.x, anchor.y));
+        _runlog("EXPLORE", "stall at %s (on %s); nudge toward frontier @(%d,%d)",
+                here.describe().c_str(), dungeon_feature_name(env.grid(you.pos())),
+                anchor.x, anchor.y);
+        const command_type c = _travel_to(anchor);
+        if (c != CMD_NO_CMD)
+            return c;
         return CMD_NO_CMD;
     }
     s_expl_issue_turn = you.num_turns;
@@ -5203,6 +5256,112 @@ static void _autopilot_terminate(const char *why)
                 why, you.num_turns, level_id::current().describe().c_str(),
                 you.experience_level, you.hp, you.hp_max,
                 you.armour_class(), you.evasion(), player_shield_class(1, false));
+        // RNG-pure NAV census: distinguishes the wedge causes. cleared=is this level marked
+        // explored; known/real_down = stone down-stairs in our map vs truly on the level;
+        // reach_down = real down-stairs reachable by a legal flood from us; frontier =
+        // reachable-but-unseen tiles (explore left work undone). cleared+reach_down=0 with
+        // real_down>0 => explore quit early & mislabeled cleared; frontier>0 => same.
+        {
+            int known_down = 0, real_down = 0, reach_down = 0, frontier = 0;
+            for (rectangle_iterator ri(1); ri; ++ri)
+            {
+                if (_is_stone_down(env.grid(*ri))) ++real_down;
+                if (env.map_knowledge(*ri).known()
+                    && _is_stone_down(env.map_knowledge(*ri).feat())) ++known_down;
+            }
+            // Legal flood over known-passable tiles (mirrors what travel can cross), also
+            // counting reachable down-stairs and unseen-frontier touches.
+            auto kblock = [](const coord_def &p) {
+                if (!env.map_knowledge(p).known()) return true;     // unseen: a frontier, not crossed here
+                const dungeon_feature_type ft = env.map_knowledge(p).feat();
+                return feat_is_solid(ft) || ft == DNGN_DEEP_WATER || ft == DNGN_LAVA;
+            };
+            set<coord_def> seen; vector<coord_def> q{you.pos()}; seen.insert(you.pos());
+            for (size_t qi = 0; qi < q.size(); ++qi)
+            {
+                const coord_def c = q[qi];
+                if (_is_stone_down(env.grid(c))) ++reach_down;
+                for (adjacent_iterator ai(c); ai; ++ai)
+                {
+                    const coord_def n = *ai;
+                    if (!in_bounds(n) || seen.count(n)) continue;
+                    if (!env.map_knowledge(n).known()) { ++frontier; seen.insert(n); continue; }
+                    if (kblock(n)) continue;
+                    seen.insert(n); q.push_back(n);
+                }
+            }
+            // 8-way flood over the REAL grid (full level, exploration aside). Diagonals are
+            // legitimate moves, so this is the true reachability: real_reach_down/up = stairs
+            // the bot could actually walk to if it knew the way. real_reach_down>0 while
+            // reach_down(known)==0 => autoexplore quit early (explore bug), not a trap.
+            int real_reach = 0, real_reach_down = 0, real_reach_up = 0;
+            {
+                auto is_up = [](dungeon_feature_type f) {
+                    return f == DNGN_STONE_STAIRS_UP_I || f == DNGN_STONE_STAIRS_UP_II
+                        || f == DNGN_STONE_STAIRS_UP_III; };
+                set<coord_def> seen2; vector<coord_def> q2{you.pos()}; seen2.insert(you.pos());
+                for (size_t qi = 0; qi < q2.size(); ++qi)
+                {
+                    const coord_def c = q2[qi]; ++real_reach;
+                    if (_is_stone_down(env.grid(c))) ++real_reach_down;
+                    if (is_up(env.grid(c))) ++real_reach_up;
+                    for (adjacent_iterator ai(c); ai; ++ai)
+                    {
+                        const coord_def n = *ai;
+                        if (!in_bounds(n) || seen2.count(n)) continue;
+                        const dungeon_feature_type nf = env.grid(n);
+                        if (cell_is_solid(n) || nf == DNGN_DEEP_WATER || nf == DNGN_LAVA)
+                            continue;
+                        seen2.insert(n); q2.push_back(n);
+                    }
+                }
+            }
+            _runlog("NAV", "cleared=%d known_down=%d real_down=%d reach_down=%d frontier=%d "
+                    "real_reach=%d real_reach_down=%d real_reach_up=%d",
+                    (int) (s_cleared_levels.count(level_id::current()) > 0),
+                    known_down, real_down, reach_down, frontier,
+                    real_reach, real_reach_down, real_reach_up);
+        }
+        // RNG-pure ASCII map (AP_RUNLOG_MAP=1): known map then real map, both centered, so
+        // a nav wedge can be eyeballed. @=us >=down <=up #=wall W=deep w=shallow x=lava .=floor
+        // S=shop space=unseen(known map). Bounding box trimmed to the explored/real extent.
+        if (getenv("AP_RUNLOG_MAP"))
+        {
+            auto chr = [](dungeon_feature_type ft) -> char {
+                if (_is_stone_down(ft)) return '>';
+                if (ft == DNGN_STONE_STAIRS_UP_I || ft == DNGN_STONE_STAIRS_UP_II
+                    || ft == DNGN_STONE_STAIRS_UP_III) return '<';
+                if (ft == DNGN_ENTER_SHOP) return 'S';
+                if (ft == DNGN_DEEP_WATER) return 'W';
+                if (ft == DNGN_SHALLOW_WATER) return 'w';
+                if (ft == DNGN_LAVA) return 'x';
+                if (feat_is_solid(ft)) return '#';
+                return '.';
+            };
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                _runlog("MAP", "--- %s map ---", pass == 0 ? "known" : "real");
+                for (int y = 0; y < GYM; ++y)
+                {
+                    string row; bool any = false;
+                    for (int x = 0; x < GXM; ++x)
+                    {
+                        const coord_def p(x, y); char c;
+                        if (p == you.pos()) { c = '@'; any = true; }
+                        else if (pass == 0)
+                            c = env.map_knowledge(p).known()
+                                ? chr(env.map_knowledge(p).feat()) : ' ';
+                        else c = in_bounds(p) ? chr(env.grid(p)) : ' ';
+                        if (c != ' ' && c != '#') any = true;
+                        row += c;
+                    }
+                    // rtrim; skip blank rows
+                    while (!row.empty() && row.back() == ' ') row.pop_back();
+                    if (any && !row.empty())
+                        _runlog("MAP", "%3d %s", y, row.c_str());
+                }
+            }
+        }
         _runlog_endstate();
     }
     if (in_headless_mode())
