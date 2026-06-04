@@ -967,11 +967,19 @@ static void _maybe_switch_skill()
     }
     if (best == SK_NONE)
         return;
+    static skill_type s_last_focus = SK_NONE;
     you.auto_training = false;
     for (int i = 0; i < NUM_SKILLS; ++i)
         you.train[(skill_type) i] = TRAINING_DISABLED;
     you.train[best] = TRAINING_ENABLED;
     reset_training();
+    if (best != s_last_focus)
+    {
+        _runlog("SKILL", "train 100%% %s (was %s)",
+                skill_name(best),
+                s_last_focus == SK_NONE ? "engine" : skill_name(s_last_focus));
+        s_last_focus = best;
+    }
 }
 
 // ===========================================================================
