@@ -1342,9 +1342,11 @@ static vector<proj_cand> _enumerate_domain(const proj_domain &dom,
     return out;
 }
 
+static int _jewellery_score(const item_def &it);   // defined below (~2884); heuristic
+
 // Kind-dispatched projection filling cur/proj/score for one candidate. PK_SKILL injects
-// +N skill-points; PK_ARMOUR uses the content-swap/analytic _project_armour. PK_WEAPON /
-// PK_JEWEL are placeholders this task (Task 6 = weapon, Task 7 = jewellery back-ends).
+// +N skill-points; PK_ARMOUR uses the content-swap/analytic _project_armour. PK_WEAPON
+// uses the content-swap _project_weapon_stats; PK_JEWEL uses the _jewellery_score heuristic.
 static void _project_cand(const proj_domain &dom, proj_cand &c,
                           const archetype_info &a, unsigned int N, item_def *worn)
 {
@@ -1361,9 +1363,12 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
     }
     if (c.kind == PK_JEWEL)
     {
-        c.cur = _read_stats(a);  // TODO(T7 jewellery): real heuristic score
+        // Ring/amulet effects (slaying/str/resist) are baked into you.stat[] at equip
+        // time, so the content-swap can't read them -> score by the existing heuristic.
+        c.cur  = _read_stats(a);
         c.proj = c.cur;
-        c.score = 0;
+        c.heur = _jewellery_score(c.real);
+        c.score = c.heur;
         return;
     }
     if (c.kind == PK_WEAPON)
@@ -1531,8 +1536,6 @@ static void _recompute_all_domains()
     for (int di=0; di<AP_NDOM; ++di)
     {
         const proj_domain &dom = AP_DOMAINS[di];
-        if (dom.kind==PK_JEWEL)   // TODO(Task7): enable
-        { s_dom_table[di].clear(); s_dom_has_winner[di]=false; continue; }
         vector<proj_cand> cands = _enumerate_domain(dom, known);
         item_def *worn = dom.kind==PK_SKILL  ? nullptr
                        : dom.kind==PK_WEAPON ? you.weapon()
