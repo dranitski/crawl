@@ -34,6 +34,17 @@ void autopilot_pace();
 // Returns true if a key was consumed; flips autopilot off on Ctrl-A.
 void autopilot_poll_input();
 
+// DEBUG HARNESS (interactive tune-by-hand): dump the autopilot's most recent
+// decision (policy + reason + chosen command) and live state to a human-readable
+// file (CRAWL_AP_DEBUG_DIR/latest.txt) plus an appended JSONL log. Bound to a key
+// in main.cc so a human single-stepping the bot can see what it decided and why.
+void autopilot_dump_state();
+
+// DEBUG HARNESS: snapshot the full game + autopilot nav-memory aside (a non-exit
+// save copied into CRAWL_AP_SNAP_DIR), so an exact situation can be replayed by
+// hand after a logic change. Bound to a key in main.cc.
+void autopilot_snapshot();
+
 // Write an authoritative structured death record to the telemetry log (gated by
 // CRAWL_AUTOPILOT_TELEMETRY). Called from end_game() with the final scorefile
 // entry so post-run analysis can classify the cause of death. No-op when

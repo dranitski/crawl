@@ -76,10 +76,19 @@ struct ap_decision {
 static ap_decision g_ap_last;
 ```
 
-**`why` string:** starts as the policy name plus that policy's key parameters at decision time
-(e.g. target coord for a step/travel, the threat summary, the HP gate that tripped, the chosen
-combat target). This already explains the large majority of decisions. Individual policies get
-richer `why` text **on demand**, as confusing cases surface during use — not all up front.
+**`why` string — what's actually achievable:** `_decide()` only sees the final `(result, pol)`
+pair; it cannot observe *why* a policy chose what it did (which combat target, which internal HP
+gate, which monster triggered a retreat). So the honest baseline `why` is **the policy name plus
+a recomputed generic state summary** (the danger survey + key flags), NOT the policy's true
+internal reasoning.
+
+To get real reasons, add a lightweight `_ap_why(fmt, ...)` helper (writes a file-static
+`g_ap_why`, reset at the top of each `_decide()`). A policy calls it at its decision point, e.g.
+`_ap_why("combat: target %s @%d (ranged-first)", name, dist)`. The few highest-value policies
+(combat target choice, survival, the `_mode_*` matchers, descend/explore target) are instrumented
+**from the start** — that per-policy reason is the actual value of the dump. Uninstrumented
+policies fall back to the baseline (pol-name + survey). More reasons are added on demand as
+confusing cases surface.
 
 The instrumentation is cheap (a struct assignment per turn) and always on; it does not depend
 on `s_active`, so it works whether or not the game was launched with `-autopilot`.
@@ -101,8 +110,10 @@ Writes to a debug directory: `CRAWL_AP_DEBUG_DIR` env, default `util/ap_tests/.d
 - **`decisions.jsonl`** — one JSON line appended per dump (same fields, machine-readable) for
   scrollback and replay.
 
-Symbolic command names: reuse/extend whatever name mapping telemetry already uses; if none, a
-small local `command_type`→string switch covering the commands the autopilot emits.
+`latest.txt` is written **atomically** (write `latest.txt.tmp`, then `rename()` over
+`latest.txt`) so a `watch cat` in the other pane never catches a torn half-written file.
+
+Symbolic command names use the existing **`command_to_name(cmd)`** (macro.cc) — no local switch.
 
 ### 3. Keybindings (`main.cc`, in `_keycode_to_command`)
 
@@ -129,8 +140,10 @@ in one place. Shadowed defaults noted.
 ### 4. Snapshot — `autopilot_snapshot()` (`autopilot.cc`, exported)
 
 1. `_persist_ap_state()` — mirror autopilot vars into `you.props` (so they ride inside the save).
-2. `save_game(false)` — write the save package without exiting.
-3. Copy `saves/<name>.cs` to `<SNAP_DIR>/<label>/saves/<name>.cs`, where:
+2. `save_game_state()` (files.cc:2683, the public "save without exiting" wrapper that also
+   handles the `seen_hups` edge) — commit the save package without exiting.
+3. Copy the live save package (`you.save->get_filename()`, the `.cs`) to
+   `<SNAP_DIR>/<label>/saves/<name>.cs`, where:
    - `SNAP_DIR` = `CRAWL_AP_SNAP_DIR` env, default `util/ap_tests/.snapshots/`.
    - `<label>` = an auto-incrementing counter (`snap-001`, `snap-002`, …) plus place+turn in the
      name for readability, e.g. `snap-003_D-4_t512`. Snapshots are **never overwritten**.
@@ -185,6 +198,7 @@ the human plays the exact captured situation by hand, replayable any number of t
 - `crawl-ref/source/autopilot.h` — declare the two exported functions.
 - `crawl-ref/source/main.cc` — three `case CONTROL(...)` entries in `_keycode_to_command`.
 - `util/ap_tests/play_snapshot.sh` — generalize `-name`/snapshot-dir handling.
-- `.gitignore` (ap_tests) — ignore `util/ap_tests/.debug/`.
+- `.gitignore` (ap_tests) — ignore `util/ap_tests/.debug/` and `util/ap_tests/.snapshots/`
+  (saves are large binaries; both are already effectively untracked).
 - `CLAUDE.md` — document the debug keys + the new tune-by-hand workflow.
 ```

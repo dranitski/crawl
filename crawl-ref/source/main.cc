@@ -2805,6 +2805,26 @@ static command_type _keycode_to_command(keycode_type key)
         autopilot_toggle();
         return CMD_NEXT_CMD;
 
+    // DEBUG HARNESS (tune-by-hand): these intercept here BEFORE the keymap, so they
+    // override their default bindings while debugging. See autopilot.cc / the
+    // autopilot-debug-harness spec. Ctrl-V steps the bot one decision; Ctrl-D dumps
+    // its state on demand; Ctrl-T snapshots the game+autopilot state aside.
+    case CONTROL('V'):
+    {
+        // Run ONE autopilot decision, dump what it decided + why, then let the
+        // normal pipeline execute the returned command (CMD_NEXT_CMD => the policy
+        // already acted, so process_command is skipped).
+        const command_type c = autopilot_next_command();
+        autopilot_dump_state();
+        return c;
+    }
+    case CONTROL('D'):
+        autopilot_dump_state();
+        return CMD_NEXT_CMD;
+    case CONTROL('T'):
+        autopilot_snapshot();
+        return CMD_NEXT_CMD;
+
     default:
         return key_to_command(key, KMC_DEFAULT);
     }

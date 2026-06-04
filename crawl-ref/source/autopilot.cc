@@ -52,7 +52,9 @@
 #include "item-use.h"
 #include "items.h"
 #include "level-id.h"
+#include "macro.h"        // command_to_name (debug-harness dump)
 #include "mon-util.h"
+#include "package.h"      // you.save->get_filename (snapshot copy)
 #include "spell-type.h"
 #include "player-equip.h"
 #include "message.h"
@@ -76,6 +78,29 @@
 // ----------------------------------------------------------------------------
 
 static bool s_active = false;
+
+// DEBUG HARNESS: the human-readable reason the policy that fires this turn chose
+// what it did. Reset at the top of every _decide(); a policy sets it at its
+// decision point via _ap_why("..."). Captured into the decision record for
+// autopilot_dump_state(). Uninstrumented policies leave it empty -> the dump
+// falls back to the policy name + a recomputed state survey. Cheap; always on.
+static string g_ap_why;
+static inline void _ap_why(const string &s) { g_ap_why = s; }
+
+// DEBUG HARNESS: the most recent decision _decide() reached, captured for
+// autopilot_dump_state() (which a key in main.cc writes to a file the human
+// watches in another pane). Populated at the end of _decide().
+struct ap_decision_record
+{
+    bool         valid = false;
+    int          turn = 0;
+    string       place;
+    int          xl = 0, hp = 0, hp_max = 0;
+    command_type command = CMD_NO_CMD;
+    string       pol;          // policy that fired
+    string       why;          // g_ap_why at decision time (may be empty)
+};
+static ap_decision_record g_ap_last;
 
 // --- profiling counters (gated by CRAWL_AUTOPILOT_LOG) ---
 static double s_decide_cpu = 0;  // CPU seconds inside autopilot_next_command
@@ -1981,13 +2006,23 @@ static command_type _policy_combat()
         }
         const command_type c = _combat_step(m);
         if (c != CMD_NO_CMD)
+        {
+            _ap_why(make_stringf("combat: target %s @%d [%s%s%s] of %d hostile(s)",
+                    m->name(DESC_PLAIN, true).c_str(), md,
+                    any_summoned && !m->is_summoned() ? "summoner-first;" : "",
+                    focus && _ranged_threat(m) ? "ranged-first;" : "",
+                    "kill-weakest", (int) hostiles.size()));
             return c;
+        }
     }
     if (held_for_cover)
+    {
+        _ap_why("combat: HOLD COVER in chokepoint -- wait, let the pack come single-file");
         return CMD_WAIT;             // hold the chokepoint; they come single-file
                                      // (CMD_WAIT, not CMD_SAFE_WAIT: the latter does
                                      //  NOTHING with a monster in view -> busy-loop that
                                      //  the spin watchdog now (correctly) suicides on)
+    }
     return CMD_NO_CMD;
 }
 
@@ -3135,7 +3170,12 @@ static command_type _policy_descend()
     {
         // Top off to full before diving into the unknown (only when safe).
         if (you.hp < you.hp_max && !_nearest_hostile())
+        {
+            _ap_why("descend: rest to full before taking this downstair");
             return CMD_REST;
+        }
+        _ap_why(make_stringf("descend: take downstair here (%s)",
+                hf == DNGN_ENTER_LAIR ? "Lair entrance" : "deeper"));
         return CMD_GO_DOWNSTAIRS;
     }
 
@@ -3180,7 +3220,10 @@ static command_type _policy_descend()
     {
         const command_type c = _travel_to(t);
         if (c != CMD_NO_CMD)
+        {
+            _ap_why(make_stringf("descend: travel to downstair @(%d,%d)", t.x, t.y));
             return c;
+        }
     }
 
     // DIAGNOSTIC (AP_DESCEND_DIAG): we are about to give up descending. Log what
@@ -4076,6 +4119,163 @@ static void _restore_ap_state()
         s_temple_done = you.props["ap_temple_done"].get_bool();
 }
 
+// ---- DEBUG HARNESS: state dump + snapshot (bound to keys in main.cc) ----------
+
+// Dump the last decision + live state to <CRAWL_AP_DEBUG_DIR>/latest.txt (atomic,
+// for a `watch cat` pane) and append a JSONL line to decisions.jsonl. Default dir
+// is ../../util/ap_tests/.debug (relative to the crawl-ref/source run dir).
+void autopilot_dump_state()
+{
+    const char *dbg_env = getenv("CRAWL_AP_DEBUG_DIR");
+    string dir = dbg_env ? dbg_env : "../../util/ap_tests/.debug";
+    if (!check_mkdir("Autopilot debug directory", &dir, true))
+        return;                                   // dir now has a trailing separator
+
+    const level_id here = level_id::current();
+    const danger_info d = _danger_summary();
+    const command_type cmd = g_ap_last.valid ? g_ap_last.command : CMD_NO_CMD;
+    // command_to_name() returns "CMD_NO_CMD" for the synthetic dispatch values, which
+    // is misleading (CMD_NEXT_CMD means the policy ALREADY acted directly). Label them
+    // truthfully; fall back to a numeric tag for any real command without a key name.
+    auto cmd_label = [](command_type c) -> string
+    {
+        if (c == CMD_NEXT_CMD) return "CMD_NEXT_CMD (policy acted directly this turn)";
+        if (c == CMD_NO_CMD)   return "CMD_NO_CMD (passed to next policy)";
+        const string n = command_to_name(c);
+        return (n.empty() || n == "CMD_NO_CMD") ? make_stringf("cmd#%d", (int) c) : n;
+    };
+    const string cmdname = cmd_label(cmd);
+
+    string body;
+    body += make_stringf("turn %d   %s   XL%d   HP %d/%d   gold %d\n",
+                you.num_turns, here.describe().c_str(), you.experience_level,
+                you.hp, you.hp_max, you.gold);
+    body += make_stringf("god %s (piety %d)   status [%s]   bezotted=%d\n",
+                god_name(you.religion).c_str(), you.piety(),
+                _status_flags().c_str(), bezotted() ? 1 : 0);
+
+    body += "\n-- DECISION --\n";
+    if (g_ap_last.valid)
+        body += make_stringf("policy : %s\ncommand: %s\nwhy    : %s\n",
+                    g_ap_last.pol.c_str(), cmdname.c_str(),
+                    g_ap_last.why.empty()
+                        ? "(policy name only -- this policy not yet instrumented)"
+                        : g_ap_last.why.c_str());
+    else
+        body += "(no autopilot decision yet -- press the step key)\n";
+
+    body += "\n-- THREAT --\n";
+    body += make_stringf("hostiles %d  adjacent %d  nearest %d  maxthreat %d  sumthreat %d\n",
+                d.n, d.adjacent, d.nearest, d.max_threat, d.sum_threat);
+    body += make_stringf("nearest few: %s\n", d.list.c_str());
+
+    body += "\n-- AUTOPILOT NAV-MEMORY --\n";
+    string cl;
+    for (const level_id &l : s_cleared_levels)
+        cl += (cl.empty() ? "" : ", ") + l.describe();
+    body += make_stringf("cleared: %s\n", cl.empty() ? "(none)" : cl.c_str());
+    string av;
+    for (const level_pos &lp : s_avoid_down)
+        av += (av.empty() ? "" : "; ") + _ser_lp(lp);
+    body += make_stringf("avoid_down: %s\n", av.empty() ? "(none)" : av.c_str());
+    body += make_stringf("lair_pos: %s   subbranch: %s (diff %d)   temple_done: %d\n",
+                _ser_lp(s_lair_pos).c_str(), _ser_lp(s_subbranch).c_str(),
+                s_subbranch_diff, s_temple_done ? 1 : 0);
+    body += make_stringf("standoff: %d   lure_fled: %d\n",
+                s_standoff ? 1 : 0, s_lure_fled ? 1 : 0);
+
+    // Atomic replace so a watching reader never sees a torn file.
+    const string latest = dir + "latest.txt";
+    const string tmp    = latest + ".tmp";
+    if (FILE *f = fopen(tmp.c_str(), "w"))
+    {
+        fputs(body.c_str(), f);
+        fclose(f);
+        rename(tmp.c_str(), latest.c_str());
+    }
+
+    const string log = dir + "decisions.jsonl";
+    if (FILE *f = fopen(log.c_str(), "a"))
+    {
+        fprintf(f,
+            "{\"turn\":%d,\"place\":%s,\"xl\":%d,\"hp\":%d,\"mhp\":%d,"
+            "\"pol\":%s,\"cmd\":%s,\"why\":%s,"
+            "\"nh\":%d,\"adj\":%d,\"near\":%d,\"mthr\":%d,\"mons\":%s}\n",
+            you.num_turns, _json_str(here.describe()).c_str(),
+            you.experience_level, you.hp, you.hp_max,
+            _json_str(g_ap_last.valid ? g_ap_last.pol : "?").c_str(),
+            _json_str(cmdname).c_str(), _json_str(g_ap_last.why).c_str(),
+            d.n, d.adjacent, d.nearest, d.max_threat, d.list.c_str());
+        fclose(f);
+    }
+
+    if (crawl_state.io_inited)
+        mprf(MSGCH_PLAIN, "autopilot: state dumped to %slatest.txt", dir.c_str());
+}
+
+// Snapshot the whole game + autopilot nav-memory aside (immutable copy), so an
+// exact situation can be replayed by hand after a logic change. Resume a throwaway
+// copy via util/ap_tests/play_snapshot.sh. Default dir ../../util/ap_tests/.snapshots.
+void autopilot_snapshot()
+{
+    if (!you.on_current_level || !you.save)
+    {
+        if (crawl_state.io_inited)
+            mpr("autopilot: no live game to snapshot.");
+        return;
+    }
+    _persist_ap_state();        // mirror nav-memory into you.props (rides in the save)
+    save_game_state();          // commit the save package to disk WITHOUT exiting
+    const string src = you.save->get_filename();      // the committed .cs package
+    if (src.empty() || !file_exists(src))
+    {
+        if (crawl_state.io_inited)
+            mpr("autopilot: snapshot failed (no save file).");
+        return;
+    }
+    const string fname = src.substr(src.find_last_of("/\\") + 1);  // e.g. "s1.cs"
+
+    const char *snap_env = getenv("CRAWL_AP_SNAP_DIR");
+    const string base = snap_env ? snap_env : "../../util/ap_tests/.snapshots";
+    // A readable, NEVER-overwritten label: snap_<place>_t<turn>[_N].
+    string place = level_id::current().describe();  // e.g. "D:4"
+    for (char &c : place) if (c == ':' || c == ' ') c = '-';
+    string label = make_stringf("snap_%s_t%d", place.c_str(), you.num_turns);
+    string snapdir = base + "/" + label;
+    for (int n = 2; dir_exists(snapdir); ++n)        // collision -> suffix, never clobber
+        snapdir = base + "/" + label + make_stringf("_%d", n);
+
+    string savedir = snapdir + "/saves";
+    if (!check_mkdir("Autopilot snapshot directory", &savedir, true))
+    {
+        if (crawl_state.io_inited)
+            mpr("autopilot: snapshot failed (mkdir).");
+        return;
+    }
+    const string dst = savedir + fname;              // savedir has a trailing sep
+    bool ok = false;
+    if (FILE *in = fopen(src.c_str(), "rb"))
+    {
+        if (FILE *out = fopen(dst.c_str(), "wb"))
+        {
+            char buf[65536];
+            size_t r;
+            ok = true;
+            while ((r = fread(buf, 1, sizeof buf, in)) > 0)
+                if (fwrite(buf, 1, r, out) != r) { ok = false; break; }
+            fclose(out);
+        }
+        fclose(in);
+    }
+    if (crawl_state.io_inited)
+    {
+        if (ok)
+            mprf(MSGCH_PLAIN, "autopilot: snapshot saved -> %s", snapdir.c_str());
+        else
+            mpr("autopilot: snapshot copy failed.");
+    }
+}
+
 static command_type _decide();
 
 command_type autopilot_next_command()
@@ -4093,6 +4293,10 @@ static command_type _decide()
     // flag gates every more prompt (see message.cc more_enabled()); set it each
     // turn so per-turn restores can't re-enable blocking.
     crawl_state.show_more_prompt = false;
+
+    // DEBUG HARNESS: clear last turn's reason so the policy that fires this turn
+    // starts blank (an uninstrumented policy leaves it empty -> dump uses pol name).
+    g_ap_why.clear();
 
     // Hard turn cap (CRAWL_AP_MAX_TURNS): end the run after N game turns from process
     // start so headless/test runs can never wait endlessly on a slow in-game loop.
@@ -4446,6 +4650,17 @@ static command_type _decide()
                                           // in view; CMD_SAFE_WAIT would no-op -> spin
 
     _telemetry_tick(result, pol);
+
+    // DEBUG HARNESS: record this decision for autopilot_dump_state().
+    g_ap_last.valid   = true;
+    g_ap_last.turn    = you.num_turns;
+    g_ap_last.place   = here.describe();
+    g_ap_last.xl      = you.experience_level;
+    g_ap_last.hp      = you.hp;
+    g_ap_last.hp_max  = you.hp_max;
+    g_ap_last.command = result;
+    g_ap_last.pol     = pol ? pol : "?";
+    g_ap_last.why     = g_ap_why;
 
     // SPIN DIAGNOSTIC (AP_SPIN_DIAG): when the busy-loop counter climbs, dump the
     // exact refused command + situation so the wedge can be root-caused.

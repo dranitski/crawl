@@ -8,3 +8,7 @@
 *.jsonl
 __pycache__/
 .checkpoints/*/morgue/
+# Debug harness (interactive tune-by-hand): live state dump + snapshot saves are
+# local scratch / large binaries, never committed.
+.debug/
+.snapshots/
