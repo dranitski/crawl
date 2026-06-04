@@ -4735,6 +4735,72 @@ static void _telemetry_tick(command_type chosen, const char *policy)
     }
 }
 
+// Per-decision run-log tick: measured DAMAGE (player HP delta + per-monster HP delta keyed
+// by mid), ENEMY roster diff (appeared/gone), and the DECISION line with the fight-model
+// snapshot. Combat is turn-by-turn, so a decision boundary equals a turn during any fight
+// (autoexplore halts on monster sighting), which is the only time damage occurs.
+static void _runlog_tick(command_type chosen, const char *policy)
+{
+    if (!_runlog_file())
+        return;
+
+    // --- ENEMY roster diff + DAMAGE dealt (per-monster hp delta) ---
+    static map<int, pair<int,string>> s_seen; // mid -> (hp, name)
+    map<int, pair<int,string>> now;
+    string appeared, dealt;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE || m->is_firewood())
+            continue;
+        const int id = m->mid;
+        const string nm = m->name(DESC_PLAIN, true);
+        now[id] = { m->hit_points, nm };
+        auto it = s_seen.find(id);
+        if (it == s_seen.end())
+        {
+            appeared += make_stringf("%s+%s @%d thr%d", appeared.empty() ? "" : ", ",
+                nm.c_str(), grid_distance(you.pos(), m->pos()),
+                (int) mons_threat_level(*m, false));
+        }
+        else if (m->hit_points < it->second.first)
+        {
+            dealt += make_stringf("%sdealt %d to %s (%d->%d)", dealt.empty() ? "" : "; ",
+                it->second.first - m->hit_points, nm.c_str(),
+                it->second.first, m->hit_points);
+        }
+    }
+    string gone;
+    for (auto &kv : s_seen)
+        if (!now.count(kv.first))
+            gone += make_stringf("%s-%s gone", gone.empty() ? "" : ", ",
+                                 kv.second.second.c_str());
+    s_seen = now;
+    if (!appeared.empty()) _runlog("ENEMY", "%s", appeared.c_str());
+    if (!gone.empty())     _runlog("ENEMY", "%s", gone.c_str());
+
+    // --- DAMAGE taken (player hp delta; heals/regen raise hp -> not logged) ---
+    static int s_last_hp = -1;
+    string taken;
+    if (s_last_hp >= 0 && you.hp < s_last_hp)
+        taken = make_stringf("took %d (hp %d->%d)", s_last_hp - you.hp, s_last_hp, you.hp);
+    s_last_hp = you.hp;
+    if (!dealt.empty() || !taken.empty())
+        _runlog("DAMAGE", "%s%s%s", dealt.c_str(),
+                (!dealt.empty() && !taken.empty()) ? "; " : "", taken.c_str());
+
+    // --- DECISION (+ fight-model snapshot when a hostile is in view) ---
+    string line = make_stringf("%s -> cmd#%d", policy ? policy : "?", (int) chosen);
+    if (!g_ap_why.empty())
+        line += make_stringf(" | why=\"%s\"", g_ap_why.c_str());
+    if (monster *prim = _nearest_hostile())
+    {
+        const fight_eval fe = _eval_fight(prim);
+        line += make_stringf(" model:odpr=%.1f incoming=%.1f", fe.our_dpr, fe.incoming);
+    }
+    _runlog("DECISION", "%s", line.c_str());
+}
+
 void autopilot_record_death(const scorefile_entry &se)
 {
     FILE *f = _telem_file();
@@ -5774,6 +5840,7 @@ static command_type _decide()
     g_ap_last.command = result;
     g_ap_last.pol     = pol ? pol : "?";
     g_ap_last.why     = g_ap_why;
+    _runlog_tick(result, pol);
 
     // SPIN DIAGNOSTIC (AP_SPIN_DIAG): when the busy-loop counter climbs, dump the
     // exact refused command + situation so the wedge can be root-caused.
