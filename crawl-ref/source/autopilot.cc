@@ -6858,9 +6858,17 @@ static command_type _decide()
             s_pending_arrival = true;
             s_arrival_shouted = false;
             s_arrival_waits   = 0;
+            // NIBBLE: we just descended onto `cur`. s_nib_prev_down still holds the down-stair
+            // count of the level we were on LAST tick (the parent, fully known since descend is
+            // gated on cleared). Record it as cur's entrance count, and ask the nibble policy to
+            // (re)anchor on the up-stair we just landed on.
+            s_nib_parent_down[cur] = s_nib_prev_down;
+            s_nib_arrived = true;
         }
         prev_level = cur;
         have_prev  = true;
+        // Snapshot THIS tick's down-stair count for the next tick's arrival check.
+        s_nib_prev_down = _down_stairs_known();
     }
 
     // SKILL INVESTMENT (MiFi war-axe): the engine's default auto-training spreads XP
