@@ -3699,39 +3699,41 @@ static command_type _frontier_step()
 // itself reports "Done exploring." (i.e. autoexplore has nothing left).
 //
 // Detecting that: a CMD_EXPLORE with no remaining target prints "Done exploring."/"Partly
-// explored" and STOPS WITHOUT ELAPSING A GAME TURN (travel.cc). So we issue CMD_EXPLORE
-// and watch the turn counter: if the one we issued last decision advanced no turn, the
-// engine just declared done -> the level is cleared. (We must let CMD_EXPLORE actually
-// RUN rather than pre-checking a target -- a tile-only "done" check declares the level
-// clear while greedy autoexplore would still collect items, which descended too early.)
-// Nearest KNOWN, flood-reachable tile (other than our own square) that borders an UNSEEN
-// tile -- an explore "frontier anchor". Used to NUDGE the bot past an autoexplore STALL
-// (e.g. parked on a shop-entrance tile, seed 1 D:4) toward real unexplored territory.
-// RNG-pure (map-knowledge only); diagonals are legitimate moves, so the flood is 8-way over
-// known, non-solid, non-water/lava tiles. Returns origin() when no reachable unseen frontier
-// remains => the level is genuinely explored ("Done exploring.").
-static coord_def _nearest_frontier_anchor()
+// explored" and STOPS WITHOUT ELAPSING A GAME TURN (travel.cc). But it ALSO silently
+// zero-turns when it merely REFUSES to start (start_explore bails when !i_feel_safe, on a
+// door pause, etc.) -- so a zero-turn does NOT by itself mean "done". To tell the two apart
+// reliably we ask the ENGINE'S OWN explore pathfinder the exact question autoexplore asks.
+//
+// _engine_explore_target: run travel_pathfind in greedy-explore mode (the mechanism behind
+// `o` / "Done exploring.", travel.cc _explore_find_target_square) and return the next
+// REACHABLE explore target (origin() if none), setting `status` to explore_status()
+// (0 == EST_FULLY_EXPLORED; nonzero == only UNREACHABLE places/items remain). RNG-pure: a
+// deterministic flood that only writes the travel_point_distance scratch grid -- it does NOT
+// move the player or set a travel destination. This replaces the old map-knowledge frontier
+// heuristic, which disagreed with the engine (seed 1 D:4: heuristic said "no frontier" -> false
+// clear, while 3 down-stairs were genuinely reachable and autoexplore had merely quit early).
+static coord_def _engine_explore_target(int &status)
 {
-    set<coord_def> seen; vector<coord_def> q{you.pos()}; seen.insert(you.pos());
-    for (size_t qi = 0; qi < q.size(); ++qi)
+    travel_pathfind tp;
+    tp.set_floodseed(you.pos(), true);
+    coord_def whereto = tp.pathfind(RMODE_EXPLORE_GREEDY);
+    // Fallback pass (mirrors travel.cc): retry allowing even unreachable squares so the
+    // reachability filter below is the single source of truth.
+    if ((!whereto.x && !whereto.y)
+        || (in_bounds(whereto) && travel_point_distance[whereto.x][whereto.y] < 0))
     {
-        const coord_def c = q[qi];
-        if (c != you.pos())                       // a tile we can actually move toward
-            for (adjacent_iterator ai(c); ai; ++ai)
-                if (in_bounds(*ai) && !env.map_knowledge(*ai).known())
-                    return c;
-        for (adjacent_iterator ai(c); ai; ++ai)
-        {
-            const coord_def n = *ai;
-            if (!in_bounds(n) || seen.count(n) || !env.map_knowledge(n).known())
-                continue;
-            const dungeon_feature_type ft = env.map_knowledge(n).feat();
-            if (feat_is_solid(ft) || ft == DNGN_DEEP_WATER || ft == DNGN_LAVA)
-                continue;
-            seen.insert(n); q.push_back(n);
-        }
+        travel_pathfind fb;
+        fb.set_floodseed(you.pos(), true);
+        whereto = fb.pathfind(RMODE_EXPLORE_GREEDY, true /* fallback_explore */);
     }
-    return coord_def();
+    // Trust only a genuinely reachable target (travel.cc:756).
+    if ((whereto.x || whereto.y) && whereto != you.pos()
+        && travel_point_distance[whereto.x][whereto.y] <= 0)
+    {
+        whereto.reset();
+    }
+    status = tp.explore_status();
+    return whereto;
 }
 
 static command_type _policy_explore()
@@ -3750,35 +3752,40 @@ static command_type _policy_explore()
 
     if (s_expl_issue_turn == you.num_turns)
     {
-        // The CMD_EXPLORE we issued last decision advanced NO game turn. That is the engine's
-        // "Done exploring." ONLY when no reachable unexplored frontier remains. Autoexplore
-        // ALSO silently zero-turns when it STALLS -- e.g. parked on a shop-entrance tile
-        // (seed 1 D:4) -- leaving reachable frontier + undiscovered down-stairs behind.
-        // Marking such a stall "cleared" gates descend on a level with no known down-stair,
-        // so the bot waits forever until the watchdog quits. Distinguish the two by frontier.
-        const coord_def anchor = _nearest_frontier_anchor();
-        if (anchor.origin())
+        // The CMD_EXPLORE we issued last decision advanced NO game turn -- autoexplore
+        // either FINISHED or merely REFUSED/STALLED (start_explore silently zero-turns on
+        // !i_feel_safe, a door pause, etc.). Ask the engine's own explore pathfinder which
+        // it is, rather than guessing from a map-knowledge frontier flood (that heuristic
+        // false-cleared seed 1 D:4 -- it saw "no frontier" while 3 down-stairs were really
+        // reachable and autoexplore had just quit early).
+        int estatus = 0;
+        const coord_def tgt = _engine_explore_target(estatus);
+        if (tgt.x || tgt.y)
         {
-            // Genuinely explored: no reachable unseen frontier remains.
-            s_cleared_levels.insert(here);
-            if (FILE *f = _telem_file())
-                fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s}\n",
-                        you.num_turns, _json_str(here.describe()).c_str());
-            _runlog("CLEAR", "cleared %s (no reachable frontier)", here.describe().c_str());
+            // A reachable explore target remains but autoexplore didn't advance -> it
+            // refused/stalled. NUDGE there directly via travel (robust where autoexplore
+            // balked). If travel moves us, num_turns advances and next decision re-issues
+            // CMD_EXPLORE; if it can't move either, a genuine deadlock surfaces via the
+            // watchdog (USER RULE: never hide a nav gap behind a reroute).
+            _ap_why(make_stringf("explore: autoexplore stalled; nudge to engine target @(%d,%d)",
+                                 tgt.x, tgt.y));
+            _runlog("EXPLORE", "stall at %s (on %s); engine explore target @(%d,%d) est=%d; nudge",
+                    here.describe().c_str(), dungeon_feature_name(env.grid(you.pos())),
+                    tgt.x, tgt.y, estatus);
+            const command_type c = _travel_to(tgt);
+            if (c != CMD_NO_CMD)
+                return c;
             return CMD_NO_CMD;
         }
-        // Stalled with frontier left: NUDGE toward it via the engine pathfinder (start_travel
-        // to a concrete coord is robust where autoexplore's own target-pick stalled). Do NOT
-        // mark cleared. If we cannot even path to the frontier, leave cleared UNSET and pass
-        // down -- a genuine nav gap then surfaces via the watchdog (USER RULE: never hide it).
-        _ap_why(make_stringf("explore: nudge past stall toward frontier @(%d,%d)",
-                             anchor.x, anchor.y));
-        _runlog("EXPLORE", "stall at %s (on %s); nudge toward frontier @(%d,%d)",
-                here.describe().c_str(), dungeon_feature_name(env.grid(you.pos())),
-                anchor.x, anchor.y);
-        const command_type c = _travel_to(anchor);
-        if (c != CMD_NO_CMD)
-            return c;
+        // No reachable explore target. estatus==0 => EST_FULLY_EXPLORED (genuinely done);
+        // nonzero => only UNREACHABLE places/items remain (autoexplore itself stops here).
+        // Either way nothing more is reachable -> mark cleared so descend can proceed.
+        s_cleared_levels.insert(here);
+        if (FILE *f = _telem_file())
+            fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s,\"est\":%d}\n",
+                    you.num_turns, _json_str(here.describe()).c_str(), estatus);
+        _runlog("CLEAR", "cleared %s (%s, est=%d)", here.describe().c_str(),
+                estatus ? "only unreachable places/items remain" : "fully explored", estatus);
         return CMD_NO_CMD;
     }
     s_expl_issue_turn = you.num_turns;
