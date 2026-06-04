@@ -292,3 +292,54 @@ Build (`make -j`), then a hand-driven adversarial review of the diff (correctnes
 ram-through/standoff interaction for Jeremiah, the wait-cap/watchdog interaction, LOS-break
 wander-off bound, yell() prompt behavior) before the user replays snapshots. No frozen test suite
 (legacy).
+
+---
+
+## Addendum (2026-06-05): implemented + post-review refinements + Jeremiah-kill
+
+All 7 groups landed and build clean. An adversarial review workflow (18 agents) found 10 real
+bugs in the first cut; all were fixed:
+
+1. **break_los masked Jeremiah** → break_los now ignores a unique / `SPELL_BLINK_RANGE` foe (it
+   kites, won't enter cover) so buff+combat+hunt own it.
+2. **Standoff latch during the butterfly grind** → a drop in adjacent-harmless count counts as
+   progress (killing a 1-HP butterfly gives no XP/HP signal).
+3. **Energy-timing comment** corrected (wait is damage-minimising, not a literal first-blow rule).
+4. **`_ranged_threat` missed launcher/thrower monsters** → added `launcher()`/`missiles()` check.
+5. **Wait fired vs sleeping/fleeing/incapacitated foes** → added `wont_approach` guard (close to
+   strike / stab instead).
+6. **break_los oscillation** → honors `s_standoff`, rejects stepping back to the just-vacated tile,
+   caps consecutive cover-steps.
+7. **`threat_sum` counted all-in-LOS** → gated on reachable-or-ranged (`d<=3 || _ranged_threat`).
+8. **buff gate omitted smiter override** → folded into the conservation gate below.
+9. **read-id could open a blocking menu / self-poison** → `_unid_scroll_blind_safe` excludes the
+   engine's interactive-scroll set incl. `SCR_POISON` (the D:1 self-poison-cloud bug) + acquirement.
+
+### Ring-oscillation fix (user ask)
+`_jewel_value(worn)` double-counted a worn ring's stats, making the swap test inconsistent → two
+rings ping-ponged forever (1656 swaps → D:8 stuck-suicide). Added `_jewel_worn_value` (the ring's
+**removal** value) and used it in the actionability/swap/weakest comparisons → 1 swap, no loop.
+
+### D:1 bulletproof full-explore (user ask)
+Root cause: a blind read of a scroll of poison gassed the level, leaving it "partially explored".
+Fixed at the root (never blind-read cloud scrolls) + explore now waits out a transient cloud
+(bounded) before accepting cleared. Result: D:1 `est=0` (fully explored).
+
+### Kill Jeremiah (user goal — ACHIEVED on seed 1)
+Iterated on the user's stair-reset strategy:
+- **`_mode_unique_reset`**: on meeting a hostile unique, walk to the up-stair, ascend WITHOUT it
+  following (take the stair only when it is ≥2 away), heal to full on the cleared level above, then
+  descend back and fight it fresh near the stair, isolated from any pack. One reset per unique
+  (`s_reset_done_mid`) — commit afterward; no ascend/descend oscillation.
+- **`_mode_hunt_unique`**: pursue a kiting unique by `mid` even out of LOS so it isn't abandoned.
+- **Might conservation + reserve**: spend Might/Haste only on NASTY / high-threat / not-a-comfortable
+  -win fights, and reserve one Might for a unique — so Jeremiah's fight gets the Might that earlier
+  comfortable fights used to waste. Buff HP-gate drops to 40% and survival heals at 50% vs a
+  unique/smiter (their AC-ignoring burst outruns 40%-reactive healing).
+
+Result (seed 1, deterministic): fully explores D:1, survives the D:5 orc-priest smite fight, reaches
+Jeremiah at D:6, stair-resets + Might + **kills Jeremiah** (`You kill Jeremiah!`). Remaining edge: it
+can die to the leftover gnoll pack ~250 turns later (resource-depleted) — next survivability target.
+
+Env off-switches added: `AP_NO_UNIQUE_RESET`, `AP_NO_HUNT` (plus the Group A–D switches). Always-on:
+harmless/ram-through, jewel removal-value, Might reserve, never-blind-read-cloud/menu-scroll.

@@ -55,6 +55,8 @@
 #include "items.h"
 #include "invent.h"      // equip_slot_name (armour-benefit projection table)
 #include "level-id.h"
+#include "los-type.h"     // LOS_NO_TRANS (break-LOS positioning)
+#include "losglobal.h"    // cell_see_cell (break-LOS positioning)
 #include "macro.h"        // command_to_name (debug-harness dump)
 #include "mon-util.h"
 #include "package.h"      // you.save->get_filename (snapshot copy)
@@ -69,6 +71,7 @@
 #include "religion.h"
 #include "shopping.h"
 #include "shop-type.h"
+#include "shout.h"        // yell (shout-on-arrival to pull near-stair packs)
 #include "stash.h"        // StashTrack.get_matching_stashes (whole-dungeon known items)
 #include "skills.h"
 #include "skill-type.h"
@@ -308,6 +311,38 @@ static coord_def _nearest_feat(Pred pred)
     return best;
 }
 
+// HARMLESS monsters that are never a combat TARGET or a THREAT: engine "firewood"
+// (plants/fungi/stationary) plus BUTTERFLIES. Jeremiah passively streams 2 hostile
+// butterflies/turn -- 1 HP, no attack, M_NO_THREAT, but NOT engine-firewood (they
+// fly), so the bare is_firewood() filter counts them and the bot stalls on the
+// harmless screen and wanders/dies. Mirrors qw is_harmless (is_firewood OR
+// name=="butterfly"). Every hostile scan filters on !_ap_harmless(m) so butterflies
+// never pollute target / threat / pack / centroid math, and _combat_step rams
+// THROUGH them (the 1-HP move resolves as a kill) to reach the monster behind them.
+static bool _ap_harmless(const monster *mon)
+{
+    return !mon || mon->is_firewood() || mon->type == MONS_BUTTERFLY;
+}
+
+// A hostile UNIQUE within r tiles (harmless excluded). Lets the buff policy quaff
+// Might before engaging a unique (e.g. Jeremiah) even when its summon screen keeps
+// our adjacency/pack counts low.
+static bool _hostile_unique_near(int r)
+{
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || _ap_harmless(m))
+        {
+            continue;
+        }
+        if (mons_is_unique(m->type) && grid_distance(you.pos(), m->pos()) <= r)
+            return true;
+    }
+    return false;
+}
+
 static monster *_nearest_hostile()
 {
     monster *best = nullptr;
@@ -319,7 +354,7 @@ static monster *_nearest_hostile()
             continue;
         if (m->attitude != ATT_HOSTILE)
             continue;
-        if (m->is_firewood())
+        if (_ap_harmless(m))
             continue;
         const int d = grid_distance(you.pos(), m->pos());
         if (d < best_dist)
@@ -337,8 +372,20 @@ static monster *_nearest_hostile()
 // so the combat policy prioritizes killing them.
 static bool _ranged_threat(const monster *m)
 {
-    return m->has_spells() || m->is_actual_spellcaster() || m->is_priest()
-        || m->is_archer();
+    if (m->has_spells() || m->is_actual_spellcaster() || m->is_priest()
+        || m->is_archer())
+    {
+        return true;
+    }
+    // A monster WIELDING a launcher, or carrying throwables it can hurl, hits us during
+    // the whole approach -- treat it as ranged too (mirrors mon-info _has_launcher/_has_
+    // missile). is_archer() only covers the 16 M_ARCHER types; this catches the common
+    // sling-goblin / dart-kobold / boomerang-orc that otherwise read as pure-melee.
+    if (m->launcher())
+        return true;
+    if (const item_def *miss = m->missiles())
+        return is_throwable(nullptr, *miss);
+    return false;
 }
 
 // Survey the hostiles in view. Fills the number adjacent, the number within two
@@ -350,7 +397,22 @@ struct threat_survey
     int  within2  = 0;
     int  max_threat = -1;
     bool ranged = false;
+    double threat_sum = 0.0;   // sum of per-monster tier scalars (continuous danger)
 };
+
+// Continuous per-monster danger scalar from the engine threat TIER (which already
+// accounts for the player's XL/HP): TRIVIAL 0, EASY 1, TOUGH 5, NASTY 10 -- so one
+// NASTY (or two+ TOUGH) reaches the "high" buff threshold (10), mirroring qw's scale.
+static double _threat_scalar(const monster *m)
+{
+    switch ((int) mons_threat_level(*m, false))
+    {
+    case MTHRT_EASY:  return 1.0;
+    case MTHRT_TOUGH: return 5.0;
+    case MTHRT_NASTY: return 10.0;
+    default:          return 0.0;   // TRIVIAL / UNDEF
+    }
+}
 
 static threat_survey _survey()
 {
@@ -359,7 +421,7 @@ static threat_survey _survey()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -369,6 +431,12 @@ static threat_survey _survey()
         const int thr = (int) mons_threat_level(*m, false);
         if (thr != MTHRT_UNDEF && thr > s.max_threat) s.max_threat = thr;
         if (_ranged_threat(m)) s.ranged = true;
+        // Only count a foe that can actually engage us toward the buff-gate threat sum:
+        // ranged (hits from afar) or within the <=3 engagement window. A far foe across an
+        // open room / a gap inflated the sum and triggered wasted Might/Haste (the exact
+        // waste issue 1 targets). (Cheap distance bound -- no per-monster pathfind here.)
+        if (_ranged_threat(m) || d <= 3)
+            s.threat_sum += _threat_scalar(m);
     }
     return s;
 }
@@ -495,7 +563,7 @@ static double _our_pack_dpr(monster *primary)
         {
             monster *m = *mi;
             if (!m || m == primary || !m->visible_to(&you)
-                || m->attitude != ATT_HOSTILE || m->is_firewood()
+                || m->attitude != ATT_HOSTILE || _ap_harmless(m)
                 || grid_distance(you.pos(), m->pos()) > 1)
             {
                 continue;
@@ -616,7 +684,7 @@ static double _total_incoming_dpr(double *unavoidable_out = nullptr)
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -657,7 +725,7 @@ static fight_eval _eval_fight(monster *primary)
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood() || grid_distance(you.pos(), m->pos()) > 3)
+            || _ap_harmless(m) || grid_distance(you.pos(), m->pos()) > 3)
         {
             continue;
         }
@@ -1744,6 +1812,22 @@ static item_def *_find_potion(potion_type pt)
     return nullptr;
 }
 
+// Total identified potions of a type held (for reserve-aware spending).
+static int _count_potion(potion_type pt)
+{
+    int n = 0;
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        const item_def &it = you.inv[i];
+        if (it.defined() && it.base_type == OBJ_POTIONS && it.is_identified()
+            && it.sub_type == pt)
+        {
+            n += it.quantity;
+        }
+    }
+    return n;
+}
+
 // First identified scroll of the given type in the pack, or nullptr.
 static item_def *_find_scroll(scroll_type st)
 {
@@ -1773,15 +1857,67 @@ static item_def *_find_unid_potion()
     return nullptr;
 }
 
+// A scroll whose BLIND read needs NO interactive menu/targeter -- so reading it unattended
+// can never stall. The engine routes a blind read of enchant/brand/identify/amnesia (an
+// uncancel item-menu, no c_choose_* Lua hook in this build) and BLINKING (a blink targeter)
+// into a synchronous input loop that hangs headless/hand-driven play (item-use.cc SCR_*
+// blind branches -> run_uncancel / controlled_blink). The autopilot reads the TRUE sub_type
+// even while unidentified, so we just skip those. Teleport/fear/fog/noise/etc. stay readable
+// -- which is what both the read-to-ID routine and the emergency gamble actually want.
+static bool _unid_scroll_blind_safe(const item_def &it)
+{
+    switch (it.sub_type)
+    {
+    // The engine's interactive-scroll set (item-use.cc ~2590): each opens a targeter / item
+    // menu on read, which stalls headless/hand-driven play. SCR_POISON additionally gases a
+    // POISON CLOUD on us -- a blind read of it on D:1 self-poisoned and left the level
+    // "partially explored" (autoexplore won't path through the lingering cloud). Never
+    // blind-read any of these (teleport/fear/fog/noise/etc. stay readable).
+    case SCR_ENCHANT_WEAPON:
+    case SCR_BRAND_WEAPON:
+    case SCR_ENCHANT_ARMOUR:
+    case SCR_IDENTIFY:
+    case SCR_AMNESIA:
+    case SCR_BLINKING:
+    case SCR_ACQUIREMENT:
+    case SCR_POISON:
+        return false;
+    default:
+        return true;
+    }
+}
+
 static item_def *_find_unid_scroll()
 {
     for (int i = 0; i < ENDOFPACK; ++i)
     {
         item_def &it = you.inv[i];
-        if (it.defined() && it.base_type == OBJ_SCROLLS && !it.is_identified())
+        if (it.defined() && it.base_type == OBJ_SCROLLS && !it.is_identified()
+            && _unid_scroll_blind_safe(it))
+        {
             return &it;
+        }
     }
     return nullptr;
+}
+
+// The blind-safe unidentified scroll with the SMALLEST stack, or nullptr. The safe read-to-ID
+// policy reads singletons first (a one-off utility is more useful identified than a
+// duplicate of a big stack); reading any one IDs the whole type anyway.
+static item_def *_find_smallest_unid_scroll()
+{
+    item_def *best = nullptr;
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (it.defined() && it.base_type == OBJ_SCROLLS && !it.is_identified()
+            && _unid_scroll_blind_safe(it)
+            && (!best || it.quantity < best->quantity))
+        {
+            best = &it;
+        }
+    }
+    return best;
 }
 
 // One step toward target along the travel pathfinder, or CMD_NO_CMD if there
@@ -1957,17 +2093,28 @@ static command_type _policy_survival()
             if (drink(p))
                 return CMD_NEXT_CMD;
 
-    const bool hurt = you.hp * 100 < you.hp_max * 40;
+    // Heal at <40% normally, but earlier (<50%) vs a hostile UNIQUE or a ranged/smiter foe:
+    // their AC-ignoring burst (Jeremiah's smite ~12-14) outruns reactive healing from 40%,
+    // so top up sooner to survive the next hit while we grind the kiter down (issue 3).
+    const bool danger_foe = _hostile_unique_near(2) || _survey().ranged;
+    const bool hurt = you.hp * 100 < you.hp_max * (danger_foe ? 50 : 40);
     const bool crit = you.hp * 100 < you.hp_max * 30;
     if (!hurt)
         return CMD_NO_CMD;
 
-    if (item_def *p = _find_potion(POT_HEAL_WOUNDS))
-        if (drink(p))
-            return CMD_NEXT_CMD;
-    if (item_def *p = _find_potion(POT_CURING))
-        if (drink(p))
-            return CMD_NEXT_CMD;
+    // Don't burn heal/curing with NO hostile present (issue 1): at <40% HP and safe, the
+    // rest policy heals for free, so reserve the potions for actual fights. Confusion /
+    // serious-poison cures above are unconditional (handled before this gate). Off-switch
+    // AP_NO_HEAL_GATE restores the old unconditional heal.
+    if (_nearest_hostile() || getenv("AP_NO_HEAL_GATE"))
+    {
+        if (item_def *p = _find_potion(POT_HEAL_WOUNDS))
+            if (drink(p))
+                return CMD_NEXT_CMD;
+        if (item_def *p = _find_potion(POT_CURING))
+            if (drink(p))
+                return CMD_NEXT_CMD;
+    }
 
     // Surrounded and losing: summon Brothers in Arms to split the pack's attacks
     // off us, then Trog's Hand to sustain. Both are huge for surviving a burst.
@@ -1993,6 +2140,21 @@ static command_type _policy_survival()
         const threat_survey ss = _survey();
         if (ss.adjacent >= 2 || (ss.adjacent >= 1 && ss.max_threat >= MTHRT_TOUGH))
             if (_invoke(ABIL_TROG_BERSERK))
+                return CMD_NEXT_CMD;
+    }
+
+    // Surrounded and hurt with a KNOWN crowd-breaker: read FEAR (whole herd flees) or
+    // FOG (breaks LOS to foot-flee) before gambling an unidentified scroll. _escape_value
+    // already rates fear #1; this actually USES it from inventory (issue 2). read()
+    // self-targets fear/fog (LOS radius) -- no manual targeting / menu. Gated on being
+    // surrounded so it never fires on a winnable fight. Off-switch AP_NO_ACTIVE_ESCAPE.
+    if (!getenv("AP_NO_ACTIVE_ESCAPE") && !you.confused() && _survey().adjacent >= 2)
+    {
+        if (item_def *s = _find_scroll(SCR_FEAR))
+            if (read(s))
+                return CMD_NEXT_CMD;
+        if (item_def *s = _find_scroll(SCR_FOG))
+            if (read(s))
                 return CMD_NEXT_CMD;
     }
 
@@ -2081,7 +2243,7 @@ static command_type _mode_confused_hold()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -2119,7 +2281,7 @@ static bool _blinker_swarm()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood() || grid_distance(you.pos(), m->pos()) > 5)
+            || _ap_harmless(m) || grid_distance(you.pos(), m->pos()) > 5)
         {
             continue;
         }
@@ -2145,7 +2307,7 @@ static bool _only_trivial_near()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood() || grid_distance(you.pos(), m->pos()) > 2)
+            || _ap_harmless(m) || grid_distance(you.pos(), m->pos()) > 2)
         {
             continue;
         }
@@ -2174,6 +2336,192 @@ static bool _only_trivial_near()
 // adjacent (unlike reach_choke), because against an ever-replenishing flood the choke
 // matters more than the one adjacent minion. SPECIFIC: gated on a summon being present,
 // so it never disturbs an ordinary fight.
+
+// Last turn _mode_break_los stepped to / held cover, so we can keep holding the corner a
+// few turns for a ranged foe to round it even after it drops out of our own LOS (else
+// explore would walk us back into the open).
+static int s_los_break_turn = -1;
+static coord_def s_los_break_prev;          // tile we last stepped FROM (anti-flip-flop)
+static int s_los_break_run = 0, s_los_break_last = -1;  // consecutive cover-step run + turn
+
+// BREAK LINE OF SIGHT vs a far ranged/caster (issue 7). A melee character charging an
+// archer/caster over open ground eats its AC-ignoring burst the whole way. Instead, step
+// to an adjacent tile that breaks the foe's LOS (a wall/corner) and is not next to any
+// hostile, then WAIT there: the foe must approach into melee, where a MiFi wins. Pure
+// RNG-free engine LOS (cell_see_cell / see_cell_no_trans). Runs ABOVE vs_summoner so it
+// pre-empts the focus_ranged charge, but BELOW the stair/herd/rune modes. Melee-only
+// (a launcher build would rather keep LOS and shoot). Off-switch AP_NO_LOS_BREAK.
+static command_type _mode_break_los()
+{
+    if (getenv("AP_NO_LOS_BREAK"))
+        return CMD_NO_CMD;
+    if (you.hp * 100 < you.hp_max * 40)
+        return CMD_NO_CMD;                  // too hurt; survival/retreat own it
+    if (you.weapon() && is_range_weapon(*you.weapon()))
+        return CMD_NO_CMD;                  // we shoot -> keep LOS, don't hide
+    if (_blinker_swarm())
+        return CMD_NO_CMD;                  // teleporters ignore cover
+    if (s_standoff)
+        return CMD_NO_CMD;                  // unreachable/kiting foe -> let the standoff
+                                            // escape valve (explore/descend) run, don't
+                                            // pillar-dance until the watchdog suicides
+
+    vector<monster *> ranged;
+    int adj = 0;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || _ap_harmless(m))
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d <= 1)
+            ++adj;
+        // EXCLUDE a hostile UNIQUE or any BLINK_RANGE foe (e.g. Jeremiah): it kites to keep
+        // range+LOS and will NEVER walk into our cover, so hiding is futile and only starves
+        // the buff (Might) + combat (ram-through) that are SUPPOSED to engage it (issue 3).
+        // Let those own it. Ordinary ranged foes (archers/priests that approach) still hide.
+        else if (_ranged_threat(m) && you.see_cell_no_trans(m->pos())
+                 && !mons_is_unique(m->type) && !m->has_spell(SPELL_BLINK_RANGE))
+        {
+            ranged.push_back(m);
+        }
+    }
+    if (adj > 0)
+        return CMD_NO_CMD;                  // already in melee -> combat/buff own it
+
+    if (ranged.empty())
+    {
+        // No ranged foe visible right now. If we JUST broke LOS, HOLD the corner a few
+        // turns so the foe rounds it into our melee, instead of explore walking us back
+        // into the open. Abort the hold if we took damage (something unseen still hits us).
+        if (s_los_break_turn >= 0 && you.num_turns - s_los_break_turn <= 6
+            && s_hp_drop_last_turn == 0)
+        {
+            _ap_why("break_los: hold cover, wait for the ranged foe to approach");
+            return CMD_WAIT;
+        }
+        return CMD_NO_CMD;
+    }
+
+    // Step to the adjacent tile breaking LOS to the MOST ranged foes without putting us
+    // next to ANY hostile (one step/turn -- pillar-dance toward cover). Our current tile
+    // sees all of them (that's why they're in `ranged`), so any reduction is an improvement.
+    int best_seen = (int) ranged.size();
+    coord_def best;
+    bool found = false;
+    for (adjacent_iterator ai(you.pos()); ai; ++ai)
+    {
+        const coord_def p = *ai;
+        if (!in_bounds(p) || p == s_los_break_prev)
+            continue;                       // never step straight back where we came from
+        const dungeon_feature_type f = env.grid(p);
+        if (!you.can_pass_through_feat(f) || !you.is_habitable_feat(f)
+            || is_feat_dangerous(f) || feat_is_trap(f) || monster_at(p))
+        {
+            continue;
+        }
+        bool adj_here = false;
+        for (monster_near_iterator mi(&you); mi; ++mi)
+        {
+            monster *mm = *mi;
+            if (mm && mm->attitude == ATT_HOSTILE && !_ap_harmless(mm)
+                && grid_distance(p, mm->pos()) <= 1)
+            {
+                adj_here = true;
+                break;
+            }
+        }
+        if (adj_here)
+            continue;                       // don't hide INTO a monster's reach
+        int seen = 0;
+        for (const monster *m : ranged)
+            if (cell_see_cell(p, m->pos(), LOS_NO_TRANS))
+                ++seen;
+        if (seen < best_seen)
+        {
+            best_seen = seen;
+            best = p;
+            found = true;
+        }
+    }
+    if (found)
+    {
+        // Cap consecutive cover-steps: after 4, stop dancing and fall through to combat
+        // (a re-rounding caster could otherwise reproduce exposure and loop us forever).
+        if (you.num_turns == s_los_break_last + 1) ++s_los_break_run; else s_los_break_run = 1;
+        s_los_break_last = you.num_turns;
+        if (s_los_break_run > 4)
+            return CMD_NO_CMD;
+        s_los_break_prev = you.pos();        // remember where we left (anti-flip-flop)
+        s_los_break_turn = you.num_turns;
+        _ap_why(make_stringf("break_los: step to cover (then-sees %d/%d ranged)",
+                             best_seen, (int) ranged.size()));
+        const coord_def d = best - you.pos();
+        return direction_to_command(d.x, d.y);
+    }
+    return CMD_NO_CMD;                       // no cover reachable -> fall through to combat
+}
+
+// HUNT A HOSTILE UNIQUE TO THE DEATH (goal: KILL Jeremiah, not just survive it). A unique
+// that kites via SPELL_BLINK_RANGE keeps leaving our LOS; the bot would then explore/descend
+// away and never finish it. While a hostile unique we've engaged is still ALIVE on THIS
+// level, PURSUE it -- travel to its engine-tracked position (monster_by_mid works even out
+// of our LOS) to re-acquire, so combat+buff keep meleeing it (we are not slower than
+// Jeremiah, so we corner it against the level geometry where its blink can't open distance,
+// then Might-burst its 45 HP). Runs BELOW survival/retreat/combat/positioning (threats and
+// attacking come first; when the unique is visible this yields so combat owns it) but ABOVE
+// explore/descend/seek_lair (don't leave the level with it alive). Bounded so a truly
+// un-cornerable kiter can't chase us into the per-level doomed-turn cap. Off: AP_NO_HUNT.
+static int s_hunt_mid = 0;          // mid of the unique we're hunting (0 = none)
+static int s_hunt_start = -1;       // turn we acquired it (pursuit budget)
+static command_type _mode_hunt_unique()
+{
+    if (getenv("AP_NO_HUNT"))
+        return CMD_NO_CMD;
+    // Acquire / refresh: any hostile unique in view becomes (or stays) the hunt target.
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
+            && !_ap_harmless(m) && mons_is_unique(m->type))
+        {
+            if (m->mid != (mid_t) s_hunt_mid)
+            {
+                s_hunt_mid   = m->mid;
+                s_hunt_start = you.num_turns;
+            }
+            break;
+        }
+    }
+    if (!s_hunt_mid)
+        return CMD_NO_CMD;
+    monster *j = monster_by_mid((mid_t) s_hunt_mid);
+    if (!j || !j->alive() || j->attitude != ATT_HOSTILE || _ap_harmless(j))
+    {
+        s_hunt_mid = 0;                     // dead / left this level / pacified -> done
+        return CMD_NO_CMD;
+    }
+    if (j->visible_to(&you))
+        return CMD_NO_CMD;                  // in view -> combat/buff engage it; don't override
+    if (you.num_turns - s_hunt_start > 400)
+    {
+        s_hunt_mid = 0;                     // un-cornerable kiter -> give up (avoid doomed cap)
+        return CMD_NO_CMD;
+    }
+    if (you.hp * 100 < you.hp_max * 50)
+        return CMD_NO_CMD;                  // hurt -> survival/retreat/rest own it, not a chase
+    // Out of view but alive on this level: pursue to re-acquire, and stay on the level
+    // instead of descending away from a live unique.
+    const command_type c = _travel_to(j->pos());
+    if (c != CMD_NO_CMD)
+        _ap_why(make_stringf("hunt unique: pursue %s @(%d,%d)",
+                             j->name(DESC_PLAIN, true).c_str(), j->pos().x, j->pos().y));
+    return c;
+}
+
 static command_type _mode_vs_summoner()
 {
     if (you.hp * 100 < you.hp_max * 45)
@@ -2185,7 +2533,7 @@ static command_type _mode_vs_summoner()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -2261,7 +2609,7 @@ static command_type _mode_reach_choke()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -2319,7 +2667,7 @@ static command_type _policy_position()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -2412,6 +2760,57 @@ static bool _safe_to_ascend()
     return s_cleared_levels.count(level_id(cur.branch, cur.depth - 1)) > 0;
 }
 
+// MODE unique-reset (user strategy for Jeremiah): on MEETING a hostile unique, don't grind
+// it down where we stand (it kites via blink, summons a butterfly screen, and any local pack
+// piles on). Instead RESET the encounter: walk to the nearest up-stair and ascend to the
+// cleared level above WITHOUT the unique following (take the stair only when it is NOT
+// adjacent, grid_distance>=2 -- followers must be adjacent), rest to full + (on return) quaff
+// Might, then descend back. The unique is slow and lingers near the stair, so we re-engage it
+// fresh -- full HP, buffed, isolated from any pack, with the stair right there to bail. ONE
+// reset per unique (s_reset_done_mid) so we then COMMIT to the fight (no ascend/descend
+// oscillation; survival/retreat still own a genuine crit). Off-switch AP_NO_UNIQUE_RESET.
+static int s_reset_done_mid = 0;
+static command_type _mode_unique_reset()
+{
+    if (getenv("AP_NO_UNIQUE_RESET"))
+        return CMD_NO_CMD;
+    if (!_safe_to_ascend())
+        return CMD_NO_CMD;                  // no cleared level above to prep on -> fight here
+    monster *u = nullptr;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
+            && !_ap_harmless(m) && mons_is_unique(m->type))
+        {
+            u = m;
+            break;
+        }
+    }
+    if (!u)
+        return CMD_NO_CMD;
+    if ((int) u->mid == s_reset_done_mid)
+        return CMD_NO_CMD;                  // already reset this unique -> commit, fight it
+    const dungeon_feature_type hf = env.grid(you.pos());
+    if (_is_up_stair(hf))
+    {
+        if (grid_distance(you.pos(), u->pos()) >= 2)
+        {
+            s_reset_done_mid = u->mid;      // commit: never reset this unique again
+            _ap_why("unique-reset: ascend to heal+Might, then return to fight the unique fresh");
+            return CMD_GO_UPSTAIRS;
+        }
+        return CMD_NO_CMD;                  // unique adjacent -> don't drag it up; combat/wait
+    }
+    const coord_def up = _nearest_feat(_is_up_stair);
+    if (up.origin())
+        return CMD_NO_CMD;                  // no up-stair reachable -> fight / hunt instead
+    if (grid_distance(u->pos(), up) < grid_distance(you.pos(), up))
+        return CMD_NO_CMD;                  // stair is past the unique -> don't walk into it
+    _ap_why("unique-reset: head to the up-stair to reset the encounter");
+    return _step_toward(up);
+}
+
 // MODE stair_lure -- DON'T OPEN-CHARGE A DANGEROUS PACK; PEEL IT ONE AT A TIME.
 // The death this fixes: seed 30 descends to D:7 at full HP onto a two-headed ogre
 // (NASTY) + a hornet, in the OPEN, on the arrival up-stair. The greedy combat
@@ -2439,6 +2838,14 @@ static bool _safe_to_ascend()
 static set<level_pos> s_avoid_down;
 static bool           s_lure_fled = false;
 
+// STAIR-FIRST sweep (issue 4): downstairs already routed-to / charted on each level, so
+// the sweep terminates and survives a reload (persisted alongside s_avoid_down).
+static set<level_pos> s_visited_down;
+// Arrival shout/wait state (issue 4): set when we just DESCENDED to a new level.
+static bool      s_pending_arrival = false;
+static bool      s_arrival_shouted = false;
+static int       s_arrival_waits   = 0;
+
 static command_type _mode_stair_lure()
 {
     if (getenv("AP_NO_LURE"))
@@ -2456,7 +2863,7 @@ static command_type _mode_stair_lure()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -2575,7 +2982,7 @@ static command_type _mode_peel_herd()
     {
         monster *m = *mi;
         if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
-            && !m->is_firewood() && grid_distance(you.pos(), m->pos()) <= 6)
+            && !_ap_harmless(m) && grid_distance(you.pos(), m->pos()) <= 6)
         {
             ++herd;
         }
@@ -2647,7 +3054,7 @@ static command_type _policy_stairdance()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -2697,17 +3104,26 @@ static command_type _policy_stairdance()
 // buffed kill, not a buffed retreat, is the plan.
 static command_type _policy_buff()
 {
-    if (you.hp * 100 < you.hp_max * 60)
-        return CMD_NO_CMD;
     if (you.berserk() || you.duration[DUR_EXHAUSTED] || you.duration[DUR_MIGHT])
         return CMD_NO_CMD;
 
     const threat_survey s = _survey();
+    // Buff at >=60% HP normally, but down to >=40% vs a hostile UNIQUE or a ranged/smiter
+    // foe: those burst fast (AC-ignoring smite) and a BUFFED fast kill is the survival play,
+    // so don't wait for a 60%-HP window the fight may never give us (issue 3: Might/Berserk
+    // vs Jeremiah, who we engage already chipped by its butterfly screen + smite).
+    const bool danger_foe = _hostile_unique_near(3) || s.ranged;
+    if (you.hp * 100 < you.hp_max * (danger_foe ? 40 : 60))
+        return CMD_NO_CMD;
     // Worth a buff: an imminent pack (>= buff_pack hostiles within 2 tiles) or a
     // single genuinely tough/nasty monster within striking range.
     const bool pack  = s.within2 >= cfg().buff_pack;
     const bool tough = s.adjacent >= 1 && s.max_threat >= MTHRT_TOUGH;
-    if (!pack && !tough)
+    // A hostile UNIQUE within striking range is buff-worthy even when its (possibly
+    // harmless) summon screen keeps adjacency/pack counts low -- this lets Might be
+    // quaffed BEFORE engaging Jeremiah (issue 3).
+    const bool unique = _hostile_unique_near(2);
+    if (!pack && !tough && !unique)
         return CMD_NO_CMD;
 
     // Conserve berserk vs a trivial-only fight (swamp worms) so it is off cooldown
@@ -2799,7 +3215,7 @@ static command_type _policy_buff()
             return CMD_NEXT_CMD;
         if (_invoke(ABIL_TROG_BERSERK))
             return CMD_NEXT_CMD;
-        if (s.max_threat >= MTHRT_NASTY)
+        if (s.max_threat >= MTHRT_NASTY || unique)   // berserk-potion vs a hostile unique too
             if (item_def *p = _find_potion(POT_BERSERK_RAGE))
                 if (you.can_go_berserk(true, true) && drink(p))
                     return CMD_NEXT_CMD;
@@ -2808,12 +3224,35 @@ static command_type _policy_buff()
     // attacks -- worth it even when our own melee isn't a sure kill.
     if (s.max_threat >= MTHRT_NASTY && _invoke(ABIL_TROG_BROTHERS_IN_ARMS))
         return CMD_NEXT_CMD;
-    if (item_def *p = _find_potion(POT_MIGHT))
-        if (drink(p))
-            return CMD_NEXT_CMD;
-    if (item_def *p = _find_potion(POT_HASTE))
-        if (drink(p))
-            return CMD_NEXT_CMD;
+    // MIGHT/HASTE are scarce -- CONSERVE them for genuinely dangerous fights (e.g. Jeremiah),
+    // not the early comfortable wins that drained all 3 Might potions before the bot reached
+    // the fight that mattered (issue 1: the seed-1 run blew Might at incoming=0.2 on trivial
+    // D:2-3 foes, then met Jeremiah unbuffed and lost the DPR race at 23 HP). Worth it only on
+    // a NASTY tier, a high summed threat, or a fight the model says we do NOT win with a >2x
+    // margin (Jeremiah's AC-ignoring smite + mindburst make its fight non-comfortable). The
+    // bare unique / any-ranged triggers are gone -- they fired Might on trivial early uniques.
+    bool buff_worth = getenv("AP_NO_BUFF_GATE")
+                   || s.max_threat >= MTHRT_NASTY || s.threat_sum >= 10.0;
+    if (!buff_worth)
+        if (monster *mp = _nearest_hostile())
+        {
+            const fight_eval fe = _eval_fight(mp);
+            buff_worth = fe.die_rounds < fe.clear_rounds * 2.0;  // not a comfortable win
+        }
+    if (buff_worth)
+    {
+        // RESERVE one Might for a UNIQUE fight (Jeremiah): spend freely once a hostile unique
+        // is in play, but otherwise keep a one-potion reserve so a scarce Might is still in
+        // hand when we reach the unique. Guarantees Might for the reset+engage on Jeremiah.
+        const int keep = _hostile_unique_near(LOS_DEFAULT_RANGE) ? 0 : 1;
+        if (_count_potion(POT_MIGHT) > keep)
+            if (item_def *p = _find_potion(POT_MIGHT))
+                if (drink(p))
+                    return CMD_NEXT_CMD;
+        if (item_def *p = _find_potion(POT_HASTE))
+            if (drink(p))
+                return CMD_NEXT_CMD;
+    }
     // Resistance vs an elemental/poison threat (swamp/fire/steam dragons, ice beasts,
     // adders): a big chunk of their damage is AC-ignoring, so halving it is worth a
     // potion. Only when we are not already resistant to the relevant element.
@@ -2971,8 +3410,10 @@ static command_type _combat_step(const monster *m)
         if (is_feat_dangerous(f) || feat_is_trap(f))
             continue;
         if (monster *o = monster_at(p))
-            if (o != m)
-                continue; // don't body-block on another monster
+            if (o != m && !_ap_harmless(o))
+                continue; // don't body-block on a real monster -- but ram THROUGH a
+                          // harmless one (a butterfly): the move resolves as a 1-HP
+                          // kill, opening the path to the monster behind the screen
         best_d = d;
         best = p;
         found = true;
@@ -2996,7 +3437,7 @@ static command_type _policy_combat()
     {
         monster *m = *mi;
         if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
-            && !m->is_firewood())
+            && !_ap_harmless(m))
         {
             hostiles.push_back(m);
         }
@@ -3040,9 +3481,12 @@ static command_type _policy_combat()
     // assemble around us -- the mass-fight deaths). Attack anything adjacent; if a foe
     // is closing (within 3) but none adjacent yet, WAIT and let them come SINGLE-FILE.
     // Only when genuinely closing, so we never wait out far/kiting foes.
-    const bool group = hostiles.size() >= 2;
     const bool in_cover = _open_neighbors(you.pos()) <= 3;
-    bool held_for_cover = false;
+    bool any_ranged = false;
+    for (const monster *h : hostiles)
+        if (_ranged_threat(h)) { any_ranged = true; break; }
+    const bool wait_off = getenv("AP_NO_WAIT_APPROACH");
+    bool held_for_approach = false;
 
     for (monster *m : hostiles)
     {
@@ -3075,9 +3519,29 @@ static command_type _policy_combat()
         // explore/clear/descend finish the level; still attack anything ADJACENT.
         if (s_standoff && md > 1)
             continue;
-        if (group && in_cover && md > 1 && md <= 3 && !_ranged_threat(m))
+        // WAIT-FOR-APPROACH (issues 5/6): hold and let a pure-MELEE foe close the last step
+        // instead of ramming. Damage-minimising, not a literal first-blow guarantee: holding
+        // makes the foe spend an action on the step it must take anyway, so we eat strictly
+        // fewer hits than ramming (which concedes that step PLUS a free closer position) --
+        // at speed 10 the foe lands 0 hits closing, at speed>10 it may double-act for ~1 hit,
+        // but ramming still costs that hit plus position. Hold instead of ramming when:
+        //  - no ranged/caster is anywhere in view (else closing cuts total shots taken);
+        //  - this foe is melee, does NOT out-reach us, and is genuinely closing (md<=3);
+        //  - the foe will ACTUALLY approach: not asleep/fleeing/incapacitated (else it never
+        //    arrives -> close to strike, securing the free first hit / stab; mirrors the
+        //    0-incoming-DPR cases) and a path between us exists (never idle on a walled-off
+        //    foe -- that is the s_standoff case, handled above);
+        //  - we hold a defensible spot: in cover, OR it is the lone hostile (waiting for
+        //    a PACK in the open invites a surround, but position/reach_choke back us into
+        //    cover first; a single attacker is always safe to wait for).
+        const bool wont_approach = m->asleep() || mons_is_fleeing(*m) || m->cannot_act();
+        if (!wait_off && !any_ranged && md > 1 && md <= 3 && !_ranged_threat(m)
+            && !wont_approach
+            && m->reach_range() <= you.reach_range()
+            && (in_cover || hostiles.size() <= 1)
+            && _step_toward(m->pos()) != CMD_NO_CMD)
         {
-            held_for_cover = true;   // a melee foe closing -> hold cover, don't chase
+            held_for_approach = true;   // reachable melee foe closing -> hold, hit first
             continue;
         }
         const command_type c = _combat_step(m);
@@ -3091,13 +3555,30 @@ static command_type _policy_combat()
             return c;
         }
     }
-    if (held_for_cover)
+    if (held_for_approach)
     {
-        _ap_why("combat: HOLD COVER in chokepoint -- wait, let the pack come single-file");
-        return CMD_WAIT;             // hold the chokepoint; they come single-file
-                                     // (CMD_WAIT, not CMD_SAFE_WAIT: the latter does
-                                     //  NOTHING with a monster in view -> busy-loop that
-                                     //  the spin watchdog now (correctly) suicides on)
+        // Bounded so a foe that somehow never arrives can't deadlock the spin watchdog:
+        // after 12 CONSECUTIVE holds, fall through and close the gap instead. (A genuinely
+        // closing foe arrives in <=3 turns -- nd shrinks each turn, which the standoff
+        // detector reads as progress, so the cap is just a backstop.)
+        static int s_wait_run = 0, s_wait_last = -1;
+        if (you.num_turns == s_wait_last + 1) ++s_wait_run; else s_wait_run = 1;
+        s_wait_last = you.num_turns;
+        if (s_wait_run <= 12)
+        {
+            _ap_why("combat: WAIT for melee to close -- let it come, strike first");
+            return CMD_WAIT;             // CMD_WAIT (not CMD_SAFE_WAIT, which no-ops with
+                                         // a monster in view -> a busy-loop the spin
+                                         // watchdog (correctly) suicides on)
+        }
+        for (monster *m : hostiles)      // cap hit: stop idling, close the distance
+        {
+            if (grid_distance(you.pos(), m->pos()) <= 1)
+                continue;
+            const command_type c = _combat_step(m);
+            if (c != CMD_NO_CMD)
+                return c;
+        }
     }
     return CMD_NO_CMD;
 }
@@ -3236,6 +3717,24 @@ static double _jewel_value(const item_def &it)
     return _proj_score(_read_stats(a), _stats_with_jewel(a, ds, dd, da, de, dl), 0);
 }
 
+// Marginal value of a CURRENTLY-WORN combat jewel = the score we'd LOSE by removing it
+// (current vs current-minus-ring -> apply NEGATED deltas). The plain _jewel_value adds a
+// jewel's deltas on TOP of the current state; for a worn jewel that DOUBLE-COUNTS the
+// stats it already contributes, so comparing a pack jewel's add-value against a worn
+// jewel's (inflated) add-value was inconsistent and ping-ponged two rings forever (the
+// seed-1 D:8 equip_gear spin -> stuck-suicide). Comparing add-value vs removal-value makes
+// the swap test consistent: after swapping in the better ring, the shed ring's add-value no
+// longer beats the new ring's worn-value, so it is not swapped back. Heuristic (non-combat)
+// jewels keep the fixed _jewellery_score (no double-count there).
+static double _jewel_worn_value(const item_def &it)
+{
+    int ds, dd, da, de, dl;
+    if (!_jewel_combat_deltas(it, ds, dd, da, de, dl))
+        return _jewellery_score(it);
+    const archetype_info a = _archetype();
+    return _proj_score(_stats_with_jewel(a, -ds, -dd, -da, -de, -dl), _read_stats(a), 0);
+}
+
 // True if `x` is the same equippable piece as the known `w` (identity, not instance).
 static bool _same_piece(const item_def &x, const item_def &w)
 {
@@ -3322,7 +3821,7 @@ static item_def *_weakest_worn_jewel(equipment_slot slot)
 {
     item_def *worst = nullptr; double worst_v = 1e18;
     for (item_def *j : you.equipment.get_slot_items(slot))
-        if (j) { const double v = _jewel_value(*j); if (v < worst_v) { worst_v = v; worst = j; } }
+        if (j) { const double v = _jewel_worn_value(*j); if (v < worst_v) { worst_v = v; worst = j; } }
     return worst;
 }
 
@@ -3336,7 +3835,7 @@ static bool _jewel_actionable(equipment_slot slot, const item_def &it)
     if (_jewel_slot_free(slot))
         return true;
     const item_def *weak = _weakest_worn_jewel(slot);
-    return weak && _jewel_value(it) > _jewel_value(*weak);
+    return weak && _jewel_value(it) > _jewel_worn_value(*weak);
 }
 
 // UNIFIED GEAR ACT (default ON; AP_NO_ARMOR_PROJ disables). Acts on the cached per-domain
@@ -3414,7 +3913,7 @@ static command_type _policy_equip_gear()
                 else if (best->kind == PK_JEWEL && !_jewel_slot_free(best->slot))
                 {
                     item_def *weak = _weakest_worn_jewel(best->slot);
-                    if (weak && _jewel_value(best->it) > _jewel_value(*weak))
+                    if (weak && _jewel_value(best->it) > _jewel_worn_value(*weak))
                     {
                         const string wn = weak->name(DESC_PLAIN, false, true);
                         unequip_item(*weak, false, false);
@@ -3468,6 +3967,7 @@ static int _shop_value(const item_def &it)
         case SCR_BLINKING:      return 60;
         case SCR_FEAR:          return 40;
         case SCR_FOG:           return 30;
+        case SCR_IDENTIFY:      return 25;  // ID capacity for the read-id routine
         default:                return 0;
         }
     }
@@ -3561,6 +4061,48 @@ static bool _find_escape_shop(coord_def &shop_pos, int &item_idx)
 static level_id s_esc_lev;
 static coord_def s_esc_pos;
 static int s_esc_price = 99999;
+
+// SAFE READ-TO-IDENTIFY (issue 2): with NO hostile in view and on a safe tile, identify
+// unknown scrolls so the escape kit (teleport/fear/blink/fog) is KNOWN before it is
+// needed. In 0.34 pickup does NOT id scrolls -- only reading (or a SCR_IDENTIFY) does --
+// so without this the carried escapes stay unusable until a losing fight forces a blind
+// gamble. A blind read is harmless HERE precisely because nothing is in LOS (no
+// immolation-into-a-fight, no fog/silence mid-combat), so unlike the emergency gamble it
+// needs no Dungeon exclusion. Reads the SMALLEST blind-SAFE unid stack (singletons first;
+// _find_smallest_unid_scroll skips the menu/targeter scrolls -- enchant/brand/identify/
+// amnesia/blinking -- whose blind read would stall on an item-menu or blink targeter). Runs
+// BELOW rest (top off first) and ABOVE explore/descend. Off-switch AP_NO_READ_ID.
+static command_type _policy_read_id()
+{
+    if (getenv("AP_NO_READ_ID"))
+        return CMD_NO_CMD;
+    if (_nearest_hostile())
+        return CMD_NO_CMD;                       // only when fully safe (nothing in LOS)
+    if (you.confused() || you.berserk() || you.is_silenced())
+        return CMD_NO_CMD;                       // cannot read now
+    if (cloud_at(you.pos()))
+        return CMD_NO_CMD;                       // don't read standing in a cloud
+    if (item_def *sc = _find_smallest_unid_scroll())
+    {
+        _ap_why("read-id: blind-read unknown scroll (safe, no hostile in LOS)");
+        if (read(sc))
+            return CMD_NEXT_CMD;
+    }
+    // Also QUAFF-ID an unidentified potion at FULL HP: reveals heal/curing/might/etc. so
+    // SURVIVAL can deliberately USE them later (the bot died at D:5 holding an UNIDENTIFIED
+    // heal-wounds it could not quaff as a known heal -- it gambled a different unid potion
+    // and got resistance). Full HP bounds the waste (a heal/curing at full HP costs only the
+    // potion) and makes a bad gamble (ambrosia/degeneration/lignify) harmless while nothing
+    // is in view. Options.bad_item_prompt is off -> no prompt/hang. Off-switch AP_NO_READ_ID.
+    if (you.hp == you.hp_max)
+        if (item_def *p = _find_unid_potion())
+        {
+            _ap_why("read-id: quaff-ID an unknown potion (safe, full HP)");
+            if (drink(p))
+                return CMD_NEXT_CMD;
+        }
+    return CMD_NO_CMD;
+}
 
 // Return to a known shop to BUY an identified escape (fear/teleport/blink) before
 // diving into the Lair -- the deployable answer to the Lair surround that seed 30's
@@ -3842,7 +4384,8 @@ static command_type _policy_explore()
 
     static level_id s_expl_level;
     static int s_expl_issue_turn = -1;
-    if (here != s_expl_level) { s_expl_level = here; s_expl_issue_turn = -1; }
+    static int s_expl_retry = 0;
+    if (here != s_expl_level) { s_expl_level = here; s_expl_issue_turn = -1; s_expl_retry = 0; }
 
     if (s_expl_issue_turn == you.num_turns)
     {
@@ -3871,6 +4414,20 @@ static command_type _policy_explore()
                 return c;
             return CMD_NO_CMD;
         }
+        // BULLETPROOF FULL EXPLORE: if only UNREACHABLE places remain (estatus != 0) AND a
+        // cloud is on the level, that frontier may be only TEMPORARILY blocked by a transient
+        // cloud (a poison/fire cloud -- e.g. the seed-1 D:1 scroll-of-poison gas that left the
+        // level "partially explored"). WAIT for it to dissipate and retry a bounded number of
+        // times before accepting the level as cleared. Only when we are NOT standing in a cloud
+        // (don't sit in poison); the root fix also stops us blind-reading cloud scrolls.
+        if (estatus != 0 && !env.cloud.empty() && !cloud_at(you.pos()) && s_expl_retry < 20)
+        {
+            ++s_expl_retry;
+            _ap_why("explore: only-unreachable remains + cloud present -- wait for it to clear, retry");
+            _runlog("EXPLORE", "wait-for-cloud at %s (retry %d/20, est=%d)",
+                    here.describe().c_str(), s_expl_retry, estatus);
+            return CMD_WAIT;
+        }
         // No reachable explore target. estatus==0 => EST_FULLY_EXPLORED (genuinely done);
         // nonzero => only UNREACHABLE places/items remain (autoexplore itself stops here).
         // Either way nothing more is reachable -> mark cleared so descend can proceed.
@@ -3891,6 +4448,85 @@ static bool _is_any_stair(dungeon_feature_type f)
 {
     return _is_up_or_exit(f) || _is_down_stair(f)
         || feat_is_branch_entrance(f) || f == DNGN_ENTER_LAIR;
+}
+
+// STAIR-FIRST EXPLORE (issue 4): on a not-yet-cleared level, route to each reachable
+// DOWNSTAIR before fully exploring the rest, so a near-stair pack is met (and peeled by
+// the existing stairdance/combat, which run ABOVE this) near an escape instead of deep in
+// the open. This only REORDERS which tiles are visited -- it never descends (descent
+// stays owned by _policy_descend and its full-clear gate). Once every reachable downstair
+// is charted it yields to normal full-explore. Off-switch AP_NO_STAIR_FIRST.
+static command_type _policy_stair_first()
+{
+    if (getenv("AP_NO_STAIR_FIRST"))
+        return CMD_NO_CMD;
+    if (_nearest_hostile())
+        return CMD_NO_CMD;                  // pack near the stair -> combat/stairdance own it
+    const level_id here = level_id::current();
+    if (s_cleared_levels.count(here))
+        return CMD_NO_CMD;                  // level done -> normal explore/descend
+
+    // Standing on an unvisited downstair: mark it charted (its surroundings are now in
+    // view / handled by the policies above), then route to the next one.
+    if (_is_stone_down(env.grid(you.pos())))
+        s_visited_down.insert(level_pos(here, you.pos()));
+
+    coord_def best;
+    int best_d = INT_MAX;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        const coord_def p = *ri;
+        if (p == you.pos() || !env.map_knowledge(p).known()
+            || !_is_stone_down(env.map_knowledge(p).feat())
+            || s_visited_down.count(level_pos(here, p)))
+        {
+            continue;
+        }
+        const int d = grid_distance(you.pos(), p);
+        if (d < best_d && _step_toward(p) != CMD_NO_CMD)   // reachable
+        {
+            best_d = d;
+            best = p;
+        }
+    }
+    if (best.origin())
+        return CMD_NO_CMD;                  // all reachable downstairs charted -> full explore
+    _ap_why(make_stringf("stair-first: chart downstair @(%d,%d)", best.x, best.y));
+    return _travel_to(best);
+}
+
+// SHOUT-AND-WAIT ON ARRIVAL (issue 4): the instant we descend onto a fresh, clear level
+// (we land on an up-stair), yell ONCE to pull any near-stair pack to us, then WAIT a
+// bounded number of turns so they arrive on the just-cleared stair tile (peelable) rather
+// than meeting us deep in the open. Aborts the moment anything hostile appears (-> combat/
+// stairdance fight it here) or we take damage. Off-switch AP_NO_SHOUT_ARRIVAL.
+static command_type _mode_arrival_shout()
+{
+    if (getenv("AP_NO_SHOUT_ARRIVAL") || !s_pending_arrival)
+        return CMD_NO_CMD;
+    if (_nearest_hostile() || s_hp_drop_last_turn > 0
+        || !_is_up_stair(env.grid(you.pos())) || you.cannot_speak())
+    {
+        s_pending_arrival = false;          // not safe / not on the arrival tile -> stop
+        return CMD_NO_CMD;
+    }
+    if (!s_arrival_shouted)
+    {
+        s_arrival_shouted = true;
+        s_arrival_waits = 0;
+        _ap_why("arrival: shout to pull near-stair packs to the cleared stair tile");
+        yell();                             // "shout for attention" -- noise draws monsters
+        you.turn_is_over = true;            // yell() itself does not end the turn
+        return CMD_NEXT_CMD;
+    }
+    if (s_arrival_waits < 10)
+    {
+        ++s_arrival_waits;
+        _ap_why(make_stringf("arrival: wait for the pulled pack (%d/10)", s_arrival_waits));
+        return CMD_WAIT;
+    }
+    s_pending_arrival = false;              // nobody came -> resume normal cascade
+    return CMD_NO_CMD;
 }
 
 // STAIR-RADIUS EXPLORATION (user-specified). Instead of wandering the open level
@@ -4697,7 +5333,7 @@ static danger_info _danger_summary()
     {
         monster *m = *mi;
         if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-            || m->is_firewood())
+            || _ap_harmless(m))
         {
             continue;
         }
@@ -5000,7 +5636,7 @@ static void _runlog_tick(command_type chosen, const char *policy)
     for (monster_near_iterator mi(&you); mi; ++mi)
     {
         monster *m = *mi;
-        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE || m->is_firewood())
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE || _ap_harmless(m))
             continue;
         const int id = m->mid;
         const string nm = m->name(DESC_PLAIN, true);
@@ -5651,6 +6287,10 @@ static void _persist_ap_state()
     for (const level_pos &lp : s_avoid_down)
         av += (av.empty() ? "" : ";") + _ser_lp(lp);
     you.props["ap_avoid_down"] = av;
+    string vd;
+    for (const level_pos &lp : s_visited_down)
+        vd += (vd.empty() ? "" : ";") + _ser_lp(lp);
+    you.props["ap_visited_down"] = vd;
     string pd;
     for (const level_pos &lp : s_portals_done)
         pd += (pd.empty() ? "" : ";") + _ser_lp(lp);
@@ -5671,6 +6311,12 @@ static void _restore_ap_state()
         {
             const level_pos lp = _parse_lp(t);
             if (lp.is_valid()) s_avoid_down.insert(lp);
+        }
+    if (you.props.exists("ap_visited_down"))
+        for (const string &t : split_string(";", you.props["ap_visited_down"].get_string()))
+        {
+            const level_pos lp = _parse_lp(t);
+            if (lp.is_valid()) s_visited_down.insert(lp);
         }
     if (you.props.exists("ap_portals_done"))
         for (const string &t : split_string(";", you.props["ap_portals_done"].get_string()))
@@ -5962,18 +6608,21 @@ static command_type _decide()
     // them as blockers. Resets the instant any real progress resumes.
     {
         static int sg = -1, progress_turn = 0;
-        static int prev_hp = -1, best_nd = INT_MAX;
+        static int prev_hp = -1, best_nd = INT_MAX, prev_near_harmless = -1;
         static unsigned int prev_xp = 0;
         if (you.num_turns != sg)
         {
             sg = you.num_turns;
-            int ecnt = 0, adj = 0, nd = INT_MAX;
+            int ecnt = 0, adj = 0, nd = INT_MAX, near_harmless = 0;
             for (monster_near_iterator mi(&you); mi; ++mi)
             {
                 monster *m = *mi;
-                if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
-                    || m->is_firewood())
+                if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE)
+                    continue;
+                if (_ap_harmless(m))
                 {
+                    if (grid_distance(you.pos(), m->pos()) <= 1)
+                        ++near_harmless;   // a harmless blocker (butterfly) in melee reach
                     continue;
                 }
                 ++ecnt;
@@ -5994,12 +6643,34 @@ static command_type _decide()
                 if (prev_hp >= 0 && you.hp < prev_hp) progress = true;  // took damage
                 if (you.experience > prev_xp)       { progress = true; best_nd = INT_MAX; } // a KILL
                 if (nd < best_nd)                   { progress = true; best_nd = nd; }      // closing
+                if (prev_near_harmless >= 0 && near_harmless < prev_near_harmless)
+                    progress = true;   // rammed/killed a harmless blocker (butterfly) in
+                                       // melee -- grinding Jeremiah's screen IS progress
+                                       // (it gives no XP and no HP-drop signal of its own)
             }
             if (progress)
                 progress_turn = you.num_turns;
-            prev_hp = you.hp; prev_xp = you.experience;
+            prev_hp = you.hp; prev_xp = you.experience; prev_near_harmless = near_harmless;
             s_standoff = (you.num_turns - progress_turn) > 8;
         }
+    }
+
+    // ARRIVAL DETECTION (issue 4): flag when we just DESCENDED to a new, deeper level so
+    // _mode_arrival_shout can pull near-stair packs onto the cleared arrival tile. Catches
+    // every descent (Dungeon/Lair/sub-branch entry increases absdepth) without touching
+    // each _policy_descend return; ascending (absdepth decreases) never triggers it.
+    {
+        static bool      have_prev = false;
+        static level_id  prev_level;
+        const level_id   cur = level_id::current();
+        if (have_prev && cur != prev_level && cur.absdepth() > prev_level.absdepth())
+        {
+            s_pending_arrival = true;
+            s_arrival_shouted = false;
+            s_arrival_waits   = 0;
+        }
+        prev_level = cur;
+        have_prev  = true;
     }
 
     // SKILL INVESTMENT (MiFi war-axe): the engine's default auto-training spreads XP
@@ -6209,6 +6880,15 @@ static command_type _decide()
         result = c, pol = "confused";
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
+    // arrival_shout: just descended onto a clear level -> shout once + bounded wait to
+    // pull near-stair packs onto the (peelable) arrival tile. Self-gates; inert otherwise.
+    else if ((c = _mode_arrival_shout()) != CMD_NO_CMD)
+        result = c, pol = "arrival";
+    // unique-reset runs HIGH: on first meeting a hostile unique, ascend to heal+buff and
+    // return to fight it fresh near the stair (Jeremiah), before any peel/combat engages it
+    // hurt amid a pack. Yields once we've reset it (then buff+combat+hunt own the kill).
+    else if ((c = _mode_unique_reset()) != CMD_NO_CMD)
+        result = c, pol = "unique_reset";
     else if ((c = _mode_avoid_hydra()) != CMD_NO_CMD)
         result = c, pol = "avoid_hydra";
     else if ((c = _mode_rune_rush()) != CMD_NO_CMD)
@@ -6229,6 +6909,10 @@ static command_type _decide()
     // Dungeon's tuned order (position, buff, stairdance, combat) UNCHANGED.
     else if ((c = _mode_peel_herd()) != CMD_NO_CMD)
         result = c, pol = "peel_herd";
+    // break_los runs ABOVE vs_summoner/combat so a far ranged/caster is met behind cover
+    // (it must approach into melee) instead of charged across open ground (issue 7).
+    else if ((c = _mode_break_los()) != CMD_NO_CMD)
+        result = c, pol = "break_los";
     else if ((c = _mode_vs_summoner()) != CMD_NO_CMD)
         result = c, pol = "vs_summoner";
     else if ((c = _mode_reach_choke()) != CMD_NO_CMD)
@@ -6239,6 +6923,11 @@ static command_type _decide()
         result = c, pol = "buff";
     else if ((c = _policy_combat()) != CMD_NO_CMD)
         result = c, pol = "combat";
+    // hunt_unique pursues a kiting hostile unique (Jeremiah) that has left our LOS, so we
+    // finish it instead of exploring/descending away. Below combat (attack when visible),
+    // above explore/descend (don't leave a live unique). Yields when the unique is in view.
+    else if ((c = _mode_hunt_unique()) != CMD_NO_CMD)
+        result = c, pol = "hunt_unique";
     else if ((c = _policy_equip_gear()) != CMD_NO_CMD)
         result = c, pol = "equip_gear";
     else if ((c = _policy_shop()) != CMD_NO_CMD)
@@ -6247,10 +6936,18 @@ static command_type _decide()
         result = c, pol = "god";
     else if ((c = _policy_rest()) != CMD_NO_CMD)
         result = c, pol = "rest";
+    // read-id runs once the level is safe (no hostile) -- below rest (top off first),
+    // above explore -- so the escape kit is identified between fights, not mid-emergency.
+    else if ((c = _policy_read_id()) != CMD_NO_CMD)
+        result = c, pol = "read_id";
     else if ((c = _policy_buy_escape()) != CMD_NO_CMD)  // env-gated (AP_BUY_ESCAPE)
         result = c, pol = "buy_escape";
     else if ((c = _policy_seek_lair()) != CMD_NO_CMD)
         result = c, pol = "seek_lair";
+    // stair_first runs just above explore: chart each reachable downstair (clearing
+    // near-stair packs en route via the policies above) before the full-level sweep.
+    else if ((c = _policy_stair_first()) != CMD_NO_CMD)
+        result = c, pol = "stair_first";
     else if ((c = _policy_stair_sweep()) != CMD_NO_CMD)
         result = c, pol = "sweep";
     else if ((c = _policy_explore()) != CMD_NO_CMD)

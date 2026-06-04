@@ -88,18 +88,40 @@ target + descend stair instrumented; add more as needed).
 keystroke injection, no game-code hacks); never fight surrounded (keep a stair/corner to lure to);
 eliminate stucks.
 
-**Key tactics** (priority order): `survival` (cure poison / quaff heal / Trog's Hand / Berserk when
-≥2 adjacent / teleport) → `confused_hold` (never move while confused) → `retreat`/`stair_lure`
-(bail a pack up a cleared level, reroute via `s_avoid_down`) → `stairdance` (peel a pack 1-2 at a
-time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a corridor/corner) →
-`buff` (Berserk/Finesse/Heroism) → `combat` (summoner-first, then ranged, then kill-weakest) →
-`equip_gear` (unified benefit-projection act: armour+weapon+jewellery) → `shop`/`god`/`rest`
-(rest to full before exploring) → **`explore`** → `descend`.
+**Key tactics** (priority order): `survival` (cure poison / quaff heal **only with a hostile present** /
+Trog's Hand / Berserk / **active fear+fog when surrounded** / teleport) → `confused_hold` (never move
+while confused) → `retreat` → **`arrival`** (just descended onto a clear level → **shout once + bounded
+wait** to pull near-stair packs to the peelable arrival tile) → **`unique_reset`** (on meeting a hostile
+unique e.g. Jeremiah: walk to the up-stair, ascend WITHOUT it following → heal to full above → descend
+back and fight it fresh near the stair, isolated from any pack; one reset per unique) → `stair_lure` →
+`stairdance` (peel a pack 1-2 at a time up an up-stair) → **`break_los`** (vs a far ranged/caster: step
+behind a wall that breaks its LOS, then wait for it to approach into melee) → `vs_summoner`/`reach_choke`/
+`position` (funnel to a corridor/corner) → `buff` (Berserk/Finesse/Heroism; **Might/Haste CONSERVED —
+spent only on NASTY/high-threat/not-a-comfortable-win, with one Might reserved for a unique** so Jeremiah
+gets it; HP-gate drops to 40% vs a unique/smiter) → `combat` (summoner-first,
+ranged, then kill-weakest; **rams THROUGH harmless butterflies** to reach the summoner; **waits for a
+pure-melee foe to close so we strike first** when no ranged threat, but NOT vs a sleeping/fleeing/
+incapacitated foe) → **`hunt_unique`** (pursue a kiting hostile unique — e.g. Jeremiah — by its `mid`
+even out of LOS so it gets KILLED not abandoned; never leaves the level while it's alive; ~400-turn
+budget) → `equip_gear` (jewel swaps compare a pack ring's add-value vs a worn ring's **removal**-value —
+no A↔B ping-pong) → `shop`/`god`/`rest` → **`read_id`**
+(when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit) → **`stair_first`**
+(chart each reachable downstair before full-explore) → **`explore`** → `descend`.
+
+- **Harmless filter (`_ap_harmless`):** every hostile scan skips firewood **and butterflies**
+  (`MONS_BUTTERFLY`); `_combat_step` rams onto a harmless tile (a 1-HP kill) to reach the monster
+  behind a butterfly screen (Jeremiah). `break_los` ignores a unique/`BLINK_RANGE` foe (it kites and
+  won't enter cover — buff+combat+hunt own it). Mirrors qw `is_harmless`.
 
 - **Explore = the engine's own `CMD_EXPLORE` only** (greedy: visits + grabs item piles, routes
   natively). A level is marked **`cleared`** when autoexplore reports "Done exploring." (a zero-turn
   no-op). Descend is gated on `cleared`, so the bot fully explores before descending. (The old
-  custom frontier flood + stair-sweep are off; `AP_SWEEP` re-enables the sweep for A/B.)
+  custom frontier flood + stair-sweep are off; `AP_SWEEP` re-enables the sweep for A/B.) **Bulletproof
+  clear:** if only-UNREACHABLE places remain AND a cloud is on the level, explore WAITS (bounded ~20
+  turns, when not standing in the cloud) for the (transient) cloud to dissipate before accepting
+  cleared — a lingering poison/fire cloud no longer leaves a level "partially explored". The
+  read-to-ID routine **never blind-reads a cloud/menu scroll** (`SCR_POISON`/immolation/enchant/
+  identify/etc.), the root cause of the seed-1 D:1 self-poison-cloud partial-explore bug.
 - **Unified benefit projection (default ON):** ONE pipeline drives skills + all gear. Over a set of
   **domains** — `Skills`, the 6 armour slots (`Body`/`Offhand`(shield)/`Helmet`/`Gloves`/`Boots`/`Cloak`),
   `Weapon`, and the two jewellery slot-types (`Ring`/`Amulet`) — it runs
@@ -181,5 +203,14 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
   `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_RUNE_RUSH`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`.
+- **2026-06 fix toggles (all default-ON; set to DISABLE):** `AP_NO_WAIT_APPROACH` (combat wait-for-
+  melee-to-close), `AP_NO_LOS_BREAK` (break-LOS vs ranged/caster), `AP_NO_HEAL_GATE` (require a hostile
+  before quaffing heal/curing), `AP_NO_BUFF_GATE` (Might/Haste only on real threat), `AP_NO_ACTIVE_ESCAPE`
+  (read known fear/fog when surrounded), `AP_NO_READ_ID` (safe blind read-to-ID), `AP_NO_STAIR_FIRST`
+  (chart downstairs before full-explore), `AP_NO_SHOUT_ARRIVAL` (shout+wait on arrival), `AP_NO_HUNT`
+  (pursue a kiting hostile unique to the death), `AP_NO_UNIQUE_RESET` (stair-reset + heal + Might before
+  fighting a unique — the Jeremiah kill tactic). The butterfly/harmless filter, the ram-through, the
+  jewel removal-value comparison, the Might reserve, and the never-blind-read-a-cloud/menu-scroll guard
+  are always on (strictly correct).
 - **Diagnostics (→ telemetry):** `AP_SPIN_DIAG`, `AP_COMBAT_DIAG`, `AP_DESCEND_DIAG`, `AP_MAPDUMP`,
   `AP_ALTARDUMP`, `CRAWL_AP_NOMODEL` (verify the fight model is RNG-free), `CRAWL_AUTOPILOT_LOG`.
