@@ -4228,6 +4228,80 @@ static command_type _policy_descend()
 }
 
 // ----------------------------------------------------------------------------
+// Run-log — human-readable, per-turn, multi-system event log. One line per event:
+//   <num_turns> [<SYSTEM>] <text>
+// Systems: GAME (engine message stream), DAMAGE (measured), ENEMY (roster diff),
+// DECISION (policy+why+model), EQUIP (gear actions), SKILL (training flips), plus a
+// rich death dump (DEATH/INVENTORY/WORN/TABLES). Off unless CRAWL_AP_RUNLOG=<path>.
+// Read-only except this file write; must not perturb the per-seed trajectory.
+// ----------------------------------------------------------------------------
+
+static FILE *_runlog_file()
+{
+    static FILE *f = nullptr;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        if (const char *path = getenv("CRAWL_AP_RUNLOG"))
+            f = fopen(path, "a");
+    }
+    return f;
+}
+
+static void _runlog(const char *sys, const char *fmt, ...)
+{
+    FILE *f = _runlog_file();
+    if (!f)
+        return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    fprintf(f, "%d [%s] %s\n", you.num_turns, sys, buf);
+    static int since_flush = 0;
+    if (++since_flush >= 16) { since_flush = 0; fflush(f); }
+}
+
+// Short lowercase name for the message channel, for GAME lines.
+static const char *_msgch_name(msg_channel_type ch)
+{
+    switch (ch)
+    {
+    case MSGCH_PLAIN:        return "plain";
+    case MSGCH_PROMPT:       return "prompt";
+    case MSGCH_GOD:          return "god";
+    case MSGCH_DURATION:     return "duration";
+    case MSGCH_DANGER:       return "danger";
+    case MSGCH_WARN:         return "warn";
+    case MSGCH_RECOVERY:     return "recovery";
+    case MSGCH_SOUND:        return "sound";
+    case MSGCH_TALK:         return "talk";
+    case MSGCH_TALK_VISUAL:  return "talk_vis";
+    case MSGCH_INTRINSIC_GAIN: return "gain";
+    case MSGCH_MONSTER_SPELL: return "mon_spell";
+    case MSGCH_MONSTER_ENCHANT: return "mon_ench";
+    case MSGCH_MONSTER_DAMAGE: return "mon_dmg";
+    case MSGCH_MONSTER_TARGET: return "mon_target";
+    case MSGCH_FLOOR_ITEMS:  return "floor";
+    case MSGCH_EQUIPMENT:    return "equip";
+    case MSGCH_DGL_MESSAGE:  return "dgl";
+    case MSGCH_TUTORIAL:     return "tut";
+    case MSGCH_ORB:          return "orb";
+    case MSGCH_TIMED_PORTAL: return "portal";
+    case MSGCH_HELL_EFFECT:  return "hell";
+    case MSGCH_MONSTER_WARNING: return "mon_warn";
+    case MSGCH_FRIEND_SPELL: return "friend_spell";
+    case MSGCH_FRIEND_ENCHANT: return "friend_ench";
+    case MSGCH_FRIEND_ACTION: return "friend_act";
+    case MSGCH_BANISHMENT:   return "banish";
+    case MSGCH_DIAGNOSTICS:  return "diag";
+    default:                 return "msg";
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Telemetry — structured per-turn snapshots + an authoritative death record.
 //
 // Goal: understand *why* the autopilot dies, not just how deep it got. The
