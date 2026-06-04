@@ -981,11 +981,6 @@ static void _maybe_switch_skill()
 // triggers (new identified armour seen / branch change / cadence) and CACHED.
 // ===========================================================================
 
-// The slots we manage. Body + the aux pieces + the offhand (shield).
-static const equipment_slot AP_ARMOUR_SLOTS[] = {
-    SLOT_BODY_ARMOUR, SLOT_OFFHAND, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK,
-};
-
 struct arm_res { int rf = 0, rc = 0, re = 0, rp = 0; };
 static arm_res _arm_res(const item_def &it)
 {
@@ -1165,7 +1160,8 @@ static proj_stats _project_weapon_stats(const item_def &cand, const archetype_in
 // jewellery). A `proj_domain` is one table with one winner; `proj_cand` is one
 // option (a skill, or a known gear piece); `proj_winner` is what the act-policy
 // fetches/equips/trains. Skills inject +N skill-points (_project_skill); gear uses
-// the content-swap / analytic projection (_project_armour, weapon in Task 6).
+// the content-swap / analytic projection (armour/weapon); jewellery uses the
+// _jewellery_score heuristic (its stat effects are invisible to a content-swap).
 // =========================================================================
 enum proj_kind { PK_SKILL, PK_ARMOUR, PK_WEAPON, PK_JEWEL };
 
@@ -1386,7 +1382,7 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
     c.cur.ac = p.ac_cur; c.cur.ev = p.ev_cur; c.cur.sh = p.sh_cur; c.cur.dieR = p.dieR_cur;
     c.rnew = p.rnew;
     c.net_res = p.rnew.rf + p.rnew.rc + p.rnew.re + p.rnew.rp;
-    c.score = p.score;          // already via _proj_score (Task 4)
+    c.score = p.score;          // _project_armour already scored it via _proj_score
 }
 
 // Render ONE domain block: a slot/weapon header line, a column header, one row per
@@ -1524,8 +1520,8 @@ static int _gear_known_sig()
     return sig*1000 + n;
 }
 
-// Recompute every domain's cached table + winner. PK_WEAPON / PK_JEWEL are gated off this
-// task (Task 6 / Task 7 enable them); only PK_SKILL + PK_ARMOUR are live after Task 5.
+// Recompute every domain's cached table + winner. All domains (skills, the 6 armour slots,
+// weapon, ring, amulet) are live; each candidate is projected by its kind in _project_cand.
 static void _recompute_all_domains()
 {
     if (!you.on_current_level)
@@ -3147,12 +3143,30 @@ static command_type _policy_equip_gear()
     if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile())
         return CMD_NO_CMD;
 
-    const proj_winner *best = nullptr;
-    for (int di = 0; di < AP_NDOM; ++di)
-        if (s_dom_has_winner[di] && s_dom_winner[di].kind != PK_SKILL
-            && s_dom_winner[di].gain > 0
-            && (!best || s_dom_winner[di].gain > best->gain))
-            best = &s_dom_winner[di];
+    // Pick the highest-gain actionable winner. Survival gear (armour/weapon, scored in
+    // archetype-rounds) takes priority over jewellery (scored by a heuristic on a different,
+    // larger numeric scale), so a trinket never defers a real defensive/offensive upgrade:
+    // first pass over armour+weapon, then a second pass over jewellery only.
+    const bool no_jewel = getenv("AP_NO_JEWEL");
+    auto pick = [&](bool jewel_pass) -> const proj_winner *
+    {
+        const proj_winner *b = nullptr;
+        for (int di = 0; di < AP_NDOM; ++di)
+        {
+            const proj_winner &w = s_dom_winner[di];
+            if (!s_dom_has_winner[di] || w.kind == PK_SKILL || w.gain <= 0)
+                continue;
+            if ((w.kind == PK_JEWEL) != jewel_pass)
+                continue;
+            if (jewel_pass && no_jewel)
+                continue;
+            if (!b || w.gain > b->gain)
+                b = &w;
+        }
+        return b;
+    };
+    const proj_winner *best = pick(false);             // armour/weapon first
+    if (!best) best = pick(true);                       // then jewellery
 
     if (best)
     {
@@ -3161,33 +3175,37 @@ static command_type _policy_equip_gear()
                             : you.equipment.get_first_slot_item(best->slot);
         if (!(cur && _same_piece(*cur, best->it)))     // not already wearing/wielding it
         {
-            bool ok = true;
-            // Make room (atomic with the equip below).
-            if (best->kind == PK_WEAPON && you.hands_reqd(best->it) == HANDS_TWO
-                && you.shield())
-            {
-                unequip_item(*you.shield(), false, false);
-            }
-            else if (best->kind == PK_JEWEL && !_jewel_slot_free(best->slot))
-            {
-                item_def *weak = _weakest_worn_jewel(best->slot);
-                if (weak && _jewellery_score(best->it) > _jewellery_score(*weak))
-                    unequip_item(*weak, false, false);
-                else
-                    ok = false;                        // full slot, not worth a swap
-            }
+            // Resolve the winner in the pack -- true-moving it in if not held -- BEFORE
+            // shedding any blocker, so a stale/failed materialize can never leave us with a
+            // bare slot (shield off / ring out) and nothing equipped.
+            int idx = -1;
+            for (int i = 0; i < ENDOFPACK; ++i)
+                if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], best->it)
+                    && can_equip_item(you.inv[i]))
+                { idx = i; break; }
+            const bool materialized = (idx < 0);
+            if (idx < 0)
+                idx = _ap_take_item(best->it, best->where);   // HACK: true-move into pack
 
-            if (ok)
+            if (idx >= 0)
             {
-                int idx = -1;
-                for (int i = 0; i < ENDOFPACK; ++i)
-                    if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], best->it)
-                        && can_equip_item(you.inv[i]))
-                    { idx = i; break; }
-                const bool materialized = (idx < 0);
-                if (idx < 0)
-                    idx = _ap_take_item(best->it, best->where);   // HACK: true-move into pack
-                if (idx >= 0 && try_equip_item(you.inv[idx]))
+                // Now that we hold the winner, make room (atomic with the equip below): a
+                // two-hander frees the offhand; a full jewel slot sheds its weakest worn.
+                bool room = true;
+                if (best->kind == PK_WEAPON && you.hands_reqd(best->it) == HANDS_TWO
+                    && you.shield())
+                {
+                    unequip_item(*you.shield(), false, false);
+                }
+                else if (best->kind == PK_JEWEL && !_jewel_slot_free(best->slot))
+                {
+                    item_def *weak = _weakest_worn_jewel(best->slot);
+                    if (weak && _jewellery_score(best->it) > _jewellery_score(*weak))
+                        unequip_item(*weak, false, false);
+                    else
+                        room = false;                  // full slot, not worth a swap
+                }
+                if (room && try_equip_item(you.inv[idx]))
                 {
                     _ap_why(make_stringf("equip projected-best %s (+%.2f; %s)",
                                 best->kind == PK_WEAPON ? "weapon"
