@@ -10,174 +10,202 @@ reuses `autopilot_dump_state()` / `latest.txt`.
 Two linked pieces:
 
 1. **Skill-benefit projection inspector (always-on, read-only).** For the *current* character,
-   show exactly what concrete stat benefit a fixed XP investment `N` would buy in each allowed
-   skill — so a human can read the real numbers and choose weights. Surfaced as a section in the
-   existing debug dump (`latest.txt`).
-2. **Auto-switcher (ON by default; `AP_NO_AUTO_SKILLS` disables).** Put 100 % of training into ONE skill at a time; every
-   `AP_SKILL_RECONSIDER_TURNS` (default 200) game turns, re-project all allowed skills, score
-   each via tunable weights, and switch training to the highest-scoring skill.
+   show exactly what a fixed XP investment `N` would buy in each allowed skill — both the raw stat
+   change (DPR/acc/HP/AC/EV/SH) and a **survivability translation** (rounds to kill / rounds to die
+   vs a depth-appropriate enemy). Surfaced as a section in the existing debug dump (`latest.txt`)
+   so a human can read real numbers and pick weights.
+2. **Auto-switcher (ON by default; `AP_NO_AUTO_SKILLS` disables).** Put 100 % of training into ONE
+   skill at a time; every `AP_SKILL_RECONSIDER_TURNS` (default 200) game turns, re-project all
+   allowed skills, score each, and switch training to the highest-scoring skill.
 
-The projection math is shared by both: one core computes the per-skill stat deltas; the inspector
-formats them, the switcher scores them.
+The projection math is shared: one core computes each skill's projected stats + survivability;
+the inspector formats them, the switcher scores them.
 
 ## Background / constraints (verified against the live code)
 
-- **Projection is a temporary skill override.** `player::skill(sk, scale, real, temp)`
-  (player.cc) derives the level from `you.skill_points[sk]` (re-deriving via
-  `calc_skill_level_change`). So "what if +N skill-points into `sk`" = temporarily set
-  `you.skill_points[sk] += N` **and** `you.skills[sk]` to the projected integer level, recompute
-  the derived stat through the *real* game function, then restore both. No formula duplication.
-- **Derived-stat getters are non-mutating** → safe to call under the override:
-  `armour_class() const`, `evasion()`, `player_displayed_shield_class()` (calls
-  `player_shield_class(random=false)` → deterministic), `get_real_hp(trans, drained)` (returns a
-  value, does not write `you.hp_max`; use `get_real_hp(true, false)`).
-- **Offense math is already monster-free and deterministic** in autopilot.cc:
-  `_our_swing_damage()` (403) and `_our_swings_per_round()` (418) read `you.skill(weapon_sk)` and
-  `you.skill(SK_FIGHTING)`; raw DPR = swing × spr. The accuracy term is the monster-free `to_land`
-  part of `_our_hit_chance()` (434): `15 + dex/2 + skill(FIGHTING) + skill(weapon) + plus + PWPN_HIT`.
-  No yardstick monster is needed for a benefit *display*.
+- **Use the REAL engine math, directly.** The engine exposes deterministic (RNG-free) variants of
+  every quantity we need, so we do **not** reimplement formulas (earlier autopilot helpers like
+  `_our_swing_damage` were hand-rolled only for the every-turn combat model's RNG-purity; the
+  projection has no such constraint and should call the engine):
+  - **Player damage:** `damage_rating(you.weapon(), &r)` (describe.cc:1432) — the engine's exact
+    expected damage, built from `stat_modify_damage()`, `apply_weapon_skill(…, random=false)`,
+    `apply_fighting_skill(…, random=false)` (fight.cc:1695–1718), plus slaying/ench. Reads
+    `you.skill(...)` internally → responds to the skill override.
+  - **Attack speed:** `you.melee_attack_delay().expected()` (player-act.cc:247; `random_var::expected()`
+    is a pure weighted mean, random-var.cc) — includes the min-delay skill cap, brand, **and the
+    shield delay-penalty** (so Shields' speed effect is captured for free).
+  - **Defences:** `armour_class() const`, `evasion()`, `player_displayed_shield_class()`
+    (`player_shield_class(random=false)`), `get_real_hp(true, false)` — all non-mutating.
+  - **Accuracy pool (`acc`):** the player branch of `attack::calc_pre_roll_to_hit` —
+    `15 + dex/2 + skill(FIGHTING) + skill(weapon) + weapon.plus + PWPN_HIT + slaying`. It lives
+    inside the `attack` class (needs a target to call), so we use the autopilot's existing inline
+    copy of that exact expression (a verified byte-for-byte copy, not an invention).
+- **Projection = temporary skill override.** `player::skill(sk, …)` (player.cc) derives the level
+  from `you.skill_points[sk]`. So "+N skill-points into `sk`" = temporarily set
+  `you.skill_points[sk] += N` **and** `you.skills[sk]` to the projected integer level, call the real
+  getter, restore both. No formula duplication.
+- **`die_rounds` is an autopilot metric, not engine.** `die_rounds = you.hp / incoming_DPR`
+  (autopilot.cc:643); `clear_rounds = target_HP / our_DPR` (642). `incoming_DPR` is the autopilot's
+  `_total_incoming_dpr` (`_incoming_melee_dpr` + `_incoming_magic_dpr`, 489/536). We reuse the
+  melee path against the curated archetype's **class data**.
 - **N (constant).** `skill_exp_needed(lev, sk, sp) = _get_skill_cost_for(lev) × species_apt_factor(sk, sp)`
   (skills.cc:2545). N = the level-1→2 skill-point cost, computed once from a fixed reference
-  (`skill_exp_needed(2, SK_FIGHTING, you.species) − skill_exp_needed(1, …)`), and added uniformly
-  to each candidate. A fixed point-chunk means already-high skills show a smaller level gain for
-  the same investment — diminishing returns fall out naturally. Tunable via `AP_SKILL_PROJECT_XP`
-  (overrides the computed N).
-- **Training switch API.** `you.auto_training = false`; set every `you.train[sk] =
-  TRAINING_DISABLED` except the chosen skill = `TRAINING_ENABLED`; `reset_training()`. With a
-  single enabled skill it receives 100 % of XP. No RNG consumed.
+  (`skill_exp_needed(2, SK_FIGHTING, you.species) − skill_exp_needed(1, …)`), added uniformly. A
+  fixed point-chunk means already-high skills show a smaller level gain — diminishing returns fall
+  out naturally. Override via `AP_SKILL_PROJECT_XP`.
+- **Training switch API.** `you.auto_training = false`; every `you.train[sk] = TRAINING_DISABLED`
+  except the chosen skill = `TRAINING_ENABLED`; `reset_training()`. One enabled skill ⇒ 100 % of
+  XP. No RNG consumed.
 - **Suite-determinism note (USER DECISION: switcher ON by default).** Changing `you.train[]`
-  re-forks the deterministic per-seed trajectory. The auto-switcher is **ON by default** — it is
-  intended live behaviour, not a debug toggle — so `run_tests.py` will NOT reproduce the old
-  9/12; the trajectories re-fork (some cases may flip either way). This is accepted: the goal is a
-  better *live* bot, and the frozen checkpoints were collected under an older binary anyway. We
-  record the post-change pass-rate as the **new baseline**, not a regression.
-  - **`AP_NO_AUTO_SKILLS`** disables the switcher (engine default auto-training) for a clean A/B
-    against the with-switcher path.
-  - The **inspector** is read-only and runs only inside `autopilot_dump_state()` (debug key-press,
-    hand-play only) — it never affects any run, default or test.
+  re-forks the deterministic per-seed trajectory. The switcher is **ON by default** (intended live
+  behaviour), so `run_tests.py` will NOT reproduce the old 9/12 — trajectories re-fork. Accepted:
+  the goal is a better *live* bot. Record the post-change pass-rate as the **new baseline**.
+  `AP_NO_AUTO_SKILLS` disables it (engine default auto-training) for a clean A/B. The **inspector**
+  is read-only and only runs inside `autopilot_dump_state()` (debug key-press, hand-play) — it
+  never affects any run.
 
 ## Out of scope
 
-- The switcher becomes the default training controller, superseding the engine's auto-training
-  and the old opt-in `AP_SKILLS` static focus (which is left in place but takes effect only when
-  the switcher is disabled via `AP_NO_AUTO_SKILLS`).
-- No new weapon/armour/jewellery *equip* logic (that's `_policy_gear`, untouched).
-- No magic/utility skills — the allowed set is melee-survival skills only (below).
-- The weights ship as **placeholders**; tuning them to good values is the human's job after
-  reading the inspector, and is explicitly a follow-up, not part of this spec's success criteria.
+- The switcher supersedes the engine's auto-training and the old opt-in `AP_SKILLS` static focus
+  (left in place, takes effect only under `AP_NO_AUTO_SKILLS`).
+- No new weapon/armour/jewellery *equip* logic (`_policy_gear`, untouched).
+- No magic/utility skills — the allowed set is the melee-survival skills below.
+- Weights ship as **placeholders**; final tuning is the human's job after reading the inspector.
 
 ## Allowed skill set
 
 Computed each reconsider (and each dump):
 
-- `SK_FIGHTING` — always.
-- `SK_DODGING` — always.
-- `SK_ARMOUR` — always.
-- **weapon skill** = `item_attack_skill(*you.weapon())` if a weapon is wielded, else
-  `SK_UNARMED_COMBAT`.
+- `SK_FIGHTING`, `SK_DODGING`, `SK_ARMOUR` — always.
+- **weapon skill** = `item_attack_skill(*you.weapon())`, else `SK_UNARMED_COMBAT`.
 - `SK_SHIELDS` — only if a shield is equipped (`you.shield() != nullptr`).
+- `is_useless_skill` skills dropped.
 
-Skills that are useless for the species (`is_useless_skill`) are dropped.
+## Curated archetype yardstick
+
+A small hand-curated table maps the current depth to ONE representative **non-unique melee**
+monster (the user's choice — melee-only, used even mid-fight, deterministic):
+
+```
+absdepth band → monster_type   (illustrative; tuned in code)
+D:1–3   → MONS_ORC
+D:4–6   → MONS_ORC_WARRIOR
+D:7–9   → MONS_OGRE
+D:10–12 → MONS_TWO_HEADED_OGRE
+Lair    → MONS_BLACK_BEAR
+… (fallback: nearest band)
+```
+
+Why melee-only is principled, not a shortcut: AC/EV/SH are physical mitigation; the dangerous
+caster output (smite/pain/poison) is the AC/EV-**ignoring** "unavoidable" bucket
+(`_incoming_magic_dpr.unavoidable`), so defensive skills' payoff there is ≈0 regardless of training.
+A melee yardstick measures exactly the dimension these skills operate in.
+
+The archetype's stats come from **class data** (no live monster, no RNG): `get_monster_data(mt)`
+→ `attack[]` (per-attack damage) + `AC` + `ev` + `speed`; HD via `mons_class_hit_dice(mt)`; its
+average HP from the class hit-dice. A `_archetype_incoming_dpr()` adapts `_incoming_melee_dpr`'s
+math to these class fields (to-hit via `mon_to_hit_base(HD, fighter)` vs our EV, damage via
+`_post_ac` vs our AC, × `speed/10`).
 
 ## Component 1 — projection core
 
 ```
 struct skill_benefit {
     skill_type sk;
-    double cur_level, proj_level;   // you.skill(sk,10,true)/10 before/after
-    double dpr_cur,  dpr_proj;      // raw pre-AC DPR
-    int    acc_cur,  acc_proj;      // to_land accuracy points
-    int    hp_cur,   hp_proj;       // get_real_hp(true,false)
-    int    ac_cur,   ac_proj;
-    int    ev_cur,   ev_proj;
-    int    sh_cur,   sh_proj;
+    double cur_level, proj_level;        // you.skill(sk,10,true)/10
+    // raw stats (engine getters), baseline → projected:
+    double dpr_cur, dpr_proj;            // damage_rating × 10/attack_delay().expected()
+    int    acc_cur, acc_proj;            // to-hit pool
+    int    hp_cur,  hp_proj;             // get_real_hp(true,false)
+    int    ac_cur,  ac_proj, ev_cur, ev_proj, sh_cur, sh_proj;
+    // survivability vs the curated archetype, baseline → projected:
+    double die_cur, die_proj;            // your_HP / archetype_incoming_DPR
+    double clr_cur, clr_proj;            // archetype_HP / your_DPR(post archetype AC)
 };
-// Project +N skill-points into ONE skill; recompute the full stat vector; restore.
 static skill_benefit _project_skill(skill_type sk, unsigned int N);
-// All allowed skills.
 static vector<skill_benefit> _project_all_skills();
 ```
 
-`_project_skill` saves `you.skill_points[sk]` and `you.skills[sk]`, sets the projected values,
-recomputes the six stats from the real getters + the autopilot DPR helpers, restores, and returns
-both the baseline and projected numbers (every stat — a skill only moves some, the table shows the
-ones that changed). Baseline stats are read once with no override.
+`_project_skill` saves `you.skill_points[sk]` + `you.skills[sk]`, sets the projected values,
+recomputes the raw stats (real engine getters) and the two survivability numbers (vs the archetype),
+restores both, and returns baseline + projected. Baselines are read once with no override.
 
 ## Component 2 — inspector (dump section)
 
-Append to `autopilot_dump_state()` (latest.txt + a compact JSONL field). Always shown; uses the
-default/placeholder weights to also display the score and mark the would-be winner, so the human
-sees the decision even when the switcher is disabled (`AP_NO_AUTO_SKILLS`). **Two distinct markers:**
+Appended to `autopilot_dump_state()` (latest.txt + a compact JSONL field). Always shown; computes
+the score with the active weights and marks two things:
 
-- **`NOW`** — the skill currently receiving training (the single 100 %-focused skill under manual
-  training; if `you.auto_training` is still on, the skill with the highest `you.train[]` weight).
-  This makes the live focus visible at a glance.
-- **`*` … `<- would train`** — the highest-scoring skill the auto-switcher would pick on the next
-  reconsider (with the active weights). When the switcher is enabled and settled, `NOW` and `*`
-  coincide; a divergence means a switch is pending at the next 200-turn boundary.
+- **`NOW`** — the skill currently trained (the single 100 %-focus skill; if `you.auto_training` is
+  on, the highest-`you.train[]` skill). Makes the live focus visible.
+- **`*` … `<- would train`** — the highest-scoring skill the switcher would pick next reconsider.
+  `NOW`≠`*` ⇒ a switch is pending at the next boundary.
 
 ```
--- SKILL BENEFIT PROJECTION (+<N> skp ≈ L1→L2; weights dpr/hp/ac/ev/sh/acc = ...) --
-                         (training: 100% one skill at a time; NOW = current focus)
-skill         lvl→proj    DPR          HP       AC     EV     SH    acc      score
-Axes  NOW     8.3→9.1     12.4→13.8    -        -      -      -     61→63    18.2
-Fighting  *   6.0→7.2     12.4→12.9    61→66    -      -      -     61→64    19.4   <- would train
-Armour        4.1→5.4     -            -        18→20  -      -     -         6.0
-Dodging       3.2→4.6     -            -        -      11→13  -     -         6.0
-Shields       2.0→3.5     -            -        -      -      5→7   -         4.0   (shield equipped)
+-- SKILL BENEFIT PROJECTION (+<N> skp ≈ L1→L2; archetype D:5 orc warrior; w_kill/w_survive = 1/1) --
+                            (training: 100% ONE skill at a time; NOW = current focus)
+skill         lvl→proj   DPR        acc    HP     AC    EV    SH   | dieR        clrR        score
+Axes  NOW     8.3→9.1    12.4→13.8  61→63  -      -     -     -    | 6.7→6.7     2.3→2.1     0.20
+Fighting      6.0→7.2    12.4→12.9  61→64  61→66  -     -     -    | 6.7→7.3     2.3→2.2     0.70
+Armour    *   4.1→5.4    -          -      -      18→20 -     -    | 6.7→7.5     -           0.80   <- would train
+Dodging       3.2→4.6    -          -      -      -     11→13 -    | 6.7→7.2     -           0.50
+Shields       2.0→3.5    -          -      -      -     -     5→7  | 6.7→7.1     -           0.40
 ```
 
-`-` where the stat is unchanged from baseline. The header echoes N and the active weights so the
-human can correlate numbers → weights. (In the example, `NOW`≠`*` → the switcher would move focus
-from Axes to Fighting at the next reconsider.)
+`-` = unchanged from baseline. `dieR` (rounds you survive the archetype) and `clrR` (rounds to kill
+it) are the comparable currency. Header echoes N, the chosen archetype, and the active weights.
 
-## Component 3 — auto-switcher (ON by default; disable with `AP_NO_AUTO_SKILLS`)
+## Component 3 — auto-switcher (ON by default; `AP_NO_AUTO_SKILLS` disables)
 
-Runs once per game turn near the top of `_decide()` (beside the existing skill block), but only
-*reconsiders* when due:
+Runs once per game turn near the top of `_decide()`, reconsidering only when due:
 
-- Reconsider when `you.num_turns - last_reconsider >= AP_SKILL_RECONSIDER_TURNS` (default 200),
-  OR the allowed set changed (weapon/shield swap), OR on the first decision after load.
+- Reconsider when `you.num_turns − last_reconsider ≥ AP_SKILL_RECONSIDER_TURNS` (default 200),
+  OR the allowed set changed (weapon/shield swap), OR first decision after load.
 - On reconsider: `_project_all_skills()` → score each → pick max → if different from the current
-  trained skill, switch training (`auto_training=false`, disable all, enable the winner,
-  `reset_training()`). Record `last_reconsider = you.num_turns`.
-- **Score** = `w_dpr·ΔDPR + w_acc·Δacc + w_hp·ΔHP + w_ac·ΔAC + w_ev·ΔEV + w_sh·ΔSH`
-  where each Δ = proj − cur. Weights from env, placeholder defaults (clearly marked untuned):
-  `AP_SKW_DPR=10`, `AP_SKW_HP=1`, `AP_SKW_AC=3`, `AP_SKW_EV=3`, `AP_SKW_SH=2`, `AP_SKW_ACC=1`.
-- No persistence needed: training state lives in the save; on reload the first decision
-  reconsiders and re-asserts the choice deterministically from current skills.
+  trained skill, switch training and set `last_reconsider`.
+- **Score (two comparable knobs — the survivability work collapses the six raw-stat weights into
+  this):**
+  ```
+  score = AP_SKW_SURVIVE · Δdie_rounds  +  AP_SKW_KILL · (−Δclear_rounds)
+  ```
+  where Δ = projected − baseline vs the curated archetype. Defaults `AP_SKW_SURVIVE=1.0`,
+  `AP_SKW_KILL=1.0` (placeholders). AC/EV/SH/HP are auto-weighted by their *real* survival
+  contribution (they all feed Δdie_rounds); weapon skill feeds Δclear_rounds; Fighting feeds both.
+- No persistence: training lives in the save; first decision after load reconsiders and
+  re-asserts deterministically.
 
 ## Error handling / safety
 
-- Projection always restores `you.skill_points[sk]` and `you.skills[sk]` (RAII-style save/restore;
-  restore even on an early return). Guard with `you.on_current_level`; no-op pre-game.
-- `is_useless_skill` skills skipped (avoids `you.skill()` returning 0 / div-by-zero in ratios).
-- All getters used are const / non-mutating; `player_shield_class` called with `random=false`;
-  the autopilot DPR helpers are already documented RNG-free. ⇒ the inspector cannot perturb state
-  or RNG.
-- Auto-switcher writes only `you.train[]` + `you.auto_training` and calls `reset_training()` (no
-  RNG); behavioural fork is intended (default-on; `AP_NO_AUTO_SKILLS` reverts to engine training).
+- Projection always restores `you.skill_points[sk]` + `you.skills[sk]` (save/restore, even on early
+  return). Guard `you.on_current_level`; no-op pre-game; skip `is_useless_skill`.
+- All raw-stat getters are const/non-mutating; `player_shield_class` uses `random=false`;
+  `attack_delay().expected()` and `damage_rating` are RNG-free ⇒ the inspector cannot perturb state
+  or RNG. The archetype model reads class data only (no live monster, no `mons_attack_spec` roll).
+- Switcher writes only `you.train[]` + `you.auto_training` + `reset_training()` (no RNG); the
+  behavioural fork is intended (default-on; `AP_NO_AUTO_SKILLS` reverts to engine training).
+- Divide-by-zero guards: `die_rounds`/`clear_rounds` clamp at a large finite value when the
+  denominator (incoming or our DPR) is ~0.
 
 ## Testing
 
-- **Inspector:** hand-play (tmux/manual), press Ctrl-V/Ctrl-D, confirm the new section renders for
-  all allowed skills with sane numbers; verify the projection restores (skills unchanged after the
-  dump — print `you.skill_points` before/after in a one-off check).
-- **New baseline (switcher ON by default):** run `run_tests.py` with the switcher on; record the
-  resulting pass-rate as the new baseline (NOT compared against the old 9/12 — the switcher
-  intentionally re-forks trajectories). Also run with `AP_NO_AUTO_SKILLS` for an A/B reference and
-  report both numbers so the behavioural effect is measured, not assumed.
-- **Switcher behaviour:** confirm training concentrates on a single skill at 100 %, switches at the
-  `AP_SKILL_RECONSIDER_TURNS` boundary, and the dump's `NOW` marker matches the actual
-  `you.train[]` focus while `*` matches the highest score.
-- **Inspector isolation:** the dump path isn't hit headless, so the inspector cannot affect any
-  run; verify by construction (it's only called from the debug keys).
+- **Inspector:** hand-play (tmux/manual), Ctrl-V/Ctrl-D; confirm the section renders for all allowed
+  skills with sane raw + rounds numbers; verify `you.skill_points`/`you.skills` are byte-identical
+  before vs after a dump (projection fully restores).
+- **Engine-parity spot-check:** the projected baseline DPR/AC/EV/SH/HP/acc equal what the in-game
+  character screen / weapon description shows for the current character (they use the same engine
+  calls).
+- **New baseline (switcher ON):** run `run_tests.py`; record the pass-rate as the new baseline (not
+  vs the old 9/12). Also run `AP_NO_AUTO_SKILLS` and report both numbers (effect measured, not
+  assumed).
+- **Switcher behaviour:** training concentrates on one skill at 100 %, switches at the
+  `AP_SKILL_RECONSIDER_TURNS` boundary, and the dump's `NOW` matches actual `you.train[]` focus
+  while `*` matches the top score.
 
 ## File touch list
 
-- `crawl-ref/source/autopilot.cc` — `_project_skill` / `_project_all_skills`; weight + N helpers;
-  the dump section in `autopilot_dump_state()`; the default-on reconsider/switch block in
-  `_decide()` (disabled by `AP_NO_AUTO_SKILLS`).
-- `CLAUDE.md` — document the projection dump section, the default-on switcher (`AP_NO_AUTO_SKILLS`), and the
-  `AP_SKW_*` / `AP_SKILL_RECONSIDER_TURNS` / `AP_SKILL_PROJECT_XP` knobs.
+- `crawl-ref/source/autopilot.cc` — curated archetype table + `_archetype_incoming_dpr`;
+  `_project_skill` / `_project_all_skills` (real engine getters); N + weight helpers; the dump
+  section in `autopilot_dump_state()`; the default-on reconsider/switch block in `_decide()`.
+- `CLAUDE.md` — document the projection dump section, the default-on switcher, and the knobs
+  (`AP_NO_AUTO_SKILLS`, `AP_SKW_SURVIVE`, `AP_SKW_KILL`, `AP_SKILL_RECONSIDER_TURNS`,
+  `AP_SKILL_PROJECT_XP`).
 - No new keybinding (reuses the existing dump).
