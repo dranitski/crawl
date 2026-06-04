@@ -883,10 +883,15 @@ static double _skw(const char *knob, double def)
 
 // Comparable score: value of surviving longer + value of killing faster, both in
 // rounds vs the archetype. AC/EV/SH/HP auto-weight via die_rounds; weapon via kill.
+// Default w_kill=20 >> w_survive=1: a fixed point-chunk moves killR (~0.1-0.3 rounds)
+// far less than dieR (~1-4 rounds), so killR must be weighted up to let offense
+// compete -- a MiFi should value ending fights faster. NOTE: this ratio is calibrated
+// to current magnitudes, not depth-stable (relative %-deltas would be). Tune via
+// AP_SKW_KILL / AP_SKW_SURVIVE.
 static double _skill_score(const skill_benefit &b)
 {
     return _skw("AP_SKW_SURVIVE", 1.0) * (b.die_proj - b.die_cur)
-         + _skw("AP_SKW_KILL",    1.0) * (b.kill_cur - b.kill_proj);
+         + _skw("AP_SKW_KILL",   20.0) * (b.kill_cur - b.kill_proj);
 }
 
 // The skill currently receiving the most training (the 100% focus, or the top
