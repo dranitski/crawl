@@ -4828,6 +4828,59 @@ static void _runlog_tick(command_type chosen, const char *policy)
     _runlog("DECISION", "%s", line.c_str());
 }
 
+// Shared run-log end-state dump: every carried item by true identity (equipped marked),
+// the equipped set (WORN), and the full force-recomputed benefit-projection tables. Called
+// on real death AND on a watchdog/terminate exit (a wedge is an end-of-run too), so the
+// equip/drop/skill audit always has the final inventory + what the bot SHOULD have worn.
+static void _runlog_endstate()
+{
+    if (!_runlog_file())
+        return;
+
+    string worn;
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        const item_def &it = you.inv[i];
+        if (!it.defined())
+            continue;
+        const bool eq = item_is_equipped(it);
+        _runlog("INVENTORY", "%s%s", it.name(DESC_INVENTORY, false, true).c_str(),
+                eq ? "  [equipped]" : "");
+        if (eq)
+            worn += make_stringf("%s%s", worn.empty() ? "" : " | ",
+                                 it.name(DESC_PLAIN, false, true).c_str());
+    }
+    _runlog("WORN", "%s", worn.empty() ? "(nothing equipped)" : worn.c_str());
+
+    autopilot_recompute_projections(true);
+    const archetype_info a = _archetype();
+    int kid = 0, kun = 0; vector<known_item> kn; _all_known_items(kn);
+    for (const known_item &k : kn)
+        if (k.it.base_type == OBJ_ARMOUR || k.it.base_type == OBJ_WEAPONS
+            || k.it.base_type == OBJ_JEWELLERY)
+            (k.it.is_identified() ? kid : kun)++;
+    _runlog("TABLES", "yardstick %s [HP%d AC%d EV%d]  w_surv/kill/res=%.2g/%.2g/%.2g  "
+            "[known %d id + %d unid]", mons_type_name(a.mt, DESC_PLAIN).c_str(),
+            a.hp, a.ac, a.ev,
+            _w("AP_W_SURVIVE", "AP_SKW_SURVIVE", 1.0),
+            _w("AP_W_KILL", "AP_SKW_KILL", 20.0),
+            _w("AP_W_RESIST", "AP_ARM_RESIST", 0.5), kid, kun);
+    for (int di = 0; di < AP_NDOM; ++di)
+    {
+        const string &t = s_dom_table[di];
+        size_t pos = 0;
+        while (pos < t.size())
+        {
+            size_t nl = t.find('\n', pos);
+            if (nl == string::npos) nl = t.size();
+            if (nl > pos)
+                _runlog("TABLES", "%s", t.substr(pos, nl - pos).c_str());
+            pos = nl + 1;
+        }
+    }
+    if (FILE *rf = _runlog_file()) fflush(rf);
+}
+
 void autopilot_record_death(const scorefile_entry &se)
 {
     FILE *f = _telem_file();
@@ -4865,7 +4918,7 @@ void autopilot_record_death(const scorefile_entry &se)
     fflush(f);
     }
 
-    // Rich human-readable death dump for the equip/drop/skill audit (CRAWL_AP_RUNLOG).
+    // Rich human-readable end-state dump for the equip/drop/skill audit (CRAWL_AP_RUNLOG).
     if (_runlog_file())
     {
         _runlog("DEATH", "%s | turn %d %s XL%d HP%d/%d AC%d EV%d SH%d str%d int%d dex%d",
@@ -4873,53 +4926,7 @@ void autopilot_record_death(const scorefile_entry &se)
                 you.experience_level, you.hp, you.hp_max,
                 you.armour_class(), you.evasion(), player_shield_class(1, false),
                 you.strength(), you.intel(), you.dex());
-
-        // Every carried item by true identity; equipped marked.
-        string worn;
-        for (int i = 0; i < ENDOFPACK; ++i)
-        {
-            const item_def &it = you.inv[i];
-            if (!it.defined())
-                continue;
-            const bool eq = item_is_equipped(it);
-            _runlog("INVENTORY", "%s%s", it.name(DESC_INVENTORY, false, true).c_str(),
-                    eq ? "  [equipped]" : "");
-            if (eq)
-                worn += make_stringf("%s%s", worn.empty() ? "" : " | ",
-                                     it.name(DESC_PLAIN, false, true).c_str());
-        }
-        _runlog("WORN", "%s", worn.empty() ? "(nothing equipped)" : worn.c_str());
-
-        // Full benefit-projection tables, force-recomputed at the death state, so each
-        // domain's winner row reflects what the bot SHOULD have worn/wielded/trained.
-        autopilot_recompute_projections(true);
-        const archetype_info a = _archetype();
-        int kid = 0, kun = 0; vector<known_item> kn; _all_known_items(kn);
-        for (const known_item &k : kn)
-            if (k.it.base_type == OBJ_ARMOUR || k.it.base_type == OBJ_WEAPONS
-                || k.it.base_type == OBJ_JEWELLERY)
-                (k.it.is_identified() ? kid : kun)++;
-        _runlog("TABLES", "yardstick %s [HP%d AC%d EV%d]  w_surv/kill/res=%.2g/%.2g/%.2g  "
-                "[known %d id + %d unid]", mons_type_name(a.mt, DESC_PLAIN).c_str(),
-                a.hp, a.ac, a.ev,
-                _w("AP_W_SURVIVE", "AP_SKW_SURVIVE", 1.0),
-                _w("AP_W_KILL", "AP_SKW_KILL", 20.0),
-                _w("AP_W_RESIST", "AP_ARM_RESIST", 0.5), kid, kun);
-        // Emit each domain table line-by-line so it reads cleanly under the TABLES tag.
-        for (int di = 0; di < AP_NDOM; ++di)
-        {
-            const string &t = s_dom_table[di];
-            size_t pos = 0;
-            while (pos < t.size())
-            {
-                size_t nl = t.find('\n', pos);
-                if (nl == string::npos) nl = t.size();
-                if (nl > pos)
-                    _runlog("TABLES", "%s", t.substr(pos, nl - pos).c_str());
-                pos = nl + 1;
-            }
-        }
-        if (FILE *rf = _runlog_file()) fflush(rf);
+        _runlog_endstate();
     }
 }
 
@@ -5186,6 +5193,17 @@ static void _autopilot_terminate(const char *why)
                 bfs_reach, bfs_down, bfs_up,
                 legal_reach, legal_down, legal_up);
         fflush(f);
+    }
+    // Run-log end-state dump on a watchdog/terminate exit too (a wedge is an end-of-run):
+    // captures the final inventory + WORN + projection tables for the equip/drop audit,
+    // independent of the JSONL telemetry sink.
+    if (_runlog_file())
+    {
+        _runlog("TERMINATE", "%s | turn %d %s XL%d HP%d/%d AC%d EV%d SH%d",
+                why, you.num_turns, level_id::current().describe().c_str(),
+                you.experience_level, you.hp, you.hp_max,
+                you.armour_class(), you.evasion(), player_shield_class(1, false));
+        _runlog_endstate();
     }
     if (in_headless_mode())
         game_ended(game_exit::leave, make_stringf("autopilot stuck: %s", why));

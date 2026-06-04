@@ -151,8 +151,8 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   (no rendering), `CRAWL_AUTOPILOT_TELEMETRY=<path>` (JSONL telemetry; keep ON consistently — not
   RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog),
   `CRAWL_AP_RUNLOG=<path>` (human-readable per-turn event log: `<turn> [SYSTEM] text`;
-  systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL + a death dump of
-  DEATH/INVENTORY/WORN/TABLES; off when unset).
+  systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL + an end-state dump (INVENTORY/WORN/TABLES)
+  on death AND on watchdog/terminate, prefixed DEATH/TERMINATE; off when unset).
 - **Benefit projection (shared):** `AP_W_SURVIVE` / `AP_W_KILL` / `AP_W_RESIST` (unified score weights,
   default 1 / 20 / 0.5; old `AP_SKW_SURVIVE`/`AP_SKW_KILL`/`AP_ARM_RESIST` honoured as aliases),
   `AP_ARM_RECONSIDER_TURNS` (200; recompute cadence for ALL domains), `AP_SKILL_PROJECT_XP` (override the
