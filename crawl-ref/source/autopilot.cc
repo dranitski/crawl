@@ -92,6 +92,10 @@ static bool s_active = false;
 static string g_ap_why;
 static inline void _ap_why(const string &s) { g_ap_why = s; }
 
+// Run-log emit (defined near the telemetry section). Forward-declared so the gear/skill
+// act sites earlier in the file can call it. No-op unless CRAWL_AP_RUNLOG is set.
+static void _runlog(const char *sys, const char *fmt, ...);
+
 // DEBUG HARNESS: the most recent decision _decide() reached, captured for
 // autopilot_dump_state() (which a key in main.cc writes to a file the human
 // watches in another pane). Populated at the end of _decide().
@@ -3093,6 +3097,8 @@ static int _ap_take_item(const item_def &known, const level_pos &where)
             return -1;                              // pack full -> abort, world unchanged
         destroy_item(link, false);                  // unlink from grid + clear; no unrand side-effect
         StashTrack.update_stash(where.pos);         // tracker no longer lists it here
+        _runlog("EQUIP", "materialize %s from %s",
+                gift.name(DESC_PLAIN, false, true).c_str(), where.id.describe().c_str());
     } // excursion dtor (if cross) saves the remote level minus the item + returns us home
 
     for (int i = 0; i < ENDOFPACK; ++i)
@@ -3195,13 +3201,19 @@ static command_type _policy_equip_gear()
                 if (best->kind == PK_WEAPON && you.hands_reqd(best->it) == HANDS_TWO
                     && you.shield())
                 {
+                    const string sh = you.shield()->name(DESC_PLAIN, false, true);
                     unequip_item(*you.shield(), false, false);
+                    _runlog("EQUIP", "take off %s (free offhand for 2H)", sh.c_str());
                 }
                 else if (best->kind == PK_JEWEL && !_jewel_slot_free(best->slot))
                 {
                     item_def *weak = _weakest_worn_jewel(best->slot);
                     if (weak && _jewellery_score(best->it) > _jewellery_score(*weak))
+                    {
+                        const string wn = weak->name(DESC_PLAIN, false, true);
                         unequip_item(*weak, false, false);
+                        _runlog("EQUIP", "take off %s (swap for better jewel)", wn.c_str());
+                    }
                     else
                         room = false;                  // full slot, not worth a swap
                 }
@@ -3211,6 +3223,11 @@ static command_type _policy_equip_gear()
                                 best->kind == PK_WEAPON ? "weapon"
                                     : equip_slot_name(best->slot, true),
                                 best->gain, materialized ? "true-moved" : "from pack"));
+                    _runlog("EQUIP", "%s %s (proj gain +%.2f%s)",
+                            best->kind == PK_WEAPON ? "wield"
+                                : best->kind == PK_JEWEL ? "put on" : "wear",
+                            best->it.name(DESC_PLAIN, false, true).c_str(),
+                            best->gain, materialized ? "; true-moved" : "");
                     autopilot_recompute_projections(true);
                     return CMD_NEXT_CMD;
                 }
@@ -3223,6 +3240,8 @@ static command_type _policy_equip_gear()
         if (_ap_drop_one_spare(b))
         {
             _ap_why("drop gear spare (re-materialise on demand)");
+            _runlog("EQUIP", "drop %s spare",
+                    b == OBJ_ARMOUR ? "armour" : b == OBJ_WEAPONS ? "weapon" : "jewellery");
             autopilot_recompute_projections(true);
             return CMD_NEXT_CMD;
         }
