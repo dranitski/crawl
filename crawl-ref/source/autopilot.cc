@@ -3105,132 +3105,109 @@ static int _ap_take_item(const item_def &known, const level_pos &where)
     return -1;
 }
 
-// Drop ONE unequipped armour spare onto the floor (drop_item sets ISFLAG_DROPPED, so
-// autopickup + greedy explore skip it -- no re-grab thrash). We summon on demand, so
-// spares need not be carried; this keeps the pack to equipped gear only.
-static bool _ap_drop_one_armour_spare()
+// Drop ONE unequipped spare of a base type (drop_item sets ISFLAG_DROPPED so autopickup +
+// greedy explore skip it). We re-materialise on demand, so the pack holds equipped gear only.
+static bool _ap_drop_one_spare(object_class_type base)
 {
     for (int i = 0; i < ENDOFPACK; ++i)
     {
         item_def &x = you.inv[i];
-        if (x.defined() && x.base_type == OBJ_ARMOUR && !item_is_equipped(x))
+        if (x.defined() && x.base_type == base && !item_is_equipped(x))
             return drop_item(i, x.quantity);
     }
     return false;
 }
 
-// ARMOR EQUIP (default ON; AP_NO_ARMOR_PROJ disables the acting). Acts on the cached
-// per-domain winners (s_dom_winner[] / s_dom_has_winner[], PK_ARMOUR only). When safe:
-// equip the highest-gain IDENTIFIED winner, SUMMONING it into the pack if we don't
-// already hold it (no walking); then shed every unequipped armour spare. Cache is
-// refreshed after each action so a just-equipped winner is never re-summoned stale.
-// (Temporary bridge until the unified equip policy in Task 8.)
-static command_type _policy_equip_armor()
+// A free opening exists in the winner's jewellery slot-type.
+static bool _jewel_slot_free(equipment_slot slot)
+{
+    if (slot == SLOT_AMULET)
+        return you.equipment.get_first_slot_item(SLOT_AMULET) == nullptr;
+    return (you.equipment.num_slots[SLOT_RING]
+            - (int) you.equipment.get_slot_items(SLOT_RING).size()) > 0;
+}
+// Weakest-scoring currently-worn piece of a jewellery slot-type (for a full-slot swap).
+static item_def *_weakest_worn_jewel(equipment_slot slot)
+{
+    item_def *worst = nullptr; int worst_v = INT_MAX;
+    for (item_def *j : you.equipment.get_slot_items(slot))
+        if (j) { const int v = _jewellery_score(*j); if (v < worst_v) { worst_v = v; worst = j; } }
+    return worst;
+}
+
+// UNIFIED GEAR ACT (default ON; AP_NO_ARMOR_PROJ disables). Acts on the cached per-domain
+// winners (s_dom_winner[]). When safe, highest-gain gear domain first: equip/wield/wear the
+// winner -- TRUE-MOVING it into the pack if not held -- making room first (a 2-hander frees
+// the offhand; a full jewel slot sheds its weakest worn piece, atomically in the same
+// decision so no other domain re-fills the slot first). Then drop one spare per base type so
+// the pack converges to equipped gear only. Caches refresh after each action so a just-
+// equipped winner is never re-acted from a stale entry.
+static command_type _policy_equip_gear()
 {
     if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile())
         return CMD_NO_CMD;
 
     const proj_winner *best = nullptr;
     for (int di = 0; di < AP_NDOM; ++di)
-        if (s_dom_has_winner[di] && s_dom_winner[di].kind == PK_ARMOUR
+        if (s_dom_has_winner[di] && s_dom_winner[di].kind != PK_SKILL
             && s_dom_winner[di].gain > 0
             && (!best || s_dom_winner[di].gain > best->gain))
             best = &s_dom_winner[di];
 
-    // 1. Equip the winner (unless we already wear that exact piece -- guards against a
-    //    stale cached winner after we just equipped it).
     if (best)
     {
-        const item_def *worn = you.equipment.get_first_slot_item(best->slot);
-        if (!(worn && _same_piece(*worn, best->it)))
+        const item_def *cur = (best->kind == PK_WEAPON)
+                            ? you.weapon()
+                            : you.equipment.get_first_slot_item(best->slot);
+        if (!(cur && _same_piece(*cur, best->it)))     // not already wearing/wielding it
         {
-            int idx = -1;
-            for (int i = 0; i < ENDOFPACK; ++i)
-                if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], best->it)
-                    && get_armour_slot(you.inv[i]) == best->slot && can_equip_item(you.inv[i]))
-                { idx = i; break; }
-            const bool materialized = (idx < 0);
-            if (idx < 0)
-                idx = _ap_take_item(best->it, best->where);      // HACK: true-move into pack
-            if (idx >= 0 && try_equip_item(you.inv[idx]))
+            bool ok = true;
+            // Make room (atomic with the equip below).
+            if (best->kind == PK_WEAPON && you.hands_reqd(best->it) == HANDS_TWO
+                && you.shield())
             {
-                _ap_why(make_stringf("equip projected-best %s (+%.2f survival; %s)",
-                            equip_slot_name(best->slot, true), best->gain,
-                            materialized ? "true-moved" : "from pack"));
-                autopilot_recompute_projections(true);           // refresh -> no stale re-summon
-                return CMD_NEXT_CMD;
+                unequip_item(*you.shield(), false, false);
+            }
+            else if (best->kind == PK_JEWEL && !_jewel_slot_free(best->slot))
+            {
+                item_def *weak = _weakest_worn_jewel(best->slot);
+                if (weak && _jewellery_score(best->it) > _jewellery_score(*weak))
+                    unequip_item(*weak, false, false);
+                else
+                    ok = false;                        // full slot, not worth a swap
+            }
+
+            if (ok)
+            {
+                int idx = -1;
+                for (int i = 0; i < ENDOFPACK; ++i)
+                    if (!item_is_equipped(you.inv[i]) && _same_piece(you.inv[i], best->it)
+                        && can_equip_item(you.inv[i]))
+                    { idx = i; break; }
+                const bool materialized = (idx < 0);
+                if (idx < 0)
+                    idx = _ap_take_item(best->it, best->where);   // HACK: true-move into pack
+                if (idx >= 0 && try_equip_item(you.inv[idx]))
+                {
+                    _ap_why(make_stringf("equip projected-best %s (+%.2f; %s)",
+                                best->kind == PK_WEAPON ? "weapon"
+                                    : equip_slot_name(best->slot, true),
+                                best->gain, materialized ? "true-moved" : "from pack"));
+                    autopilot_recompute_projections(true);
+                    return CMD_NEXT_CMD;
+                }
             }
         }
     }
 
-    // 2. Pack should hold equipped armour only: drop one unequipped spare per turn.
-    if (_ap_drop_one_armour_spare())
-    {
-        _ap_why("drop armour spare (re-summon on demand)");
-        autopilot_recompute_projections(true);
-        return CMD_NEXT_CMD;
-    }
-    return CMD_NO_CMD;
-}
-
-// Equip the best WEAPON / jewellery we own, when safe. Armour (body + aux + offhand)
-// is handled by _policy_equip_armor (the projection-driven fetch/equip) which runs
-// just before this; this policy keeps the weapon + free-slot jewellery logic.
-static command_type _policy_gear()
-{
-    if (_nearest_hostile())
-        return CMD_NO_CMD;
-
-    // 1. Best one-handed axe (stay in our trained Axes skill; one-handed keeps a
-    //    shield). Enchantment/brand upgrades to the war axe are the big win.
-    {
-        item_def *cur = you.weapon();
-        int best_v = (cur && item_attack_skill(*cur) == SK_AXES)
-                     ? _weapon_value(*cur) : -1;
-        item_def *best = nullptr;
-        for (int i = 0; i < ENDOFPACK; ++i)
+    // Pack = equipped gear only: drop one spare per base type, per turn.
+    for (object_class_type b : { OBJ_ARMOUR, OBJ_WEAPONS, OBJ_JEWELLERY })
+        if (_ap_drop_one_spare(b))
         {
-            item_def &it = you.inv[i];
-            if (!it.defined() || it.base_type != OBJ_WEAPONS || item_is_equipped(it))
-                continue;
-            if (item_attack_skill(it) != SK_AXES || !can_equip_item(it))
-                continue;
-            if (hands_reqd(&you, OBJ_WEAPONS, it.sub_type) != HANDS_ONE)
-                continue;
-            if (_weapon_value(it) > best_v) { best_v = _weapon_value(it); best = &it; }
-        }
-        if (best && try_equip_item(*best))
+            _ap_why("drop gear spare (re-materialise on demand)");
+            autopilot_recompute_projections(true);
             return CMD_NEXT_CMD;
-    }
-
-    // 2. Equip the best beneficial ring/amulet into a FREE jewellery slot the moment
-    //    it is safe. Free-slot only => try_equip_item takes the prompt-free path (never
-    //    the blocking swap menu). This is the zero-AC-cost home for rPois (a RING),
-    //    fixing the body-armour rPois trap. Off-switch AP_NO_JEWEL.
-    if (!getenv("AP_NO_JEWEL"))
-    {
-        const bool amu_free =
-            you.equipment.get_first_slot_item(SLOT_AMULET) == nullptr;
-        const int ring_free = you.equipment.num_slots[SLOT_RING]
-            - (int) you.equipment.get_slot_items(SLOT_RING).size();
-        item_def *best = nullptr; int best_v = 0;
-        for (int i = 0; i < ENDOFPACK; ++i)
-        {
-            item_def &it = you.inv[i];
-            if (!it.defined() || it.base_type != OBJ_JEWELLERY
-                || item_is_equipped(it) || !it.is_identified() || !can_equip_item(it))
-            {
-                continue;
-            }
-            const bool amu = jewellery_is_amulet(it);
-            if ((amu && !amu_free) || (!amu && ring_free <= 0))
-                continue;                  // only into a FREE slot (no swap menu)
-            const int v = _jewellery_score(it);
-            if (v > best_v) { best_v = v; best = &it; }
         }
-        if (best && try_equip_item(*best))
-            return CMD_NEXT_CMD;
-    }
     return CMD_NO_CMD;
 }
 
@@ -5642,10 +5619,8 @@ static command_type _decide()
         result = c, pol = "buff";
     else if ((c = _policy_combat()) != CMD_NO_CMD)
         result = c, pol = "combat";
-    else if ((c = _policy_equip_armor()) != CMD_NO_CMD)
-        result = c, pol = "equip_armor";
-    else if ((c = _policy_gear()) != CMD_NO_CMD)
-        result = c, pol = "gear";
+    else if ((c = _policy_equip_gear()) != CMD_NO_CMD)
+        result = c, pol = "equip_gear";
     else if ((c = _policy_shop()) != CMD_NO_CMD)
         result = c, pol = "shop";
     else if ((c = _policy_god()) != CMD_NO_CMD)
