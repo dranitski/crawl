@@ -46,8 +46,9 @@ candidates  ->  project each (stat vector vs archetype)  ->  score  ->  render r
   armour weights reconciled). Env overrides `AP_W_SURVIVE / AP_W_KILL / AP_W_RESIST`; the existing
   `AP_SKW_*` / `AP_ARM_*` knobs are folded into these (kept as aliases for back-compat).
   - Armour-only domains: ΔkillR ≈ 0 (armour doesn't change melee DPR) → score is survival+resist.
-  - Weapon domain: ΔdieR ≈ 0 → score is the kill term (+ a two-hander's SH/EV loss shows in dieR).
-  - Jewellery: mixed — a content-swap recompute captures str/dex/slay/AC/EV effects automatically.
+  - Weapon domain: ΔdieR ≈ 0 for one-handers → score is the kill term; a two-hander's shield loss is
+    folded in analytically (see Risks).
+  - Jewellery domain: scored by the `_jewellery_score` HEURISTIC, not dieR/killR (see below).
 - **Projecting a candidate** = produce the projected `proj_stats`. Two mechanisms:
   - **Skill candidate:** inject `N` skill-points into the skill, recompute getters, restore
     (`_project_skill`, unchanged).
@@ -55,12 +56,13 @@ candidates  ->  project each (stat vector vs archetype)  ->  score  ->  render r
     - *Occupied slot* (body / offhand / weapon / an occupied ring): **content-swap** the worn
       item_def in place, read getters, restore (exact, zero side-effects — the proven armour path).
     - *Empty armour aux slot*: analytic AC delta (existing).
-    - *Empty ring/amulet slot*: **temporary equipment add** — fabricate the candidate into a scratch
-      inventory slot, `you.equipment.add(it, slot); you.equipment.update();` read getters,
-      `remove + update`, clear the scratch slot. Restores exactly. (Needed because ring effects —
-      str/dex/slaying — aren't simple additive deltas; only a recompute is honest. Verified low-risk:
-      `add/update/remove/update` is the same path the engine uses, with no turn/message when we skip
-      effects.)
+  - **NO temp-equip / NO equipment mutation.** (Earlier drafts considered a temporary equip for empty
+    ring slots — rejected.) **Jewellery is NOT projected via dieR/killR**: ring/amulet stat effects
+    (str/dex/slaying) are cached in `you.stat[]` at equip time, so the content-swap can't see them and
+    the only honest options were analytic-replication or temp-equip. Instead jewellery is scored by
+    the existing `_jewellery_score` heuristic (slaying/protection/EV/str/resist) and run through the
+    same enumerate→render→materialise→drop pipeline. So jewellery rows show a heuristic score column
+    rather than dieR/killR; armour + weapon keep the exact dieR/killR projection.
 
 ## Candidate enumeration (shared)
 
@@ -180,14 +182,20 @@ JEWELLERY / Ring  (worn: ring of strength +3 / <empty>)
 
 ## Risks / open points
 
-- **Empty-ring-slot projection via `you.equipment.add/update/remove`** is the one new mutation path;
-  must verify it fires no effects/messages/turn and restores caches exactly (validate with a
-  before/after AC/EV/str assert in a test run).
-- **`level_excursion` during autopilot**: confirm it's safe headless and that destroying a remote
-  floor item persists across the excursion (god-companions/shopping rely on remote mutation, so
-  expected). Abort-if-not-removed guarantees no duplication even if it doesn't.
-- **Two-handers** (any-weapon scope) will drop the shield; the unified dieR captures the SH/EV loss,
-  so it only wins if its DPR gain outweighs the defence loss — intended.
+- **NO equipment mutation at all.** All projection is read-only: occupied slots use the proven
+  in-place content-swap (read getters, restore), empty armour slots use analytic deltas, and
+  jewellery uses the `_jewellery_score` heuristic (no projection). Temp-equip is explicitly rejected.
+- **`level_excursion` during autopilot** (the cross-level true-move): confirm it's safe headless and
+  that `destroy_item` on a remote floor item persists across the excursion (god-companions/shopping
+  rely on remote mutation, so expected). The **abort-if-not-removed** rule (only add to inventory once
+  the physical original is gone) guarantees zero duplication even if something is off.
+- **Two-handers** (any-weapon scope) drop the shield, but the content-swap of the weapon item alone
+  does NOT unequip the shield, so SH/EV loss isn't captured automatically. Handle analytically: when
+  the candidate is two-handed and an offhand is worn, project SH≈0 and add the shield's EV penalty
+  back (EV improves), then recompute dieR; on ACT, `unequip_item` the offhand (non-blocking) before
+  wielding. (If this proves fiddly, fall back to one-handed-only weapons — the proven path.)
 - **Weapon skill**: projecting an untrained weapon type uses our (likely 0) skill in it, so off-skill
   weapons score poorly unless clearly better — acceptable; no skill-switch coupling this round.
+- **Jewellery rings have two slots:** free slot → additive fill (gain = candidate heuristic); both
+  full → swap out the weakest-scoring worn ring (gain = candidate − weakest worn). Amulet is single.
 ```
