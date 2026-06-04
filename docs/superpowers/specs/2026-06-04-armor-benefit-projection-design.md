@@ -1,7 +1,7 @@
 # Armor-benefit projection + auto-fetch/equip — design
 
 **Date:** 2026-06-04
-**Status:** approved, ready for implementation plan
+**Status:** implemented (auto-fetch/equip + cached tables; live-tested seeds 1/3/7)
 **Builds on:** the skill-investment projection (2026-06-04-skill-investment-projection-design.md) —
 reuses `_archetype()`, the `dieR`/`killR` survivability translation, and the cached debug-dump
 section pattern. Also reuses the debug harness `autopilot_dump_state()` / `latest.txt`.

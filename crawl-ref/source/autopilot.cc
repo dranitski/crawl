@@ -33,6 +33,7 @@
 #include "ability.h"
 #include "ability-type.h"
 #include "act-iter.h"
+#include "artefact.h"     // is_artefact (armour-benefit projection)
 #include "branch.h"
 #include "cio.h"
 #include "coord.h"
@@ -52,6 +53,7 @@
 #include "item-prop-enum.h"
 #include "item-use.h"
 #include "items.h"
+#include "invent.h"      // equip_slot_name (armour-benefit projection table)
 #include "level-id.h"
 #include "macro.h"        // command_to_name (debug-harness dump)
 #include "mon-util.h"
@@ -61,11 +63,13 @@
 #include "message.h"
 #include "monster.h"
 #include "options.h"
+#include "pattern.h"      // text_pattern (locate a known armour pile for fetch)
 #include "player.h"
 #include "potion-type.h"
 #include "religion.h"
 #include "shopping.h"
 #include "shop-type.h"
+#include "stash.h"        // ST_ItemIterator / StashTrack (known dungeon items)
 #include "skills.h"
 #include "skill-type.h"
 #include "state.h"
@@ -747,30 +751,18 @@ static archetype_info _archetype()
     return a;
 }
 
-// Probability (0..1) our shield blocks an attacker whose to-hit pool is `at_to_hit`.
-// Deterministic mean, mirroring fight.cc _to_hit_shield_chance (pro_block formula)
-// with the player as defender and con = attacker shield_bypass_ability (15 + tohit/2).
-static double _player_block_chance(int at_to_hit)
-{
-    const int sh = player_shield_class(1, false);   // raw, random=false -> deterministic
-    if (sh <= 2)
-        return 0.0;
-    const int pro_mult = (sh - 1) / 2;
-    const double pro = (double)(pro_mult * (sh - pro_mult - 1)) / (double) sh;
-    const double con = 15 + at_to_hit / 2.0;
-    if (con <= 0.0)
-        return 0.0;
-    return min(1.0, max(0.0, pro / con));
-}
-
 // Archetype's expected incoming melee DPR against US (per-attack post our-AC, x our
 // hit-avoidance via EV, x (1-block) via SH, x its action cadence). Class data only.
-static double _archetype_incoming_dpr(const archetype_info &a)
+// Defence-parameterised core: my_ac in PLAIN points, my_ev SCALED x100 (mon_to_hit_pct
+// units), raw_sh = player_shield_class(1,false) (block-formula units). The armour-
+// projection path feeds PROJECTED defences here so its math is identical to the live
+// path by construction.
+static double _archetype_incoming_dpr_def(const archetype_info &a, int my_ac,
+                                          int my_ev_scaled, int raw_sh)
 {
     const monsterentry *me = get_monster_data(a.mt);
     if (!me)
         return 0.0;
-    const int my_ac = you.armour_class_scaled(100) / 100;
     double per_round = 0.0;
     for (int s = 0; s < MAX_NUM_ATTACKS; ++s)
     {
@@ -779,10 +771,26 @@ static double _archetype_incoming_dpr(const archetype_info &a)
             continue;
         per_round += _post_ac((at.damage + 1) / 2.0, my_ac);   // per-attack AC roll
     }
-    const double hit   = mon_to_hit_pct(a.to_hit, you.evasion_scaled(100)) / 100.0;
-    const double block = _player_block_chance(a.to_hit);
+    const double hit   = mon_to_hit_pct(a.to_hit, my_ev_scaled) / 100.0;
+    // block: pro_block mean vs the attacker's to-hit (mirrors _player_block_chance,
+    // but parameterised by a hypothetical SH for the empty-slot projection).
+    double block = 0.0;
+    if (raw_sh > 2)
+    {
+        const int pro_mult = (raw_sh - 1) / 2;
+        const double pro = (double)(pro_mult * (raw_sh - pro_mult - 1)) / (double) raw_sh;
+        const double con = 15 + a.to_hit / 2.0;
+        if (con > 0.0)
+            block = min(1.0, max(0.0, pro / con));
+    }
     const double cadence = a.speed / 10.0;
     return cadence * hit * (1.0 - block) * per_round;
+}
+static double _archetype_incoming_dpr(const archetype_info &a)
+{
+    return _archetype_incoming_dpr_def(a, you.armour_class_scaled(100) / 100,
+                                       you.evasion_scaled(100),
+                                       player_shield_class(1, false));
 }
 
 // One projected skill's before/after stats (raw + survivability vs the archetype).
@@ -911,10 +919,12 @@ static skill_type _current_trained_skill()
 // AUTO-SWITCHER (default ON; AP_NO_AUTO_SKILLS disables). Reconsider every
 // AP_SKILL_RECONSIDER_TURNS (200) game turns, or when the allowed set changes;
 // train the single highest-scoring skill at 100%.
-static void _maybe_switch_skill()
+// Returns true on the calls that actually RECONSIDER (so _decide can refresh the
+// cached skill table on the same trigger), false on the cheap pass-through calls.
+static bool _maybe_switch_skill()
 {
     if (getenv("AP_NO_AUTO_SKILLS") || !you.on_current_level)
-        return;
+        return false;
     static int last_recon = INT_MIN;
     static int last_hash  = -1;
     int recon = 200;
@@ -926,7 +936,7 @@ static void _maybe_switch_skill()
     const item_def *w = you.weapon();
     const int hash = (w ? (int) item_attack_skill(*w) : 99) * 2 + (you.shield() ? 1 : 0);
     if (you.num_turns - last_recon < recon && hash == last_hash)
-        return;
+        return false;
     last_recon = you.num_turns;
     last_hash = hash;
 
@@ -940,19 +950,25 @@ static void _maybe_switch_skill()
         if (sc > bestscore) { bestscore = sc; best = s; }
     }
     if (best == SK_NONE)
-        return;
+        return true;        // reconsidered (cache should refresh) even if no change
     you.auto_training = false;
     for (int i = 0; i < NUM_SKILLS; ++i)
         you.train[(skill_type) i] = TRAINING_DISABLED;
     you.train[best] = TRAINING_ENABLED;
     reset_training();
+    return true;
 }
 
-// Append the skill-benefit projection table to a debug dump (read-only).
-static void _append_skill_projection(string &body)
+// Cached rendered projection tables (recomputed on real triggers, NOT every dump --
+// see _maybe_switch_skill / _maybe_recompute_armor). The dump prints these strings.
+static string s_skill_table;
+static string s_armor_table;
+
+// Render the skill-benefit projection table (read-only; pure -- no caching here).
+static string _render_skill_table()
 {
     if (!you.on_current_level)
-        return;
+        return "";
     const archetype_info a = _archetype();
     const unsigned int N = _project_xp_n();
     const skill_type now = _current_trained_skill();
@@ -973,6 +989,7 @@ static void _append_skill_projection(string &body)
     auto fI = [](int c, int p)
         { return c == p ? string("-") : make_stringf("%d->%d", c, p); };
 
+    string body;
     body += make_stringf(
         "\n-- SKILL BENEFIT PROJECTION (+%u skp ~ L1->L2; w_survive/w_kill = %.2g/%.2g) --\n",
         N, _skw("AP_SKW_SURVIVE", 1.0), _skw("AP_SKW_KILL", 1.0));
@@ -1002,6 +1019,350 @@ static void _append_skill_projection(string &body)
             sc,
             b.sk == winner ? "  <- would train" : "");
     }
+    return body;
+}
+
+// Append the (cached) skill table to a dump. With the auto-switcher OFF nobody
+// refreshes the cache, so render fresh; otherwise print the switcher's last render
+// (or render once if the cache is still cold, e.g. a pre-step Ctrl-D after load).
+static void _append_skill_projection(string &body)
+{
+    if (!you.on_current_level)
+        return;
+    if (getenv("AP_NO_AUTO_SKILLS") || s_skill_table.empty())
+        body += _render_skill_table();
+    else
+        body += s_skill_table;
+}
+
+// ===========================================================================
+// ARMOR-BENEFIT PROJECTION + AUTO-FETCH/EQUIP
+// (spec: docs/superpowers/specs/2026-06-04-armor-benefit-projection-design.md)
+// Same yardstick + dieR survivability translation as the skill projection. For
+// every armour slot, enumerate the realistic candidate pieces we KNOW exist
+// anywhere in the dungeon (stash tracker, minus shop stock + inventory), project
+// equipping each (AC/EV/SH via the engine getters), pick a per-slot winner, render
+// the table, and (when safe) fetch + equip the best. Recomputed only on real
+// triggers (new identified armour seen / branch change / cadence) and CACHED.
+// ===========================================================================
+
+// The slots we manage. Body + the aux pieces + the offhand (shield).
+static const equipment_slot AP_ARMOUR_SLOTS[] = {
+    SLOT_BODY_ARMOUR, SLOT_OFFHAND, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK,
+};
+
+struct arm_res { int rf = 0, rc = 0, re = 0, rp = 0; };
+static arm_res _arm_res(const item_def &it)
+{
+    arm_res r;
+    r.rf = max(0, get_armour_res_fire(it, true));
+    r.rc = max(0, get_armour_res_cold(it, true));
+    r.re = max(0, get_armour_res_elec(it, true));
+    r.rp = get_armour_res_poison(it, true) > 0 ? 1 : 0;
+    return r;
+}
+
+// --- analytic deltas for the EMPTY-slot case (the occupied case uses the exact
+//     content-swap below). All replicate the player.cc formulas verbatim. ---
+
+// AC (plain points) a piece adds: base skill-scaled AC + enchant (+ protection ego).
+// Shields add SH, not AC -- except the protection ego.
+static int _proj_ac_contrib(const item_def &it)
+{
+    if (get_armour_slot(it) == SLOT_OFFHAND)
+        return it.brand == SPARM_PROTECTION ? 3 : 0;
+    int ac = (you.base_ac_from(it, 100) + it.plus * 100) / 100;
+    if (it.brand == SPARM_PROTECTION)
+        ac += 3;
+    return ac;
+}
+// Shield SH (raw = player_shield_class(1,false) units) of a shield: _sh_from_shield.
+static int _proj_shield_raw_sh(const item_def &sh)
+{
+    const int base_shield = property(sh, PARM_AC) * 2;
+    int s = base_shield * 50;
+    s += base_shield * you.skill(SK_SHIELDS, 5) / 2;
+    s += sh.plus * 200;
+    s += you.skill(SK_SHIELDS, 38);
+    s += 3 * 38;
+    s += you.dex() * 38 * (base_shield + 13) / 26;
+    return s / 100;
+}
+// EV penalty (scaled x100) of wearing a shield: adjusted_shield_penalty(scale=100).
+static int _proj_shield_ev_pen(const item_def &sh)
+{
+    const int base = -property(sh, PARM_EVASION) / 10;
+    return 2 * base * base * (270 - you.skill(SK_SHIELDS, 10)) * 100
+           / (25 + 5 * you.strength()) / 270;
+}
+// EV penalty (scaled x100) of wearing a body armour: adjusted_body_armour_penalty(100).
+static int _proj_body_ev_pen(const item_def &body)
+{
+    const int base = max(0, -property(body, PARM_EVASION) / 10
+                            - (int) you.get_mutation_level(MUT_STURDY_FRAME) * 2);
+    return 2 * base * base * (450 - you.skill(SK_ARMOUR, 10)) * 100
+           / (5 * (you.strength() + 3)) / 450;
+}
+
+// Projected stats + survivability of equipping `cand` into `slot`. `worn` = the
+// piece currently in that slot (nullptr if empty).
+struct arm_proj
+{
+    int ac = 0, ev = 0, sh = 0;          // projected, for display (plain points)
+    int ac_cur = 0, ev_cur = 0, sh_cur = 0;
+    double dieR_cur = 0, dieR_proj = 0;
+    arm_res rnew;                        // net-new resist pips vs the worn piece
+    double score = 0;
+};
+static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
+                                const archetype_info &a, item_def *worn)
+{
+    arm_proj p;
+    const int hp = get_real_hp(true, false);
+    const double inc_cur = _archetype_incoming_dpr(a);     // live = current defences
+    p.ac_cur = you.armour_class_scaled(100) / 100;
+    p.ev_cur = you.evasion_scaled(100) / 100;
+    p.sh_cur = player_displayed_shield_class();
+    const arm_res rw = worn ? _arm_res(*worn) : arm_res();
+
+    double inc_proj;
+    if (worn)
+    {
+        // Borrow the worn slot: overwrite its contents with the candidate, keeping
+        // the equip-state fields so you.equipment stays consistent, read the engine
+        // getters (which read the worn item LIVE -- exact AC/EV/SH/block), restore.
+        // No equip events / messages / cache rebuild -> safe & RNG-free.
+        const item_def saved = *worn;
+        item_def tmp = cand;
+        tmp.pos = saved.pos; tmp.link = saved.link;
+        tmp.slot = saved.slot; tmp.quantity = saved.quantity;
+        *worn = tmp;
+        p.ac = you.armour_class_scaled(100) / 100;
+        p.ev = you.evasion_scaled(100) / 100;
+        p.sh = player_displayed_shield_class();
+        inc_proj = _archetype_incoming_dpr(a);
+        *worn = saved;
+    }
+    else
+    {
+        int ac_plain = p.ac_cur + _proj_ac_contrib(cand);
+        int ev_scaled = you.evasion_scaled(100);
+        int raw_sh = player_shield_class(1, false);
+        if (slot == SLOT_BODY_ARMOUR)
+            ev_scaled -= _proj_body_ev_pen(cand);
+        else if (slot == SLOT_OFFHAND)
+        {
+            raw_sh += _proj_shield_raw_sh(cand);
+            ev_scaled -= _proj_shield_ev_pen(cand);
+        }
+        ev_scaled = max(0, ev_scaled);
+        p.ac = ac_plain;
+        p.ev = ev_scaled / 100;
+        p.sh = raw_sh / 2;                                 // displayed SH
+        inc_proj = _archetype_incoming_dpr_def(a, ac_plain, ev_scaled, raw_sh);
+    }
+    p.dieR_cur  = inc_cur  > 0.01 ? hp / inc_cur  : 999.0;
+    p.dieR_proj = inc_proj > 0.01 ? hp / inc_proj : 999.0;
+
+    const arm_res rc = _arm_res(cand);
+    p.rnew.rf = max(0, rc.rf - rw.rf); p.rnew.rc = max(0, rc.rc - rw.rc);
+    p.rnew.re = max(0, rc.re - rw.re); p.rnew.rp = max(0, rc.rp - rw.rp);
+    const int net = p.rnew.rf + p.rnew.rc + p.rnew.re + p.rnew.rp;
+    p.score = _skw("AP_ARM_SURVIVE", 1.0) * (p.dieR_proj - p.dieR_cur)
+            + _skw("AP_ARM_RESIST",  0.5) * net;
+    return p;
+}
+
+// One armour candidate for a slot.
+struct arm_cand
+{
+    item_def  it;
+    level_id  lev;        // where it sits (current level for inventory)
+    bool      in_inv = false;
+    arm_proj  proj;
+};
+
+// A per-slot winner the fetch policy acts on.
+struct arm_winner
+{
+    equipment_slot slot;
+    item_def       it;
+    level_pos      where;     // floor location to travel to (invalid if in_inv)
+    bool           in_inv = false;
+    double         gain = 0;
+};
+static vector<arm_winner> s_arm_winners;
+
+// Gather + DEDUP the known candidate pieces for a slot. Identified, equippable, not
+// the currently-worn item. Dedup: artefacts kept individually; otherwise one per
+// (sub_type, ego), keeping the highest enchant. Sources: inventory + every stash
+// item (shops excluded).
+static vector<arm_cand> _collect_slot_candidates(equipment_slot slot)
+{
+    vector<arm_cand> cands;
+    auto consider = [&](const item_def &it, level_id lev, bool inv)
+    {
+        if (it.base_type != OBJ_ARMOUR || !it.is_identified())
+            return;
+        if (item_is_equipped(it) || get_armour_slot(it) != slot || !can_equip_item(it))
+            return;
+        const bool art = is_artefact(it);
+        if (!art)
+        {
+            for (arm_cand &c : cands)
+            {
+                if (is_artefact(c.it) || c.it.sub_type != it.sub_type
+                    || get_armour_ego_type(c.it) != get_armour_ego_type(it))
+                {
+                    continue;
+                }
+                if (it.plus > c.it.plus) { c.it = it; c.lev = lev; c.in_inv = inv; }
+                return;                                    // merged into the slot key
+            }
+        }
+        arm_cand nc; nc.it = it; nc.lev = lev; nc.in_inv = inv;
+        cands.push_back(nc);
+    };
+    for (int i = 0; i < ENDOFPACK; ++i)
+        consider(you.inv[i], level_id::current(), true);
+    for (ST_ItemIterator si; si; ++si)
+        if (!si.shop())
+            consider(*si, si.place(), false);
+    return cands;
+}
+
+// Resolve a known floor item to a travel target (level_pos) via the stash tracker.
+static level_pos _resolve_floor_pos(const item_def &it, const level_id &lev)
+{
+    LevelStashes *ls = StashTrack.find_level(lev);
+    if (!ls)
+        return level_pos();
+    vector<stash_search_result> res;
+    text_pattern pat(it.name(DESC_PLAIN), true);
+    ls->get_matching_stashes(pat, res);
+    for (const stash_search_result &r : res)
+    {
+        if (r.shop)
+            continue;
+        if (r.item.base_type == OBJ_ARMOUR && r.item.sub_type == it.sub_type
+            && r.item.plus == it.plus && r.pos.is_valid())
+        {
+            return r.pos;
+        }
+    }
+    return level_pos();
+}
+
+// Render the armor-benefit table AND (re)fill s_arm_winners. Pure w.r.t. game state.
+static string _render_armor_table()
+{
+    s_arm_winners.clear();
+    if (!you.on_current_level)
+        return "";
+    const archetype_info a = _archetype();
+
+    string body;
+    body += make_stringf(
+        "\n-- ARMOR BENEFIT PROJECTION (yardstick: %s [HP%d AC%d EV%d]; "
+        "w_survive/w_resist=%.2g/%.2g) --\n",
+        mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev,
+        _skw("AP_ARM_SURVIVE", 1.0), _skw("AP_ARM_RESIST", 0.5));
+
+    for (equipment_slot slot : AP_ARMOUR_SLOTS)
+    {
+        item_def *worn = you.equipment.get_first_slot_item(slot);
+        body += make_stringf("%-13s (worn: %s)\n", equip_slot_name(slot, false),
+                    worn ? worn->name(DESC_PLAIN).c_str() : "none");
+
+        vector<arm_cand> cands = _collect_slot_candidates(slot);
+        if (cands.empty())
+        {
+            body += " - (none known)\n";
+            continue;
+        }
+        int best_i = -1; double best_sc = 0.0001;          // must beat worn (=0) to win
+        for (size_t i = 0; i < cands.size(); ++i)
+        {
+            cands[i].proj = _project_armour(cands[i].it, slot, a, worn);
+            if (cands[i].proj.score > best_sc) { best_sc = cands[i].proj.score; best_i = (int) i; }
+        }
+        auto fI = [](int c, int p) { return c == p ? string("-")
+                                        : make_stringf("%d->%d", c, p); };
+        for (size_t i = 0; i < cands.size(); ++i)
+        {
+            const arm_proj &p = cands[i].proj;
+            string res;
+            if (p.rnew.rf) res += "rF+";
+            if (p.rnew.rc) res += "rC+";
+            if (p.rnew.re) res += "rE+";
+            if (p.rnew.rp) res += "rP+";
+            body += make_stringf(
+                " - %-22s AC %-7s EV %-7s SH %-7s dieR %.1f->%.1f %-4s score %+.2f%s%s\n",
+                cands[i].it.name(DESC_PLAIN).c_str(),
+                fI(p.ac_cur, p.ac).c_str(), fI(p.ev_cur, p.ev).c_str(),
+                fI(p.sh_cur, p.sh).c_str(), p.dieR_cur, p.dieR_proj, res.c_str(),
+                p.score,
+                cands[i].in_inv ? " [pack]"
+                                : make_stringf(" [%s]", cands[i].lev.describe().c_str()).c_str(),
+                (int) i == best_i ? "  <- would equip" : "");
+        }
+        if (best_i >= 0)
+        {
+            const arm_cand &w = cands[best_i];
+            arm_winner aw;
+            aw.slot = slot; aw.it = w.it; aw.in_inv = w.in_inv; aw.gain = w.proj.score;
+            aw.where = w.in_inv ? level_pos() : _resolve_floor_pos(w.it, w.lev);
+            s_arm_winners.push_back(aw);
+        }
+    }
+    return body;
+}
+
+// Recompute + cache the armor table on a real trigger: branch change, a newly-seen
+// identified armour (cheap signature), or the AP_ARM_RECONSIDER_TURNS cadence.
+static int _armour_known_sig()
+{
+    int sig = 0, n = 0;
+    for (ST_ItemIterator si; si; ++si)
+    {
+        if (si.shop() || si->base_type != OBJ_ARMOUR || !si->is_identified())
+            continue;
+        sig ^= si->sub_type * 131 + si->plus * 17 + (int) si->brand * 7;
+        ++n;
+    }
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        const item_def &x = you.inv[i];
+        if (x.defined() && x.base_type == OBJ_ARMOUR && x.is_identified())
+        { sig ^= x.sub_type * 131 + x.plus * 17 + (int) x.brand * 7 + 9001; ++n; }
+    }
+    return sig * 1000 + n;
+}
+static void _maybe_recompute_armor()
+{
+    if (!you.on_current_level)
+        return;
+    static int last_recon = INT_MIN;
+    static int last_sig = INT_MIN;
+    static branch_type last_branch = NUM_BRANCHES;
+    int recon = 200;
+    if (const char *e = getenv("AP_ARM_RECONSIDER_TURNS"))
+    {
+        const int v = atoi(e);
+        if (v > 0) recon = v;
+    }
+    const branch_type br = level_id::current().branch;
+    const int sig = _armour_known_sig();
+    if (you.num_turns - last_recon < recon && sig == last_sig && br == last_branch)
+        return;
+    last_recon = you.num_turns; last_sig = sig; last_branch = br;
+    s_armor_table = _render_armor_table();
+}
+static void _append_armor_projection(string &body)
+{
+    if (!you.on_current_level)
+        return;
+    body += s_armor_table.empty() ? _render_armor_table() : s_armor_table;
 }
 
 // --- inventory lookups for the consumable policies ---
@@ -2440,25 +2801,6 @@ static command_type _policy_rest()
 // Equipment value helpers. We compare only *known* enchantments (base type is
 // always visible; the +N is read only once identified) so the autopilot never
 // decides on information a human player couldn't see.
-// Armour value in WORN-AC units (×100), the AC the piece actually gives once worn:
-// base AC amplified by Armour skill (base 6 vs 3 hides scale mail ~18 vs leather ~8),
-// plus the +N enchantment, plus the resistances that matter. Using WORN (not base) AC
-// is the fix for the old rPois-leather trap: a heavy piece's real AC edge dominates a
-// modest resist bonus, so we never again downgrade AC 18->7 chasing a resist. Resists
-// (KNOWN/identified only) are valued EVERYWHERE -- poison/fire/cold are general
-// threats, not branch-specific. Works for body armour AND aux pieces.
-static int _armour_score(const item_def &it)
-{
-    int s = you.base_ac_from(it, 100);              // skill-scaled worn AC, ×100
-    if (it.is_identified())
-        s += 100 * it.plus;                         // enchantment: ~1 AC per +1
-    const bool id = it.is_identified();
-    s += get_armour_res_poison(it, id) > 0 ? 400 : 0;
-    s += 300 * max(0, get_armour_res_fire(it, id));
-    s += 300 * max(0, get_armour_res_cold(it, id));
-    s += 250 * max(0, get_armour_res_elec(it, id));
-    return s;
-}
 // Body AC in plain points (×1) -- still handy for shop AC-gain math.
 static int _body_ac(const item_def &it)
 {
@@ -2521,34 +2863,65 @@ static int _jewellery_score(const item_def &it)
     }
 }
 
-// Equip the best gear we own, when safe. Body-armour and weapon upgrades (which
-// the old policy skipped) are the biggest reliable survival/damage levers.
+// ARMOR FETCH/EQUIP (default ON; AP_NO_ARMOR_PROJ disables the acting). Acts on the
+// cached per-slot winners (s_arm_winners, refreshed by _maybe_recompute_armor). When
+// safe: equip the highest-gain winner we already hold; else travel to fetch it (only
+// if the gain clears AP_ARM_MIN_GAIN, so we never chase a trivial upgrade cross-level).
+static command_type _policy_equip_armor()
+{
+    if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile())
+        return CMD_NO_CMD;
+
+    const arm_winner *best = nullptr;
+    for (const arm_winner &w : s_arm_winners)
+        if (w.gain > 0 && (!best || w.gain > best->gain))
+            best = &w;
+    if (!best)
+        return CMD_NO_CMD;
+
+    // Already in the pack? Equip it (prompt-free single-candidate swap path).
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &x = you.inv[i];
+        if (x.defined() && x.base_type == OBJ_ARMOUR && !item_is_equipped(x)
+            && x.sub_type == best->it.sub_type && x.plus == best->it.plus
+            && x.brand == best->it.brand && get_armour_slot(x) == best->slot
+            && can_equip_item(x))
+        {
+            _ap_why(make_stringf("equip projected-best %s (+%.2f survival)",
+                        equip_slot_name(best->slot, true), best->gain));
+            if (try_equip_item(x))
+                return CMD_NEXT_CMD;
+        }
+    }
+
+    // On a floor somewhere: only chase it if the gain is worth a detour.
+    if (best->in_inv || best->gain < _skw("AP_ARM_MIN_GAIN", 0.10)
+        || !best->where.is_valid())
+    {
+        return CMD_NO_CMD;
+    }
+    if (best->where.id == level_id::current())
+    {
+        _ap_why(make_stringf("fetch projected-best %s on this level",
+                    equip_slot_name(best->slot, true)));
+        return _travel_to(best->where.pos);            // reachability-safe travel
+    }
+    _ap_why(make_stringf("fetch projected-best %s from %s",
+                equip_slot_name(best->slot, true), best->where.id.describe().c_str()));
+    start_translevel_travel(best->where);
+    return you.running ? CMD_NEXT_CMD : CMD_NO_CMD;
+}
+
+// Equip the best WEAPON / jewellery we own, when safe. Armour (body + aux + offhand)
+// is handled by _policy_equip_armor (the projection-driven fetch/equip) which runs
+// just before this; this policy keeps the weapon + free-slot jewellery logic.
 static command_type _policy_gear()
 {
     if (_nearest_hostile())
         return CMD_NO_CMD;
 
-    // 1. Best wearable body armour. For a non-casting Minotaur the AC of heavy
-    //    armour easily beats its encumbrance; try_equip_item auto-swaps the
-    //    currently worn piece (single-candidate slot, no prompt).
-    {
-        item_def *cur = you.equipment.get_first_slot_item(SLOT_BODY_ARMOUR);
-        int best_v = cur ? _armour_score(*cur) : -1;
-        item_def *best = nullptr;
-        for (int i = 0; i < ENDOFPACK; ++i)
-        {
-            item_def &it = you.inv[i];
-            if (!it.defined() || it.base_type != OBJ_ARMOUR || item_is_equipped(it))
-                continue;
-            if (get_armour_slot(it) != SLOT_BODY_ARMOUR || !can_equip_item(it))
-                continue;
-            if (_armour_score(it) > best_v) { best_v = _armour_score(it); best = &it; }
-        }
-        if (best && try_equip_item(*best))
-            return CMD_NEXT_CMD;
-    }
-
-    // 2. Best one-handed axe (stay in our trained Axes skill; one-handed keeps a
+    // 1. Best one-handed axe (stay in our trained Axes skill; one-handed keeps a
     //    shield). Enchantment/brand upgrades to the war axe are the big win.
     {
         item_def *cur = you.weapon();
@@ -2570,29 +2943,7 @@ static command_type _policy_gear()
             return CMD_NEXT_CMD;
     }
 
-    // 3. Best aux per light slot (cloak/gloves/boots/offhand incl. shields) -- UPGRADE,
-    //    not just fill: buckler->shield, +0->+2, plain->resist all happen now. Each aux
-    //    slot holds one item, so try_equip_item auto-removes the worn piece (no menu).
-    for (int i = 0; i < ENDOFPACK; ++i)
-    {
-        item_def &it = you.inv[i];
-        if (!it.defined() || it.base_type != OBJ_ARMOUR || item_is_equipped(it))
-            continue;
-        if (!can_equip_item(it))
-            continue;
-        const equipment_slot slot = get_armour_slot(it);
-        if (slot != SLOT_CLOAK && slot != SLOT_GLOVES && slot != SLOT_BOOTS
-            && slot != SLOT_OFFHAND)
-        {
-            continue;
-        }
-        item_def *cur = you.equipment.get_first_slot_item(slot);
-        const int curv = cur ? _armour_score(*cur) : -1;
-        if (_armour_score(it) > curv && try_equip_item(it))
-            return CMD_NEXT_CMD;
-    }
-
-    // 4. Equip the best beneficial ring/amulet into a FREE jewellery slot the moment
+    // 2. Equip the best beneficial ring/amulet into a FREE jewellery slot the moment
     //    it is safe. Free-slot only => try_equip_item takes the prompt-free path (never
     //    the blocking swap menu). This is the zero-AC-cost home for rPois (a RING),
     //    fixing the body-armour rPois trap. Off-switch AP_NO_JEWEL.
@@ -4549,6 +4900,7 @@ void autopilot_dump_state()
                 s_standoff ? 1 : 0, s_lure_fled ? 1 : 0);
 
     _append_skill_projection(body);
+    _append_armor_projection(body);
 
     // Atomic replace so a watching reader never sees a torn file.
     const string latest = dir + "latest.txt";
@@ -4787,8 +5139,15 @@ static command_type _decide()
     // SKILL AUTO-SWITCHER (default ON; AP_NO_AUTO_SKILLS disables): every ~200 turns,
     // train the single skill whose +N-XP projection most improves the survival/kill
     // margin vs the depth archetype. Runs after the AP_SKILLS block so that opt-in
-    // static focus, if set, is superseded by the dynamic choice.
-    _maybe_switch_skill();
+    // static focus, if set, is superseded by the dynamic choice. Refresh the cached
+    // skill table on the same trigger the switcher reconsiders on (not every dump).
+    if (_maybe_switch_skill())
+        s_skill_table = _render_skill_table();
+
+    // ARMOR PROJECTION: recompute + cache the per-slot winners on a real trigger
+    // (new identified armour seen / branch change / cadence). _policy_equip_armor
+    // (in the dispatch below) acts on the cached winners.
+    _maybe_recompute_armor();
 
     // If we just bailed UP a stair to dodge a nasty pack (stair_lure), we now stand
     // on the down-stair that leads back to it. Record it so the descend policy picks
@@ -4994,6 +5353,8 @@ static command_type _decide()
         result = c, pol = "buff";
     else if ((c = _policy_combat()) != CMD_NO_CMD)
         result = c, pol = "combat";
+    else if ((c = _policy_equip_armor()) != CMD_NO_CMD)
+        result = c, pol = "equip_armor";
     else if ((c = _policy_gear()) != CMD_NO_CMD)
         result = c, pol = "gear";
     else if ((c = _policy_shop()) != CMD_NO_CMD)
@@ -5072,6 +5433,17 @@ static command_type _decide()
                         (int) (cs != CMD_NO_CMD), _open_neighbors(you.pos()),
                         you.hp, you.hp_max, (int) s_standoff);
         }
+    }
+
+    // Headless dump (AP_DUMP_EVERY=N): during full -autopilot the Ctrl-V/D debug
+    // keys never fire, so latest.txt is never written. Set N>0 to emit the full
+    // state dump (incl. the SKILL/ARMOR projection tables) every N decisions, so a
+    // `watch cat latest.txt` pane works for unattended runs too.
+    if (const char *e = getenv("AP_DUMP_EVERY"))
+    {
+        const int n = atoi(e);
+        static int since = 0;
+        if (n > 0 && ++since >= n) { since = 0; autopilot_dump_state(); }
     }
 
     // Debug trace: log each change of decision (gated by env var).

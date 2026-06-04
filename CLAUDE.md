@@ -85,7 +85,7 @@ eliminate stucks.
 (bail a pack up a cleared level, reroute via `s_avoid_down`) → `stairdance` (peel a pack 1-2 at a
 time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a corridor/corner) →
 `buff` (Berserk/Finesse/Heroism) → `combat` (summoner-first, then ranged, then kill-weakest) →
-`gear`/`shop`/`god`/`rest` (rest to full before exploring) → **`explore`** → `descend`.
+`equip_armor`/`gear`/`shop`/`god`/`rest` (rest to full before exploring) → **`explore`** → `descend`.
 
 - **Explore = the engine's own `CMD_EXPLORE` only** (greedy: visits + grabs item piles, routes
   natively). A level is marked **`cleared`** when autoexplore reports "Done exploring." (a zero-turn
@@ -96,6 +96,16 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   Shields-if-equipped) using REAL engine math, scores each by survival/kill rounds vs a curated
   depth archetype, and trains the single best at 100%. The dump's SKILL BENEFIT PROJECTION table
   shows it (`NOW` = current focus, `*` = would-pick). `AP_NO_AUTO_SKILLS` reverts to engine training.
+- **Armor projection + auto-fetch/equip (default ON):** mirrors skills — for every armour slot it
+  enumerates the KNOWN dungeon pieces (stash tracker, minus shops + inventory; identified only;
+  deduped: artefacts each, else one-per-`(sub_type,ego)` keeping highest enchant), projects equipping
+  each (AC/EV/SH via an exact content-swap of the worn item read through the engine getters; analytic
+  for empty slots), scores by archetype `dieR` + net-new resist, picks a per-slot winner, and (when
+  safe) equips it from pack or **travels cross-level to fetch it** (`_policy_equip_armor`). The dump's
+  ARMOR BENEFIT PROJECTION table shows it. Recomputed + CACHED only on a real trigger (new identified
+  armour seen / branch change / `AP_ARM_RECONSIDER_TURNS`); the SKILL table is cached the same way
+  (refreshed on the switcher's reconsider, not every dump). `AP_NO_ARMOR_PROJ` keeps the table but
+  stops the acting.
 - **Nav-memory persistence:** the cleared-levels set + sub-branch/Lair entrances + avoid-set are
   mirrored into `you.props` each turn (`_persist_ap_state`) and restored once on load
   (`_restore_ap_state`) so ascend/peel/stairdance survive a reload.
@@ -111,6 +121,11 @@ time up an up-stair) → `vs_summoner`/`reach_choke`/`position` (funnel to a cor
   RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog).
 - **Skill switcher:** `AP_NO_AUTO_SKILLS` (disable), `AP_SKW_SURVIVE` / `AP_SKW_KILL` (score weights,
   default 1 / 20), `AP_SKILL_RECONSIDER_TURNS` (200), `AP_SKILL_PROJECT_XP` (override N).
+- **Armor projection:** `AP_NO_ARMOR_PROJ` (stop fetch/equip; keep table), `AP_ARM_SURVIVE` /
+  `AP_ARM_RESIST` (score weights, default 1 / 0.5), `AP_ARM_MIN_GAIN` (0.10; min winner survival-gain
+  to chase a cross-level fetch), `AP_ARM_RECONSIDER_TURNS` (200; safety-net recompute cadence).
+- **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. both projection tables) to
+  `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
   `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_RUNE_RUSH`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`.
 - **Diagnostics (→ telemetry):** `AP_SPIN_DIAG`, `AP_COMBAT_DIAG`, `AP_DESCEND_DIAG`, `AP_MAPDUMP`,
