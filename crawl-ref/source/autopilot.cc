@@ -916,13 +916,6 @@ static vector<skill_type> _allowed_skills()
     return v;
 }
 
-static double _skw(const char *knob, double def)
-{
-    if (const char *e = getenv(knob))
-        return atof(e);
-    return def;
-}
-
 // Comparable score: value of surviving longer + value of killing faster, both in
 // rounds vs the archetype. AC/EV/SH/HP auto-weight via die_rounds; weapon via kill.
 // Default w_kill=20 >> w_survive=1: a fixed point-chunk moves killR (~0.1-0.3 rounds)
@@ -952,30 +945,13 @@ static skill_type _current_trained_skill()
     return best;
 }
 
-// AUTO-SWITCHER (default ON; AP_NO_AUTO_SKILLS disables). Reconsider every
-// AP_SKILL_RECONSIDER_TURNS (200) game turns, or when the allowed set changes;
-// train the single highest-scoring skill at 100%.
-// Returns true on the calls that actually RECONSIDER (so _decide can refresh the
-// cached skill table on the same trigger), false on the cheap pass-through calls.
-static bool _maybe_switch_skill(bool force)
+// AUTO-SWITCHER (default ON; AP_NO_AUTO_SKILLS disables). Pick the single
+// highest-scoring allowed skill and train it at 100%. The recompute cadence/gate is
+// owned by autopilot_recompute_projections; this just re-picks + sets training.
+static void _maybe_switch_skill()
 {
     if (getenv("AP_NO_AUTO_SKILLS") || !you.on_current_level)
-        return false;
-    static int last_recon = INT_MIN;
-    static int last_hash  = -1;
-    int recon = 200;
-    if (const char *e = getenv("AP_SKILL_RECONSIDER_TURNS"))
-    {
-        const int v = atoi(e);
-        if (v > 0) recon = v;
-    }
-    const item_def *w = you.weapon();
-    const int hash = (w ? (int) item_attack_skill(*w) : 99) * 2 + (you.shield() ? 1 : 0);
-    if (!force && you.num_turns - last_recon < recon && hash == last_hash)
-        return false;
-    last_recon = you.num_turns;
-    last_hash = hash;
-
+        return;
     const archetype_info a = _archetype();
     const unsigned int N = _project_xp_n();
     skill_type best = SK_NONE;
@@ -986,89 +962,12 @@ static bool _maybe_switch_skill(bool force)
         if (sc > bestscore) { bestscore = sc; best = s; }
     }
     if (best == SK_NONE)
-        return true;        // reconsidered (cache should refresh) even if no change
+        return;
     you.auto_training = false;
     for (int i = 0; i < NUM_SKILLS; ++i)
         you.train[(skill_type) i] = TRAINING_DISABLED;
     you.train[best] = TRAINING_ENABLED;
     reset_training();
-    return true;
-}
-
-// Cached rendered projection tables (recomputed on real triggers, NOT every dump --
-// see _maybe_switch_skill / _maybe_recompute_armor). The dump prints these strings.
-static string s_skill_table;
-static string s_armor_table;
-
-// Render the skill-benefit projection table (read-only; pure -- no caching here).
-static string _render_skill_table()
-{
-    if (!you.on_current_level)
-        return "";
-    const archetype_info a = _archetype();
-    const unsigned int N = _project_xp_n();
-    const skill_type now = _current_trained_skill();
-
-    vector<skill_benefit> bs;
-    skill_type winner = SK_NONE;
-    double best = -1e18;
-    for (skill_type s : _allowed_skills())
-    {
-        skill_benefit b = _project_skill(s, a, N);
-        const double sc = _skill_score(b);
-        if (sc > best) { best = sc; winner = s; }
-        bs.push_back(b);
-    }
-
-    auto fL = [](double c, double p)
-        { return c == p ? string("-") : make_stringf("%.1f->%.1f", c, p); };
-    auto fI = [](int c, int p)
-        { return c == p ? string("-") : make_stringf("%d->%d", c, p); };
-
-    string body;
-    body += make_stringf(
-        "\n-- SKILL BENEFIT PROJECTION (+%u skp ~ L1->L2; w_survive/w_kill = %.2g/%.2g) --\n",
-        N, _skw("AP_SKW_SURVIVE", 1.0), _skw("AP_SKW_KILL", 1.0));
-    body += make_stringf(
-        "   yardstick: %s  [HP %d, AC %d, EV %d, spd %d]   (100%% ONE skill; NOW=focus)\n",
-        mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev, a.speed);
-    body += make_stringf(
-        "%-12s %-4s %-11s %-11s %-8s %-8s %-6s %-6s %-6s | %-13s %-13s %8s\n",
-        "skill", "mark", "lvl->proj", "DPR", "acc", "HP", "AC", "EV", "SH",
-        "dieR", "killR", "score");
-    for (const skill_benefit &b : bs)
-    {
-        const double sc = _skill_score(b);
-        body += make_stringf(
-            "%-12s %-4s %-11s %-11s %-8s %-8s %-6s %-6s %-6s | %-13s %-13s %8.2f%s\n",
-            skill_name(b.sk),
-            b.sk == now ? "NOW" : "",
-            fL(b.cur_level, b.proj_level).c_str(),
-            fL(b.dpr_cur, b.dpr_proj).c_str(),
-            fI(b.acc_cur, b.acc_proj).c_str(),
-            fI(b.hp_cur, b.hp_proj).c_str(),
-            fI(b.ac_cur, b.ac_proj).c_str(),
-            fI(b.ev_cur, b.ev_proj).c_str(),
-            fI(b.sh_cur, b.sh_proj).c_str(),
-            fL(b.die_cur, b.die_proj).c_str(),
-            fL(b.kill_cur, b.kill_proj).c_str(),
-            sc,
-            b.sk == winner ? "  <- would train" : "");
-    }
-    return body;
-}
-
-// Append the (cached) skill table to a dump. With the auto-switcher OFF nobody
-// refreshes the cache, so render fresh; otherwise print the switcher's last render
-// (or render once if the cache is still cold, e.g. a pre-step Ctrl-D after load).
-static void _append_skill_projection(string &body)
-{
-    if (!you.on_current_level)
-        return;
-    if (getenv("AP_NO_AUTO_SKILLS") || s_skill_table.empty())
-        body += _render_skill_table();
-    else
-        body += s_skill_table;
 }
 
 // ===========================================================================
@@ -1211,27 +1110,81 @@ static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
     return p;
 }
 
-// One armour candidate for a slot.
-struct arm_cand
+// =====================  UNIFIED PROJECTION MODEL  =========================
+// One renderer for every benefit domain (skills, each armour slot, weapon,
+// jewellery). A `proj_domain` is one table with one winner; `proj_cand` is one
+// option (a skill, or a known gear piece); `proj_winner` is what the act-policy
+// fetches/equips/trains. Skills inject +N skill-points (_project_skill); gear uses
+// the content-swap / analytic projection (_project_armour, weapon in Task 6).
+// =========================================================================
+enum proj_kind { PK_SKILL, PK_ARMOUR, PK_WEAPON, PK_JEWEL };
+
+// One option in a domain table (a skill, or a known gear piece).
+struct proj_cand
 {
-    item_def  it;         // projection/display copy (unid -> sanitised to +0, no ego)
-    item_def  real;       // the real known item (what we summon)
-    level_pos where;      // where it sits (our position for inventory)
-    bool      in_inv = false;
-    bool      ided = true; // false => seen on a floor, enchant/ego unknown (info only)
-    arm_proj  proj;
+    proj_kind  kind = PK_ARMOUR;
+    // skill identity
+    skill_type sk = SK_NONE;
+    double     cur_level = 0, proj_level = 0;
+    // gear identity
+    item_def   disp;                 // display copy (unid -> sanitised +0/no-ego)
+    item_def   real;                 // the actual known item to materialise
+    level_pos  where;                // physical location (gear)
+    bool       in_inv = false;
+    bool       ided = true;          // false => unid floor piece (info only)
+    equipment_slot slot = SLOT_UNUSED;
+    // projection results
+    proj_stats cur, proj;
+    arm_res    rnew;                 // net-new resist pips (armour)
+    int        net_res = 0;
+    double     heur = 0;             // jewellery heuristic value
+    double     score = 0;
 };
 
-// A per-slot winner the equip policy acts on (summoned on demand -- see
-// _policy_equip_armor). Always an IDENTIFIED piece.
-struct arm_winner
+// A per-domain winner the act-policy fetches/equips/trains.
+struct proj_winner
 {
-    equipment_slot slot;
-    item_def       it;
-    level_pos      where;
+    proj_kind      kind = PK_ARMOUR;
+    skill_type     sk = SK_NONE;     // skill domain
+    equipment_slot slot = SLOT_UNUSED;
+    item_def       it;               // gear domains
+    level_pos      where;            // where to materialise from
     double         gain = 0;
 };
-static vector<arm_winner> s_arm_winners;
+
+// A domain = one table with one winner. Gear domains carry their equipment slot. NOTE:
+// plain aggregate (no default member initializers) so the AP_DOMAINS[] brace-init works
+// under -std=c++11; a missing `slot` value-initializes to SLOT_UNUSED (enum value 0).
+struct proj_domain
+{
+    proj_kind      kind;
+    const char    *title;            // "SKILLS", "ARMOUR / Body", "WEAPON", "JEWELLERY / Ring"
+    equipment_slot slot;             // SLOT_UNUSED for non-slot domains (skills, weapon)
+};
+
+// All domains, render order. Offhand (shield) is an armour slot. Weapon excludes ranged
+// + magic staves. Two jewellery slot-types: Ring, Amulet.
+static const int AP_NDOM = 10;       // skills + 6 armour slots + weapon + ring + amulet
+static const proj_domain AP_DOMAINS[AP_NDOM] = {
+    { PK_SKILL,  "SKILLS" },
+    { PK_ARMOUR, "ARMOUR / Body",    SLOT_BODY_ARMOUR },
+    { PK_ARMOUR, "ARMOUR / Offhand", SLOT_OFFHAND },
+    { PK_ARMOUR, "ARMOUR / Helmet",  SLOT_HELMET },
+    { PK_ARMOUR, "ARMOUR / Gloves",  SLOT_GLOVES },
+    { PK_ARMOUR, "ARMOUR / Boots",   SLOT_BOOTS },
+    { PK_ARMOUR, "ARMOUR / Cloak",   SLOT_CLOAK },
+    { PK_WEAPON, "WEAPON" },
+    { PK_JEWEL,  "JEWELLERY / Ring",   SLOT_RING },
+    { PK_JEWEL,  "JEWELLERY / Amulet", SLOT_AMULET },
+};
+static_assert(sizeof(AP_DOMAINS)/sizeof(AP_DOMAINS[0]) == AP_NDOM,
+              "AP_DOMAINS size != AP_NDOM");
+
+// One cached rendered table string + winner per domain, recomputed on real triggers
+// (see autopilot_recompute_projections) and concatenated by the dump.
+static string       s_dom_table[AP_NDOM];
+static proj_winner  s_dom_winner[AP_NDOM];
+static bool         s_dom_has_winner[AP_NDOM];
 
 // A known gear item, from inventory or the whole-dungeon stash search.
 // `where` is the physical location (level + coord) so the true-move can fetch it;
@@ -1255,21 +1208,62 @@ static void _all_known_items(vector<known_item> &out)
             out.push_back({ r.item, r.pos, false });   // r.pos = level_pos (level + coord)
 }
 
-// Gather + DEDUP candidate pieces for a slot from the pre-fetched known set. Includes
-// UN-identified floor pieces (scored by base type at +0/no-ego, INFO ONLY -- never
-// auto-summoned, since their real stats are hidden and they'd perpetually re-win) so the
-// table shows everything ever seen; identified pieces are the actionable candidates.
-// Dedup: artefacts each; else one per (sub_type, ego) keeping highest enchant; an
-// identified piece supersedes an unidentified one of the same sub_type.
-static vector<arm_cand> _collect_slot_candidates(equipment_slot slot,
-                                                 const vector<known_item> &known)
+static bool _melee_weapon_cand(const item_def &it)
 {
-    vector<arm_cand> cands;
+    return it.base_type == OBJ_WEAPONS && is_melee_weapon(it) && !is_range_weapon(it);
+}
+
+// Build the candidate list for a domain (identity + dedup; projection done in
+// _project_cand). Skills: the _allowed_skills() set. Gear: filter the known set by base
+// type / slot / melee-ness, then dedup (artefacts each; else one per dedup-key keeping
+// highest enchant; identified supersedes unid). Includes UN-identified floor pieces (at
+// +0/no-ego, INFO ONLY -- never acted on) so the table shows everything ever seen.
+static vector<proj_cand> _enumerate_domain(const proj_domain &dom,
+                                           const vector<known_item> &known)
+{
+    vector<proj_cand> out;
+
+    if (dom.kind == PK_SKILL)
+    {
+        for (skill_type s : _allowed_skills())
+        {
+            proj_cand c; c.kind = PK_SKILL; c.sk = s; c.ided = true;
+            out.push_back(c);
+        }
+        return out;
+    }
+
+    // --- gear: predicate per kind ---
+    auto matches = [&](const item_def &it) -> bool
+    {
+        if (item_is_equipped(it))
+            return false;
+        switch (dom.kind)
+        {
+        case PK_ARMOUR:
+            return it.base_type == OBJ_ARMOUR && can_equip_item(it)
+                && get_armour_slot(it) == dom.slot;
+        case PK_WEAPON:
+            return _melee_weapon_cand(it) && can_equip_item(it);
+        case PK_JEWEL:
+            return it.base_type == OBJ_JEWELLERY && can_equip_item(it)
+                && jewellery_is_amulet(it) == (dom.slot == SLOT_AMULET);
+        default: return false;
+        }
+    };
+    auto dedup_key = [&](const item_def &it) -> long
+    {
+        switch (dom.kind)
+        {
+        case PK_ARMOUR: return (long) it.sub_type * 97 + (int) get_armour_ego_type(it);
+        case PK_WEAPON: return (long) it.sub_type * 97 + (int) get_weapon_brand(it);
+        case PK_JEWEL:  return (long) it.sub_type;   // sub_type alone (pluses compared below)
+        default:        return (long) it.sub_type;
+        }
+    };
     auto consider = [&](const item_def &it, level_pos where, bool inv)
     {
-        if (it.base_type != OBJ_ARMOUR || item_is_equipped(it))
-            return;
-        if (get_armour_slot(it) != slot || !can_equip_item(it))
+        if (!matches(it))
             return;
         const bool ided = it.is_identified();
         item_def disp = it;
@@ -1277,177 +1271,218 @@ static vector<arm_cand> _collect_slot_candidates(equipment_slot slot,
         const bool art = ided && is_artefact(it);
         if (!art)
         {
-            for (arm_cand &c : cands)
+            const long k = dedup_key(disp);
+            for (proj_cand &c : out)
             {
-                if ((c.ided && is_artefact(c.real)) || c.it.sub_type != disp.sub_type)
+                if ((c.ided && is_artefact(c.real)) || dedup_key(c.disp) != k)
                     continue;
-                if (c.ided && ided
-                    && get_armour_ego_type(c.real) != get_armour_ego_type(it))
-                {
-                    continue;                          // different egos: keep both
-                }
-                const bool replace = (ided && !c.ided)            // identified beats unid
-                    || (ided == c.ided && disp.plus > c.it.plus); // else higher enchant
+                const bool replace = (ided && !c.ided)
+                    || (ided == c.ided && disp.plus > c.disp.plus);
                 if (replace)
-                { c.it = disp; c.real = it; c.where = where; c.in_inv = inv; c.ided = ided; }
-                return;                                // merged into the slot key
+                { c.disp = disp; c.real = it; c.where = where; c.in_inv = inv; c.ided = ided; }
+                return;
             }
         }
-        arm_cand nc;
-        nc.it = disp; nc.real = it; nc.where = where; nc.in_inv = inv; nc.ided = ided;
-        cands.push_back(nc);
+        proj_cand nc; nc.kind = dom.kind; nc.slot = dom.slot;
+        nc.disp = disp; nc.real = it; nc.where = where; nc.in_inv = inv; nc.ided = ided;
+        out.push_back(nc);
     };
-    for (const known_item &k : known)
-        consider(k.it, k.where, k.in_inv);
-    return cands;
+    for (const known_item &kk : known)
+        consider(kk.it, kk.where, kk.in_inv);
+    return out;
 }
 
-// Render the armor-benefit table AND (re)fill s_arm_winners (identified winners only).
-static string _render_armor_table()
+// Kind-dispatched projection filling cur/proj/score for one candidate. PK_SKILL injects
+// +N skill-points; PK_ARMOUR uses the content-swap/analytic _project_armour. PK_WEAPON /
+// PK_JEWEL are placeholders this task (Task 6 = weapon, Task 7 = jewellery back-ends).
+static void _project_cand(const proj_domain &dom, proj_cand &c,
+                          const archetype_info &a, unsigned int N, item_def *worn)
 {
-    s_arm_winners.clear();
-    if (!you.on_current_level)
-        return "";
-    const archetype_info a = _archetype();
-    const int hp = get_real_hp(true, false);
-    const double inc_cur = _archetype_incoming_dpr(a);
-    const double dieR_now = inc_cur > 0.01 ? hp / inc_cur : 999.0;
-
-    vector<known_item> known;
-    _all_known_items(known);
-
-    // Diagnostic: how much armour the whole-dungeon search actually surfaced.
-    int kn_id = 0, kn_unid = 0;
-    for (const known_item &k : known)
-        if (k.it.base_type == OBJ_ARMOUR)
-            (k.it.is_identified() ? kn_id : kn_unid)++;
-
-    string body;
-    body += make_stringf(
-        "\n-- ARMOR BENEFIT PROJECTION (yardstick: %s [HP%d AC%d EV%d]; "
-        "w_survive/w_resist=%.2g/%.2g) --\n",
-        mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev,
-        _skw("AP_ARM_SURVIVE", 1.0), _skw("AP_ARM_RESIST", 0.5));
-    body += make_stringf(
-        "   [known armour (whole dungeon + pack): %d identified + %d unidentified]\n",
-        kn_id, kn_unid);
-
-    auto fI = [](int c, int p) { return c == p ? string("-")
-                                    : make_stringf("%d->%d", c, p); };
-
-    for (equipment_slot slot : AP_ARMOUR_SLOTS)
+    if (c.kind == PK_SKILL)
     {
-        item_def *worn = you.equipment.get_first_slot_item(slot);
-        body += make_stringf("%-13s (worn: %s)\n", equip_slot_name(slot, false),
-                    worn ? worn->name(DESC_PLAIN).c_str() : "none");
+        const skill_benefit b = _project_skill(c.sk, a, N);
+        c.cur_level = b.cur_level; c.proj_level = b.proj_level;
+        c.cur.dpr=b.dpr_cur; c.cur.acc=b.acc_cur; c.cur.hp=b.hp_cur; c.cur.ac=b.ac_cur;
+        c.cur.ev=b.ev_cur; c.cur.sh=b.sh_cur; c.cur.dieR=b.die_cur; c.cur.killR=b.kill_cur;
+        c.proj.dpr=b.dpr_proj; c.proj.acc=b.acc_proj; c.proj.hp=b.hp_proj; c.proj.ac=b.ac_proj;
+        c.proj.ev=b.ev_proj; c.proj.sh=b.sh_proj; c.proj.dieR=b.die_proj; c.proj.killR=b.kill_proj;
+        c.score = _proj_score(c.cur, c.proj, 0);
+        return;
+    }
+    if (c.kind == PK_WEAPON || c.kind == PK_JEWEL)
+    {
+        c.cur = _read_stats(a);  // TODO(T6 weapon / T7 jewellery): real projection
+        c.proj = c.cur;
+        c.score = 0;
+        return;
+    }
+    // PK_ARMOUR: content-swap projection (exact occupied-slot swap; analytic if empty).
+    c.cur = _read_stats(a);
+    const arm_proj p = _project_armour(c.disp, dom.slot, a, worn);
+    c.proj = c.cur;
+    c.proj.ac = p.ac; c.proj.ev = p.ev; c.proj.sh = p.sh; c.proj.dieR = p.dieR_proj;
+    c.cur.ac = p.ac_cur; c.cur.ev = p.ev_cur; c.cur.sh = p.sh_cur; c.cur.dieR = p.dieR_cur;
+    c.rnew = p.rnew;
+    c.net_res = p.rnew.rf + p.rnew.rc + p.rnew.re + p.rnew.rp;
+    c.score = p.score;          // already via _proj_score (Task 4)
+}
 
-        // baseline row: the currently-worn piece (current stats, score 0).
-        if (worn)
-            body += make_stringf(
-                " - %-24s [worn]  AC %-4d EV %-4d SH %-4d dieR %.1f          score  0.00\n",
-                worn->name(DESC_PLAIN).c_str(),
-                you.armour_class_scaled(100) / 100, you.evasion_scaled(100) / 100,
-                player_displayed_shield_class(), dieR_now);
+// Render ONE domain block: a slot/weapon header line, a column header, one row per
+// candidate, the winner marked. Fills `winner` (identified, beats baseline). The shared
+// yardstick line is emitted ONCE by the dump driver, not here.
+static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
+                             const archetype_info &a, bool &have_winner, proj_winner &winner)
+{
+    (void) a;
+    have_winner = false;
+    auto fL = [](double c, double p){ return c==p ? string("-") : make_stringf("%.1f->%.1f",c,p); };
+    auto fI = [](int c, int p){ return c==p ? string("-") : make_stringf("%d->%d",c,p); };
+    string body;
 
-        vector<arm_cand> cands = _collect_slot_candidates(slot, known);
-        if (cands.empty())
+    if (dom.kind == PK_SKILL)
+    {
+        const skill_type now = _current_trained_skill(); (void) now;
+        body += "\nSKILLS\n";
+        body += make_stringf("  %-14s %-8s %-7s %-7s %-6s %-6s %-6s %-12s %-12s %8s\n",
+                    "option","lvl->proj","DPR","acc","HP","AC","EV","dieR","killR","score");
+        int wi = -1; double wbest = -1e18;
+        for (size_t i=0;i<cands.size();++i)
+            if (cands[i].score > wbest) { wbest = cands[i].score; wi = (int) i; }
+        for (size_t i=0;i<cands.size();++i)
         {
-            if (!worn)
-                body += " - (none known)\n";
-            continue;
+            const proj_cand &c = cands[i];
+            body += make_stringf("  %-14s %-8s %-7s %-7s %-6s %-6s %-6s %-12s %-12s %+8.2f%s\n",
+                        skill_name(c.sk),
+                        fL(c.cur_level,c.proj_level).c_str(),
+                        fL(c.cur.dpr,c.proj.dpr).c_str(),
+                        fI(c.cur.acc,c.proj.acc).c_str(),
+                        fI(c.cur.hp,c.proj.hp).c_str(),
+                        fI(c.cur.ac,c.proj.ac).c_str(),
+                        fI(c.cur.ev,c.proj.ev).c_str(),
+                        fL(c.cur.dieR,c.proj.dieR).c_str(),
+                        fL(c.cur.killR,c.proj.killR).c_str(),
+                        c.score, (int) i==wi ? "  <- would train" : "");
         }
-        // score identified candidates; the best identified one is the actionable winner.
-        int best_i = -1; double best_sc = 0.0001;          // must beat worn (=0) to win
-        for (size_t i = 0; i < cands.size(); ++i)
+        if (wi >= 0)
         {
-            if (!cands[i].ided)
-                continue;
-            cands[i].proj = _project_armour(cands[i].it, slot, a, worn);
-            if (cands[i].proj.score > best_sc)
-            { best_sc = cands[i].proj.score; best_i = (int) i; }
+            have_winner = true; winner.kind = PK_SKILL; winner.sk = cands[wi].sk;
+            winner.gain = cands[wi].score;
         }
-        for (size_t i = 0; i < cands.size(); ++i)
+        return body;
+    }
+
+    // --- gear domains ---
+    item_def *worn = you.equipment.get_first_slot_item(dom.slot);
+    body += make_stringf("\n%s  (%s: %s)\n", dom.title,
+                dom.kind==PK_WEAPON ? "wielded" : "worn",
+                worn ? worn->name(DESC_PLAIN).c_str() : "none");
+
+    if (dom.kind == PK_JEWEL)
+    {
+        body += make_stringf("  %-26s %-10s %8s\n", "option", "loc", "score");
+        int wi=-1; double wbest=0.0001;
+        for (size_t i=0;i<cands.size();++i)
+            if (cands[i].ided && cands[i].score > wbest) { wbest=cands[i].score; wi=(int) i; }
+        for (size_t i=0;i<cands.size();++i)
         {
-            const arm_cand &c = cands[i];
+            const proj_cand &c = cands[i];
             const string loc = c.in_inv ? "pack" : c.where.id.describe();
-            if (!c.ided)
-            {
-                body += make_stringf(
-                    " - %-24s [%s, unid -- assume +0; grabbed on explore]\n",
-                    c.it.name(DESC_PLAIN).c_str(), loc.c_str());
-                continue;
-            }
-            const arm_proj &p = c.proj;
-            string res;
-            if (p.rnew.rf) res += "rF+";
-            if (p.rnew.rc) res += "rC+";
-            if (p.rnew.re) res += "rE+";
-            if (p.rnew.rp) res += "rP+";
-            body += make_stringf(
-                " - %-24s [%s] AC %-7s EV %-7s SH %-7s dieR %.1f->%.1f %-4s score %+.2f%s\n",
-                c.real.name(DESC_PLAIN).c_str(), loc.c_str(),
-                fI(p.ac_cur, p.ac).c_str(), fI(p.ev_cur, p.ev).c_str(),
-                fI(p.sh_cur, p.sh).c_str(), p.dieR_cur, p.dieR_proj, res.c_str(),
-                p.score, (int) i == best_i ? "  <- would equip" : "");
+            if (!c.ided) { body += make_stringf("  %-26s [%s, unid -- grabbed on explore]\n",
+                                c.disp.name(DESC_PLAIN).c_str(), loc.c_str()); continue; }
+            body += make_stringf("  %-26s %-10s %8.0f%s\n",
+                        c.real.name(DESC_PLAIN).c_str(), loc.c_str(), c.score,
+                        (int) i==wi ? "  <- would wear" : "");
         }
-        if (best_i >= 0)
+        if (wi>=0){ have_winner=true; winner.kind=PK_JEWEL; winner.slot=dom.slot;
+                    winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=cands[wi].score; }
+        return body;
+    }
+
+    // PK_ARMOUR / PK_WEAPON numeric blocks.
+    const bool wpn = (dom.kind == PK_WEAPON);
+    body += wpn
+        ? make_stringf("  %-26s %-7s %-7s %-12s %8s\n","option","DPR","acc","killR","score")
+        : make_stringf("  %-26s %-8s %-8s %-8s %-12s %8s\n","option","AC","EV","SH","dieR","score");
+    int wi=-1; double wbest=0.0001;
+    for (size_t i=0;i<cands.size();++i)
+        if (cands[i].ided && cands[i].score > wbest) { wbest=cands[i].score; wi=(int) i; }
+    for (size_t i=0;i<cands.size();++i)
+    {
+        const proj_cand &c = cands[i];
+        const string loc = c.in_inv ? "pack" : c.where.id.describe();
+        if (!c.ided){ body += make_stringf("  %-26s [%s, unid -- assume +0; grabbed on explore]\n",
+                            c.disp.name(DESC_PLAIN).c_str(), loc.c_str()); continue; }
+        const char *mark = (int) i==wi ? (wpn ? "  <- would wield" : "  <- would wear") : "";
+        if (wpn)
+            body += make_stringf("  %-26s %-7s %-7s %-12s %+8.2f%s\n",
+                        c.real.name(DESC_PLAIN).c_str(),
+                        fL(c.cur.dpr,c.proj.dpr).c_str(), fI(c.cur.acc,c.proj.acc).c_str(),
+                        fL(c.cur.killR,c.proj.killR).c_str(), c.score, mark);
+        else
         {
-            arm_winner aw;
-            aw.slot = slot; aw.it = cands[best_i].real; aw.where = cands[best_i].where;
-            aw.gain = cands[best_i].proj.score;
-            s_arm_winners.push_back(aw);
+            string res;
+            if (c.rnew.rf) res+="rF+";
+            if (c.rnew.rc) res+="rC+";
+            if (c.rnew.re) res+="rE+";
+            if (c.rnew.rp) res+="rP+";
+            body += make_stringf("  %-26s %-8s %-8s %-8s %-12s %+8.2f %s%s\n",
+                        c.real.name(DESC_PLAIN).c_str(),
+                        fI(c.cur.ac,c.proj.ac).c_str(), fI(c.cur.ev,c.proj.ev).c_str(),
+                        fI(c.cur.sh,c.proj.sh).c_str(), fL(c.cur.dieR,c.proj.dieR).c_str(),
+                        c.score, res.c_str(), mark);
         }
     }
+    if (wi>=0){ have_winner=true; winner.kind=dom.kind; winner.slot=dom.slot;
+                winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=cands[wi].score; }
     return body;
 }
 
-// Recompute + cache the armor table on a real trigger: branch change, newly-seen armour,
-// or the AP_ARM_RECONSIDER_TURNS cadence. CHEAP (runs every turn): hash inventory armour
-// identities + the count of items on the CURRENT level only (a newly-seen floor piece
-// lands on the current level, so its arrival flips the signature). Whole-dungeon
-// enumeration happens only on the actual recompute, in _render_armor_table.
-static int _armour_known_sig()
+// A cheap whole-state change signature: inventory gear identity hash + current-level
+// stash count. Flips when we pick up / see / ID a piece, so the recompute fires.
+static int _gear_known_sig()
 {
     int sig = 0, n = 0;
-    for (int i = 0; i < ENDOFPACK; ++i)
+    for (int i=0;i<ENDOFPACK;++i)
     {
         const item_def &x = you.inv[i];
-        if (x.defined() && x.base_type == OBJ_ARMOUR && x.is_identified())
-        { sig ^= x.sub_type * 131 + x.plus * 17 + (int) x.brand * 7 + 9001; ++n; }
+        if (x.defined() && (x.base_type==OBJ_ARMOUR||x.base_type==OBJ_WEAPONS
+                            ||x.base_type==OBJ_JEWELLERY) && x.is_identified())
+            sig ^= x.base_type*733 + x.sub_type*131 + x.plus*17 + (int) x.brand*7 + 9001, ++n;
     }
+    const item_def *w = you.weapon(); const item_def *s = you.shield();
+    sig += (w?(int)item_attack_skill(*w):0)*3 + (s?1:0);
     text_pattern matchall(".", true);
     vector<stash_search_result> res;
     StashTrack.get_matching_stashes(matchall, res, /*curr_lev=*/true);
     for (const stash_search_result &r : res)
-        if (r.item.defined() && r.item.base_type == OBJ_ARMOUR && !r.shop)
-            ++n;
-    return sig * 1000 + n;
+        if (r.item.defined() && !r.shop) ++n;
+    return sig*1000 + n;
 }
-static void _maybe_recompute_armor(bool force)
+
+// Recompute every domain's cached table + winner. PK_WEAPON / PK_JEWEL are gated off this
+// task (Task 6 / Task 7 enable them); only PK_SKILL + PK_ARMOUR are live after Task 5.
+static void _recompute_all_domains()
 {
     if (!you.on_current_level)
         return;
-    static int last_recon = INT_MIN;
-    static int last_sig = INT_MIN;
-    static branch_type last_branch = NUM_BRANCHES;
-    int recon = 200;
-    if (const char *e = getenv("AP_ARM_RECONSIDER_TURNS"))
+    const archetype_info a = _archetype();
+    const unsigned int N = _project_xp_n();
+    vector<known_item> known; _all_known_items(known);
+    for (int di=0; di<AP_NDOM; ++di)
     {
-        const int v = atoi(e);
-        if (v > 0) recon = v;
+        const proj_domain &dom = AP_DOMAINS[di];
+        if (dom.kind==PK_WEAPON || dom.kind==PK_JEWEL)   // TODO(Task6/7): enable
+        { s_dom_table[di].clear(); s_dom_has_winner[di]=false; continue; }
+        vector<proj_cand> cands = _enumerate_domain(dom, known);
+        item_def *worn = dom.kind==PK_SKILL ? nullptr
+                                            : you.equipment.get_first_slot_item(dom.slot);
+        for (proj_cand &c : cands)
+            if (c.kind==PK_SKILL || c.ided)
+                _project_cand(dom, c, a, N, worn);
+        proj_winner w; bool hw=false;
+        s_dom_table[di] = _render_domain(dom, cands, a, hw, w);
+        s_dom_has_winner[di] = hw; if (hw) s_dom_winner[di] = w;
     }
-    const branch_type br = level_id::current().branch;
-    const int sig = _armour_known_sig();
-    if (!force && you.num_turns - last_recon < recon && sig == last_sig && br == last_branch)
-        return;
-    last_recon = you.num_turns; last_sig = sig; last_branch = br;
-    s_armor_table = _render_armor_table();
-}
-static void _append_armor_projection(string &body)
-{
-    if (!you.on_current_level)
-        return;
-    body += s_armor_table.empty() ? _render_armor_table() : s_armor_table;
 }
 
 // --- inventory lookups for the consumable policies ---
@@ -3021,19 +3056,22 @@ static bool _ap_drop_one_armour_spare()
 }
 
 // ARMOR EQUIP (default ON; AP_NO_ARMOR_PROJ disables the acting). Acts on the cached
-// per-slot winners (s_arm_winners). When safe: equip the highest-gain IDENTIFIED winner,
-// SUMMONING it into the pack if we don't already hold it (no walking); then shed every
-// unequipped armour spare. Cache is refreshed after each action so a just-equipped
-// winner is never re-summoned from a stale entry.
+// per-domain winners (s_dom_winner[] / s_dom_has_winner[], PK_ARMOUR only). When safe:
+// equip the highest-gain IDENTIFIED winner, SUMMONING it into the pack if we don't
+// already hold it (no walking); then shed every unequipped armour spare. Cache is
+// refreshed after each action so a just-equipped winner is never re-summoned stale.
+// (Temporary bridge until the unified equip policy in Task 8.)
 static command_type _policy_equip_armor()
 {
     if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile())
         return CMD_NO_CMD;
 
-    const arm_winner *best = nullptr;
-    for (const arm_winner &w : s_arm_winners)
-        if (w.gain > 0 && (!best || w.gain > best->gain))
-            best = &w;
+    const proj_winner *best = nullptr;
+    for (int di = 0; di < AP_NDOM; ++di)
+        if (s_dom_has_winner[di] && s_dom_winner[di].kind == PK_ARMOUR
+            && s_dom_winner[di].gain > 0
+            && (!best || s_dom_winner[di].gain > best->gain))
+            best = &s_dom_winner[di];
 
     // 1. Equip the winner (unless we already wear that exact piece -- guards against a
     //    stale cached winner after we just equipped it).
@@ -3055,7 +3093,7 @@ static command_type _policy_equip_armor()
                 _ap_why(make_stringf("equip projected-best %s (+%.2f survival; %s)",
                             equip_slot_name(best->slot, true), best->gain,
                             materialized ? "true-moved" : "from pack"));
-                s_armor_table = _render_armor_table();           // refresh -> no stale re-summon
+                autopilot_recompute_projections(true);           // refresh -> no stale re-summon
                 return CMD_NEXT_CMD;
             }
         }
@@ -3065,7 +3103,7 @@ static command_type _policy_equip_armor()
     if (_ap_drop_one_armour_spare())
     {
         _ap_why("drop armour spare (re-summon on demand)");
-        s_armor_table = _render_armor_table();
+        autopilot_recompute_projections(true);
         return CMD_NEXT_CMD;
     }
     return CMD_NO_CMD;
@@ -4994,15 +5032,24 @@ static void _restore_ap_state()
 
 // ---- DEBUG HARNESS: state dump + snapshot (bound to keys in main.cc) ----------
 
-// Recompute every projection domain and refresh its cached table. force=true bypasses
-// the change-signature/cadence gates (used by Ctrl-D so the dump always reflects NOW).
+// Recompute every projection domain and refresh its cached table + winner. Gated on a
+// gear/skill change signature + the AP_ARM_RECONSIDER_TURNS cadence + branch change;
+// force=true bypasses the gate (used by Ctrl-D / after an equip so the dump always
+// reflects NOW). When due: re-pick the 100% skill, then re-render every domain.
 void autopilot_recompute_projections(bool force)
 {
-    if (!you.on_current_level)
-        return;
-    if (_maybe_switch_skill(force))
-        s_skill_table = _render_skill_table();
-    _maybe_recompute_armor(force);
+    if (!you.on_current_level) return;
+    static int last_recon = INT_MIN, last_sig = INT_MIN;
+    static branch_type last_branch = NUM_BRANCHES;
+    int recon = 200;
+    if (const char *e = getenv("AP_ARM_RECONSIDER_TURNS")) { int v=atoi(e); if (v>0) recon=v; }
+    const branch_type br = level_id::current().branch;
+    const int sig = _gear_known_sig();
+    const bool due = force || you.num_turns-last_recon>=recon || sig!=last_sig || br!=last_branch;
+    if (!due) return;
+    last_recon=you.num_turns; last_sig=sig; last_branch=br;
+    _maybe_switch_skill();          // re-pick + set 100% training
+    _recompute_all_domains();       // fill every domain's cached table + winner
 }
 
 // Dump the last decision + live state to <CRAWL_AP_DEBUG_DIR>/latest.txt (atomic,
@@ -5068,8 +5115,21 @@ void autopilot_dump_state()
     body += make_stringf("standoff: %d   lure_fled: %d\n",
                 s_standoff ? 1 : 0, s_lure_fled ? 1 : 0);
 
-    _append_skill_projection(body);
-    _append_armor_projection(body);
+    {
+        const archetype_info a = _archetype();
+        int kid=0, kun=0; vector<known_item> kn; _all_known_items(kn);
+        for (const known_item &k : kn)
+            if (k.it.base_type==OBJ_ARMOUR||k.it.base_type==OBJ_WEAPONS||k.it.base_type==OBJ_JEWELLERY)
+                (k.it.is_identified()?kid:kun)++;
+        body += make_stringf(
+            "\n-- BENEFIT PROJECTION (yardstick: %s [HP%d AC%d EV%d]; "
+            "w_surv/kill/res = %.2g/%.2g/%.2g) [known: %d id + %d unid] --\n",
+            mons_type_name(a.mt,DESC_PLAIN).c_str(), a.hp, a.ac, a.ev,
+            _w("AP_W_SURVIVE","AP_SKW_SURVIVE",1.0), _w("AP_W_KILL","AP_SKW_KILL",20.0),
+            _w("AP_W_RESIST","AP_ARM_RESIST",0.5), kid, kun);
+        for (int di=0; di<AP_NDOM; ++di)
+            body += s_dom_table[di];
+    }
 
     // Atomic replace so a watching reader never sees a torn file.
     const string latest = dir + "latest.txt";
