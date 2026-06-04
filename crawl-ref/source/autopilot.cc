@@ -6489,6 +6489,19 @@ static void _persist_ap_state()
     you.props["ap_subbranch_diff"] = s_subbranch_diff;
     you.props["ap_lair_pos"] = _ser_lp(s_lair_pos);
     you.props["ap_temple_done"] = s_temple_done;
+    // NIBBLE: levels already worked + the in-progress routine (resume after reload).
+    string nb;
+    for (const level_id &l : s_nibbled)
+        nb += (nb.empty() ? "" : ",") + l.describe();
+    you.props["ap_nibbled"] = nb;
+    you.props["ap_nib_level"]      = s_nib_level.is_valid() ? s_nib_level.describe() : "";
+    you.props["ap_nib_phase"]      = s_nib_phase;
+    you.props["ap_nib_anchor"]     = make_stringf("%d,%d", s_nib_anchor.x, s_nib_anchor.y);
+    you.props["ap_nib_start_turn"] = s_nib_start_turn;
+    string nu;
+    for (const level_pos &lp : s_nib_used)
+        nu += (nu.empty() ? "" : ";") + _ser_lp(lp);
+    you.props["ap_nib_used"] = nu;
 }
 static void _restore_ap_state()
 {
@@ -6522,6 +6535,31 @@ static void _restore_ap_state()
         s_lair_pos = _parse_lp(you.props["ap_lair_pos"].get_string());
     if (you.props.exists("ap_temple_done"))
         s_temple_done = you.props["ap_temple_done"].get_bool();
+    if (you.props.exists("ap_nibbled"))
+        for (const string &t : split_string(",", you.props["ap_nibbled"].get_string()))
+            if (!t.empty())
+                s_nibbled.insert(level_id::parse_level_id(t));
+    if (you.props.exists("ap_nib_level"))
+    {
+        const string s = you.props["ap_nib_level"].get_string();
+        s_nib_level = s.empty() ? level_id() : level_id::parse_level_id(s);
+    }
+    if (you.props.exists("ap_nib_phase"))
+        s_nib_phase = you.props["ap_nib_phase"].get_int();
+    if (you.props.exists("ap_nib_anchor"))
+    {
+        const vector<string> xy = split_string(",", you.props["ap_nib_anchor"].get_string());
+        if (xy.size() == 2)
+            s_nib_anchor = coord_def(atoi(xy[0].c_str()), atoi(xy[1].c_str()));
+    }
+    if (you.props.exists("ap_nib_start_turn"))
+        s_nib_start_turn = you.props["ap_nib_start_turn"].get_int();
+    if (you.props.exists("ap_nib_used"))
+        for (const string &t : split_string(";", you.props["ap_nib_used"].get_string()))
+        {
+            const level_pos lp = _parse_lp(t);
+            if (lp.is_valid()) s_nib_used.insert(lp);
+        }
 }
 
 // ---- DEBUG HARNESS: state dump + snapshot (bound to keys in main.cc) ----------
