@@ -4576,7 +4576,113 @@ static command_type _policy_stair_nibble()
     if (!active)
         return CMD_NO_CMD;
 
-    return CMD_NO_CMD;   // phases filled in by Task 2
+    // Budget backstop: abandon (NEVER suicide) if the routine fails to converge.
+    static const int budget = []{
+        const char *e = getenv("AP_NIBBLE_BUDGET"); int v = e ? atoi(e) : 600;
+        return v > 0 ? v : 600;
+    }();
+    if (you.num_turns - s_nib_start_turn > budget)
+    {
+        _ap_why("nibble: budget exhausted -> abandon (normal explore/descend resumes)");
+        s_nibbled.insert(s_nib_level);
+        s_nib_level = level_id();
+        return CMD_NO_CMD;
+    }
+
+    static const int R = []{
+        const char *e = getenv("AP_NIBBLE_R"); int v = e ? atoi(e) : 25;
+        return v > 0 ? v : 25;
+    }();
+
+    // PHASE 1: explore the nearest frontier within R of the arrival up-stair.
+    if (s_nib_phase == NIB_CLEAR)
+    {
+        const coord_def target = _explore_target();
+        if (!target.origin() && grid_distance(target, s_nib_anchor) <= R)
+        {
+            _ap_why(make_stringf("nibble: clear radius %d around arrival @(%d,%d)",
+                                 R, s_nib_anchor.x, s_nib_anchor.y));
+            return _travel_to(target);
+        }
+        s_nib_phase = NIB_ASCEND;   // radius charted (or nothing left): this entrance is done
+    }
+
+    // PHASE 2: ascend FROM THE ARRIVAL STAIR so we land on its paired parent down-stair.
+    if (s_nib_phase == NIB_ASCEND)
+    {
+        if (you.pos() == s_nib_anchor && _is_up_stair(env.grid(you.pos())))
+        {
+            s_nib_phase = NIB_GOTONEXT;
+            _ap_why("nibble: ascend from the arrival stair to reach the next entrance");
+            return CMD_GO_UPSTAIRS;
+        }
+        if (_is_up_stair(env.grid(s_nib_anchor)) && _step_toward(s_nib_anchor) != CMD_NO_CMD)
+        {
+            _ap_why("nibble: return to the arrival stair to ascend");
+            return _travel_to(s_nib_anchor);
+        }
+        // Anchor lost/unreachable: fall back to the nearest up-stair (still a valid entrance).
+        if (_is_up_stair(env.grid(you.pos())))
+        {
+            s_nib_phase = NIB_GOTONEXT;
+            _ap_why("nibble: ascend (fallback up-stair) to reach the next entrance");
+            return CMD_GO_UPSTAIRS;
+        }
+        const coord_def up = _nearest_feat(_is_up_stair);
+        if (up.origin())
+        {
+            _ap_why("nibble: no reachable up-stair -> complete");
+            s_nibbled.insert(s_nib_level);
+            s_nib_level = level_id();
+            return CMD_NO_CMD;
+        }
+        _ap_why("nibble: walk to an up-stair to ascend");
+        return _travel_to(up);
+    }
+
+    // PHASE 3: on the parent level -- mark the entrance we just used, go to the next one.
+    if (s_nib_phase == NIB_GOTONEXT)
+    {
+        if (here != parent)
+            return CMD_NO_CMD;     // not on the parent (e.g. a shaft) -> let others act
+        if (_is_stone_down(env.grid(you.pos())))
+            s_nib_used.insert(level_pos(here, you.pos()));
+
+        coord_def best; int best_d = INT_MAX;
+        for (rectangle_iterator ri(1); ri; ++ri)
+        {
+            const coord_def p = *ri;
+            if (!env.map_knowledge(p).known()
+                || !_is_stone_down(env.map_knowledge(p).feat())
+                || s_nib_used.count(level_pos(here, p)))
+            {
+                continue;
+            }
+            const int d = grid_distance(you.pos(), p);
+            if (d < best_d && _step_toward(p) != CMD_NO_CMD)   // reachable
+            {
+                best_d = d;
+                best   = p;
+            }
+        }
+        if (best.origin())
+        {
+            _ap_why("nibble: all entrances worked -> complete");
+            s_nibbled.insert(s_nib_level);
+            s_nib_level = level_id();
+            return CMD_NO_CMD;     // normal explore/descend resumes (full-clear L, dive to L+1)
+        }
+        if (grid_distance(you.pos(), best) > 1)
+        {
+            _ap_why(make_stringf("nibble: go to next entrance down-stair @(%d,%d)",
+                                 best.x, best.y));
+            return _travel_to(best);
+        }
+        _ap_why("nibble: descend to the next entrance");
+        return CMD_GO_DOWNSTAIRS;  // -> arrival on L; arrival detection re-anchors via s_nib_arrived
+    }
+
+    return CMD_NO_CMD;
 }
 
 // SHOUT-AND-WAIT ON ARRIVAL (issue 4): the instant we descend onto a fresh, clear level
