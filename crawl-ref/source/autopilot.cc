@@ -1110,6 +1110,56 @@ static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
     return p;
 }
 
+// Project wielding `cand` (a melee weapon): content-swap the wielded item, read our
+// offense via the live getters, restore. A TWO-HANDER drops the offhand, so when a shield
+// is worn we analytically zero its SH and add back its EV penalty before computing dieR.
+static proj_stats _project_weapon_stats(const item_def &cand, const archetype_info &a,
+                                        item_def *wielded)
+{
+    proj_stats s;
+    s.hp = get_real_hp(true, false);
+    const bool two = (you.hands_reqd(cand) == HANDS_TWO);
+    const item_def *off = you.shield();
+    const bool lose_shield = two && off;
+
+    if (wielded)
+    {
+        const item_def saved = *wielded;
+        item_def tmp = cand;
+        tmp.pos = saved.pos; tmp.link = saved.link;
+        tmp.slot = saved.slot; tmp.quantity = saved.quantity;
+        *wielded = tmp;
+        s.dpr = _our_raw_dpr();
+        s.acc = _our_to_hit_pool();
+        const double od = _our_dpr_vs(a.ac, a.ev);
+        s.killR = od > 0.01 ? a.hp / od : 999.0;
+        *wielded = saved;
+    }
+    else
+    {
+        // Currently unarmed: no item_def to swap. Leave DPR/killR at current (no exact
+        // projection) -- rare for our MiFi; the act-policy will still wield via fallback.
+        s.dpr = _our_raw_dpr();
+        const double od = _our_dpr_vs(a.ac, a.ev);
+        s.killR = od > 0.01 ? a.hp / od : 999.0;
+    }
+
+    // Defences: unchanged unless we drop a shield for a 2-hander.
+    int ac = you.armour_class_scaled(100)/100;
+    int ev_scaled = you.evasion_scaled(100);
+    int raw_sh = player_shield_class(1, false);
+    if (lose_shield)
+    {
+        raw_sh -= _proj_shield_raw_sh(*off);            // remove the shield's SH
+        ev_scaled += _proj_shield_ev_pen(*off);         // remove its EV penalty (EV improves)
+        raw_sh = max(0, raw_sh); ev_scaled = max(0, ev_scaled);
+    }
+    s.ac = ac; s.ev = ev_scaled/100; s.sh = raw_sh/2;
+    const double inc = _archetype_incoming_dpr_def(a, ac, ev_scaled, raw_sh);
+    s.dieR = inc > 0.01 ? s.hp/inc : 999.0;
+    return s;
+}
+
 // =====================  UNIFIED PROJECTION MODEL  =========================
 // One renderer for every benefit domain (skills, each armour slot, weapon,
 // jewellery). A `proj_domain` is one table with one winner; `proj_cand` is one
@@ -1309,11 +1359,18 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
         c.score = _proj_score(c.cur, c.proj, 0);
         return;
     }
-    if (c.kind == PK_WEAPON || c.kind == PK_JEWEL)
+    if (c.kind == PK_JEWEL)
     {
-        c.cur = _read_stats(a);  // TODO(T6 weapon / T7 jewellery): real projection
+        c.cur = _read_stats(a);  // TODO(T7 jewellery): real heuristic score
         c.proj = c.cur;
         c.score = 0;
+        return;
+    }
+    if (c.kind == PK_WEAPON)
+    {
+        c.cur  = _read_stats(a);
+        c.proj = _project_weapon_stats(c.disp, a, worn /* = you.weapon() */);
+        c.score = _proj_score(c.cur, c.proj, 0);
         return;
     }
     // PK_ARMOUR: content-swap projection (exact occupied-slot swap; analytic if empty).
@@ -1471,11 +1528,12 @@ static void _recompute_all_domains()
     for (int di=0; di<AP_NDOM; ++di)
     {
         const proj_domain &dom = AP_DOMAINS[di];
-        if (dom.kind==PK_WEAPON || dom.kind==PK_JEWEL)   // TODO(Task6/7): enable
+        if (dom.kind==PK_JEWEL)   // TODO(Task7): enable
         { s_dom_table[di].clear(); s_dom_has_winner[di]=false; continue; }
         vector<proj_cand> cands = _enumerate_domain(dom, known);
-        item_def *worn = dom.kind==PK_SKILL ? nullptr
-                                            : you.equipment.get_first_slot_item(dom.slot);
+        item_def *worn = dom.kind==PK_SKILL  ? nullptr
+                       : dom.kind==PK_WEAPON ? you.weapon()
+                       : you.equipment.get_first_slot_item(dom.slot);
         for (proj_cand &c : cands)
             if (c.kind==PK_SKILL || c.ided)
                 _project_cand(dom, c, a, N, worn);
