@@ -1560,7 +1560,11 @@ static vector<proj_cand> _enumerate_domain(const proj_domain &dom,
 
 static int _jewellery_score(const item_def &it);   // defined below (~2884); heuristic
 static double _jewel_value(const item_def &it);     // hybrid: real proj_score, else heuristic
+static double _jewel_worn_value(const item_def &it); // value LOST removing a worn jewel
+static double _jewel_swap_gain(const item_def &cand, equipment_slot slot); // true resulting-loadout gain
 static bool _jewel_actionable(equipment_slot slot, const item_def &it);  // defined below
+static item_def *_weakest_worn_jewel(equipment_slot slot);              // defined below
+static bool _same_piece(const item_def &x, const item_def &w);          // defined below
 
 // Kind-dispatched projection filling cur/proj/score for one candidate. PK_SKILL injects
 // +N skill-points; PK_ARMOUR uses the content-swap/analytic _project_armour. PK_WEAPON
@@ -1684,11 +1688,15 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
         // free or it out-scores the weakest worn jewel). Without the actionability gate a
         // ring behind a full, higher-scoring slot (e.g. +6 ring of strength behind worn
         // protection+evasion) was falsely marked "would wear" though it never gets equipped.
+        // Winner = the non-worn IDED candidate with the highest TRUE swap gain (resulting loadout
+        // vs current). Antisymmetric, so it never ping-pongs; gain is comparable to armour/weapon.
         int wi=-1; double wbest=0.0001;
         for (size_t i=0;i<cands.size();++i)
-            if (!cands[i].worn && cands[i].ided && cands[i].score > wbest
-                && _jewel_actionable(dom.slot, cands[i].real))
-            { wbest=cands[i].score; wi=(int) i; }
+            if (!cands[i].worn && cands[i].ided)
+            {
+                const double g = _jewel_swap_gain(cands[i].real, dom.slot);
+                if (g > wbest) { wbest=g; wi=(int) i; }
+            }
         for (size_t i=0;i<cands.size();++i)
         {
             const proj_cand &c = cands[i];
@@ -1704,7 +1712,21 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
                         c.score, mark);
         }
         if (wi>=0){ have_winner=true; winner.kind=PK_JEWEL; winner.slot=dom.slot;
-                    winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=cands[wi].score; }
+                    winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=wbest; }
+        if (getenv("AP_EQUIP_DIAG"))
+        {
+            const item_def *weak = _weakest_worn_jewel(dom.slot);
+            for (size_t i=0;i<cands.size();++i)
+            {
+                const proj_cand &c = cands[i];
+                if (!c.ided) continue;
+                _runlog("EQDIAG", "%s | %s add=%.3f worn=%.3f c.score=%.3f%s%s",
+                    dom.title, c.real.name(DESC_PLAIN).c_str(),
+                    _jewel_value(c.real), _jewel_worn_value(c.real), c.score,
+                    c.worn?" [worn]":((int)i==wi?" <-WIN":""),
+                    (weak && _same_piece(*weak, c.real)) ? " {weakest-worn}" : "");
+            }
+        }
         return body;
     }
 
@@ -1745,6 +1767,27 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
     }
     if (wi>=0){ have_winner=true; winner.kind=dom.kind; winner.slot=dom.slot;
                 winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=cands[wi].score; }
+    if (getenv("AP_EQUIP_DIAG") && wpn)
+        for (size_t i=0;i<cands.size();++i)
+        {
+            const proj_cand &c = cands[i];
+            if (!c.ided) continue;
+            _runlog("EQDIAG", "%s | %s dpr %.2f->%.2f killR %.3f->%.3f score %+.3f%s berserk=%d",
+                dom.title, c.real.name(DESC_PLAIN).c_str(),
+                c.cur.dpr, c.proj.dpr, c.cur.killR, c.proj.killR, c.score,
+                c.worn?" [worn]":((int)i==wi?" <-WIN":""), (int) you.berserk());
+        }
+    if (getenv("AP_EQUIP_DIAG") && !wpn)
+        for (size_t i=0;i<cands.size();++i)
+        {
+            const proj_cand &c = cands[i];
+            if (!c.ided) continue;
+            _runlog("EQDIAG", "%s | %s AC %d->%d EV %d->%d dieR %.3f->%.3f resNEW(%s%s%s%s) score %+.3f%s",
+                dom.title, c.real.name(DESC_PLAIN).c_str(),
+                c.cur.ac, c.proj.ac, c.cur.ev, c.proj.ev, c.cur.dieR, c.proj.dieR,
+                c.rnew.rf?"F":"", c.rnew.rc?"C":"", c.rnew.re?"E":"", c.rnew.rp?"P":"",
+                c.score, c.worn?" [worn]":((int)i==wi?" <-WIN":""));
+        }
     return body;
 }
 
@@ -3825,17 +3868,46 @@ static item_def *_weakest_worn_jewel(equipment_slot slot)
     return worst;
 }
 
-// A jewel winner is ACTIONABLE only if its slot has a free socket, or it out-scores the
-// weakest jewel currently worn in that slot. Without this gate a higher-scored-but-unwearable
-// ring (full slot, worn rings score higher) is materialized, fails the room check, is dropped
-// as a spare, then re-enumerated as a candidate and re-picked -> an infinite materialize/drop
-// spin (seed 1 D:6: a +6 ring of strength behind a ring slot full of protection+evasion).
+// TRUE gain of equipping a non-worn jewel into `slot`: the score of the loadout we would END UP
+// with, vs the current one. For a free socket that is just the ring's add value; for a FULL slot
+// it is adding the ring AND removing the weakest worn one it displaces, scored as ONE net change.
+//
+// Why net (not add-value): a combat ring's marginal "add" value (proj_score of adding it on top of
+// the current rings) is systematically HIGHER than its "worn" value (proj_score of removing it),
+// because AC and EV complement each other in survival (dieR = hp/incoming is convex) -- so a ring is
+// worth more on a higher-defence baseline. Picking the winner by add-value ignored the displaced
+// ring's loss, so two rings (e.g. +4 protection vs +5 evasion behind a kept +6 strength) each looked
+// like a gain in BOTH directions and ping-ponged forever -> XP-starved watchdog suicide at D:8. The
+// resulting-loadout score is antisymmetric (swapping back scores exactly the negative), so only the
+// genuinely better loadout has positive gain and it sticks. This matches the armour/weapon semantics.
+static double _jewel_swap_gain(const item_def &cand, equipment_slot slot)
+{
+    int cs,cd,ca,ce,cl;
+    const bool cand_combat = _jewel_combat_deltas(cand, cs,cd,ca,ce,cl);
+    if (_jewel_slot_free(slot))
+        return _jewel_value(cand);                    // empty socket: pure add value
+    const item_def *weak = _weakest_worn_jewel(slot);
+    if (!weak)
+        return _jewel_value(cand);
+    int ws,wd,wa,we,wl;
+    const bool weak_combat = _jewel_combat_deltas(*weak, ws,wd,wa,we,wl);
+    if (cand_combat && weak_combat)
+    {
+        const archetype_info a = _archetype();
+        return _proj_score(_read_stats(a),           // current -> (current - weak + cand)
+                           _stats_with_jewel(a, cs-ws, cd-wd, ca-wa, ce-we, cl-wl), 0);
+    }
+    // Mixed kinds (one is a resist/utility ring on the fixed heuristic scale): fall back to the
+    // add-vs-remove comparison -- both terms are baseline-independent enough not to ping-pong.
+    return _jewel_value(cand) - _jewel_worn_value(*weak);
+}
+
+// A jewel winner is ACTIONABLE only if equipping it is a real improvement: a free socket (pure add
+// value > 0) or a swap whose resulting loadout out-scores the current one. Same comparator as the
+// winner pick + the act gate, so all three agree (no materialize/drop spin, no A<->B ping-pong).
 static bool _jewel_actionable(equipment_slot slot, const item_def &it)
 {
-    if (_jewel_slot_free(slot))
-        return true;
-    const item_def *weak = _weakest_worn_jewel(slot);
-    return weak && _jewel_value(it) > _jewel_worn_value(*weak);
+    return _jewel_swap_gain(it, slot) > 0.0;
 }
 
 // UNIFIED GEAR ACT (default ON; AP_NO_ARMOR_PROJ disables). Acts on the cached per-domain
@@ -3845,42 +3917,14 @@ static bool _jewel_actionable(equipment_slot slot, const item_def &it)
 // decision so no other domain re-fills the slot first). Then drop one spare per base type so
 // the pack converges to equipped gear only. Caches refresh after each action so a just-
 // equipped winner is never re-acted from a stale entry.
-// Equip oscillation breaker. The benefit projection can rate a one-slot A<->B swap as a GAIN in
-// BOTH directions (add-value vs removal-value asymmetry, or EV / diminishing-return nonlinearity),
-// so equip_gear would flip the same slot forever -- standing still, earning no XP -> the progress
-// watchdog SUICIDES the run (observed as a +4.38<->+4.74 ring / scale-mail-of-death churn at D:8).
-// If we are about to RE-equip an item we equipped very recently (it must therefore have been
-// displaced since), we are cycling: refuse the swap and let the rest of the cascade make real
-// progress. Items never recently equipped (a genuinely new/better piece) are unaffected, so real
-// upgrades still happen; only the degenerate back-and-forth is suppressed. _equip_note() records an
-// actual equip; _equip_cycling() both prunes stale entries and reports a repeat.
-static vector<pair<string,int>> s_equip_recent;   // (item signature, num_turns when equipped)
-
-static bool _equip_cycling(const item_def &it)
-{
-    const string sig = it.name(DESC_PLAIN, false, true);
-    bool cycling = false;
-    vector<pair<string,int>> kept;
-    for (const auto &e : s_equip_recent)
-        if (you.num_turns - e.second <= 100)      // an oscillation fires ~1 swap/turn; a real
-        {                                          // later re-equip is far apart -> pruned out
-            if (e.first == sig)
-                cycling = true;
-            kept.push_back(e);
-        }
-    s_equip_recent.swap(kept);
-    return cycling;
-}
-static void _equip_note(const item_def &it)
-{
-    s_equip_recent.push_back({ it.name(DESC_PLAIN, false, true), you.num_turns });
-    if (s_equip_recent.size() > 12)
-        s_equip_recent.erase(s_equip_recent.begin());
-}
-
 static command_type _policy_equip_gear()
 {
-    if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile())
+    // Never fiddle with gear while BERSERK: the game itself forbids wield/wear/take-off during a
+    // rage (our low-level equip APIs were bypassing that), AND the DPR/to-hit projection is
+    // self-inconsistent under berserk (a content-swapped weapon reads a different attack delay /
+    // to-hit than the live one, so the WORN weapon scores non-zero against itself -> a war-axe<->
+    // hand-axe wield wobble for the berserk's duration). Wait it out; choices are stable once calm.
+    if (getenv("AP_NO_ARMOR_PROJ") || _nearest_hostile() || you.berserk())
         return CMD_NO_CMD;
 
     // Pick the highest-gain actionable winner. Survival gear (armour/weapon, scored in
@@ -3919,15 +3963,6 @@ static command_type _policy_equip_gear()
                             : you.equipment.get_first_slot_item(best->slot);
         if (!(cur && _same_piece(*cur, best->it)))     // not already wearing/wielding it
         {
-            // Oscillation guard: refuse to re-equip something we just had on (A<->B churn).
-            if (_equip_cycling(best->it))
-            {
-                _ap_why(make_stringf("equip: %s would re-swap (oscillation) -> hold gear",
-                                     best->it.name(DESC_PLAIN, false, true).c_str()));
-                _runlog("EQUIP", "suppress oscillating swap to %s (proj gain +%.2f)",
-                        best->it.name(DESC_PLAIN, false, true).c_str(), best->gain);
-                return CMD_NO_CMD;   // yield -> explore/descend make real progress, no churn
-            }
             // Resolve the winner in the pack -- true-moving it in if not held -- BEFORE
             // shedding any blocker, so a stale/failed materialize can never leave us with a
             // bare slot (shield off / ring out) and nothing equipped.
@@ -3955,7 +3990,9 @@ static command_type _policy_equip_gear()
                 else if (best->kind == PK_JEWEL && !_jewel_slot_free(best->slot))
                 {
                     item_def *weak = _weakest_worn_jewel(best->slot);
-                    if (weak && _jewel_value(best->it) > _jewel_worn_value(*weak))
+                    // Same swap-gain test as the winner pick: shed the weakest worn jewel only if
+                    // the RESULTING loadout actually scores higher (antisymmetric -> no A<->B churn).
+                    if (weak && _jewel_swap_gain(best->it, best->slot) > 0.0)
                     {
                         const string wn = weak->name(DESC_PLAIN, false, true);
                         unequip_item(*weak, false, false);
@@ -3966,7 +4003,6 @@ static command_type _policy_equip_gear()
                 }
                 if (room && try_equip_item(you.inv[idx]))
                 {
-                    _equip_note(best->it);   // record this equip for the oscillation breaker
                     _ap_why(make_stringf("equip projected-best %s (+%.2f; %s)",
                                 best->kind == PK_WEAPON ? "weapon"
                                     : equip_slot_name(best->slot, true),
