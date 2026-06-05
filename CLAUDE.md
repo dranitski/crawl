@@ -220,3 +220,6 @@ cleanly, never suicides) → **`stair_first`**
   abandoning the routine, default 600).
 - **Diagnostics (→ telemetry):** `AP_SPIN_DIAG`, `AP_COMBAT_DIAG`, `AP_DESCEND_DIAG`, `AP_MAPDUMP`,
   `AP_ALTARDUMP`, `CRAWL_AP_NOMODEL` (verify the fight model is RNG-free), `CRAWL_AUTOPILOT_LOG`.
+- **Equip projection (→ run-log, `CRAWL_AP_RUNLOG`):** `AP_EQUIP_DIAG` logs every gear-domain
+  candidate's `dieR/killR/score` (+ armour resist pips, + jewel add/worn value, + berserk flag) each
+  recompute — the tool that root-caused the ring-swap (add-vs-worn baseline) + weapon-berserk churns.
