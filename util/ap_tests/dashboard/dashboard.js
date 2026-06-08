@@ -41,7 +41,7 @@ async function tick() {
 function render(d) {
   renderHandoff(d);
   renderProjection(d.projection || []);
-  renderList('monsters', d.monsters || [], 'FEATURE-4');
+  renderMonsters(d.monsters || []);
   renderList('spawns', d.spawns || [], 'FEATURE-5');
   renderRaw(d.raw || {});
 }
@@ -163,7 +163,50 @@ function markLabel(mark, worn) {
   return '';
 }
 
-// ---------- PANEL 3/4: monsters / spawns (graceful, forward-compatible) ----------
+// ---------- PANEL 3: per-monster fight projection (FEATURE-4) ----------
+// One row per hostile in LOS, already ordered most-dangerous-first by the autopilot
+// fight model. Verdict cell is color-coded (green win / yellow risky / red lose);
+// the unique row is bolded. Empty -> the FEATURE-4 placeholder.
+function renderMonsters(arr) {
+  const root = $('monsters');
+  root.innerHTML = '';
+  if (!arr || !arr.length) {
+    root.innerHTML = '<div class="muted">no data (FEATURE-4 placeholder)</div>';
+    return;
+  }
+  const tbl = document.createElement('table');
+  tbl.className = 'proj mons';
+  tbl.innerHTML =
+    '<thead><tr><th>name</th><th class="num">dist</th><th class="num">HD</th>' +
+    '<th class="num">our DPR</th><th class="num">inc DPR</th>' +
+    '<th class="num">TTK</th><th class="num">TTD</th><th>verdict</th></tr></thead>';
+  const tb = document.createElement('tbody');
+  arr.forEach((mo) => {
+    const tr = document.createElement('tr');
+    if (mo.unique) tr.className = 'mon-unique';
+    const tags = [];
+    if (mo.unique) tags.push('unique');
+    if (mo.ranged) tags.push('ranged');
+    if (mo.flags) tags.push(mo.flags);
+    const tagHtml = tags.length ? ' <span class="tag">' + esc(tags.join(' ')) + '</span>' : '';
+    const v = String(mo.verdict || '');
+    const vcls = v === 'win' ? 'v-win' : v === 'lose' ? 'v-lose' : 'v-risky';
+    tr.innerHTML =
+      '<td>' + esc(mo.name) + tagHtml + '</td>' +
+      '<td class="num">' + esc(String(mo.dist)) + '</td>' +
+      '<td class="num">' + esc(String(mo.hd)) + '</td>' +
+      '<td class="num">' + num(mo.our_dpr) + '</td>' +
+      '<td class="num">' + num(mo.incoming_dpr) + '</td>' +
+      '<td class="num">' + esc(String(mo.turns_to_kill)) + '</td>' +
+      '<td class="num">' + esc(String(mo.turns_to_die)) + '</td>' +
+      '<td class="verdict ' + vcls + '">' + esc(v) + '</td>';
+    tb.appendChild(tr);
+  });
+  tbl.appendChild(tb);
+  root.appendChild(tbl);
+}
+
+// ---------- PANEL 4: spawns (graceful, forward-compatible) ----------
 function renderList(id, arr, feature) {
   const root = $(id);
   root.innerHTML = '';

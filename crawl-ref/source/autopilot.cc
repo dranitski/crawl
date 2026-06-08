@@ -7212,6 +7212,111 @@ static string _handoff_trigger(const string &reason)
     return "";
 }
 
+// FEATURE-4: per-monster fight projection (dashboard panel 3). Build the state.json
+// "monsters" array by running the EXISTING RNG-free fight model over every HOSTILE in
+// LOS (harmless firewood/butterflies skipped, per _ap_harmless). For each foe emit our
+// single-target DPR, its incoming DPR, turns-to-kill / turns-to-die, a win/risky/lose
+// verdict derived from the SAME clear-vs-die margin _eval_fight/_ap_danger use (so the
+// panel agrees with the handoff trigger), plus unique/ranged flags. The array is ordered
+// most-dangerous-first. Numbers reuse the model primitives -- NO second damage model.
+struct mon_proj
+{
+    string name, flags;
+    int    dist = 0, hd = 0;
+    double our_dpr = 0.0, incoming_dpr = 0.0;
+    double clear_rounds = 0.0, die_rounds = 0.0;
+    int    ttk = 0;             // ceil(monster_hp / our_dpr); 999 if we cannot hurt it
+    int    ttd = -1;            // ceil(our_hp / incoming_dpr); -1 == "inf" (it cannot hurt us)
+    const char *verdict = "win";
+    bool   unique = false, ranged = false;
+    double threat = 0.0;        // sort key (most dangerous first)
+};
+static string _ap_monsters_json()
+{
+    vector<mon_proj> mons;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || _ap_harmless(m))
+        {
+            continue;
+        }
+        mon_proj p;
+        p.name   = m->name(DESC_PLAIN);
+        p.dist   = grid_distance(you.pos(), m->pos());
+        p.hd     = m->get_hit_dice();
+        p.unique = mons_is_unique(m->type);
+        p.ranged = _ranged_threat(m);
+
+        // Our DPR vs THIS foe (single target -- no cleave): same swing/speed/hit-chance
+        // primitives the pack model uses, just not summed over the pack.
+        p.our_dpr = _our_swings_per_round()
+                    * _post_ac(_our_swing_damage(), m->armour_class())
+                    * _our_hit_chance(m);
+        // Its incoming DPR vs us: melee + the single highest-expected spell/ranged option.
+        const incoming_magic mag = _incoming_magic_dpr(m);
+        p.incoming_dpr = _incoming_melee_dpr(m) + mag.unavoidable + mag.avoidable;
+
+        p.clear_rounds = p.our_dpr > 0.01 ? m->hit_points / p.our_dpr : 999.0;
+        p.die_rounds   = p.incoming_dpr > 0.01 ? you.hp / p.incoming_dpr : 999.0;
+        p.ttk = p.our_dpr > 0.01
+                ? (int) ceil(m->hit_points / p.our_dpr) : 999;
+        p.ttd = p.incoming_dpr > 0.01
+                ? (int) ceil(you.hp / p.incoming_dpr) : -1;
+
+        // Verdict from the SAME clear-vs-die margin _eval_fight uses (margin 1.5): we
+        // must clear it well before it clears us to call it a win. A unique is never a
+        // comfortable auto-win in copilot mode (it triggers a handoff), so cap it at
+        // "risky" -- keeps the panel consistent with the AP_HANDOFF_UNIQUE trigger.
+        if (p.clear_rounds * 1.5 < p.die_rounds)      p.verdict = "win";
+        else if (p.clear_rounds >= p.die_rounds)      p.verdict = "lose";
+        else                                          p.verdict = "risky";
+        if (p.unique && !strcmp(p.verdict, "win"))    p.verdict = "risky";
+
+        if (m->is_actual_spellcaster() || m->has_spells()) p.flags += "caster ";
+        if (m->is_priest())                                p.flags += "priest ";
+        if (_is_kiter(m))                                  p.flags += "kiter ";
+        if (mons_is_fleeing(*m))                           p.flags += "fleeing ";
+        if (m->asleep())                                   p.flags += "asleep ";
+        if (m->berserk())                                  p.flags += "berserk ";
+        if (!p.flags.empty()) p.flags.pop_back();   // trim trailing space
+
+        // Sort key: most dangerous first. A lost/risky fight outranks a won one; uniques
+        // float to the top; ties break on raw incoming DPR then proximity.
+        const double vrank = !strcmp(p.verdict, "lose") ? 2000.0
+                           : !strcmp(p.verdict, "risky") ? 1000.0 : 0.0;
+        p.threat = vrank + (p.unique ? 5000.0 : 0.0)
+                   + p.incoming_dpr + (10 - min(10, p.dist));
+        mons.push_back(p);
+    }
+    sort(mons.begin(), mons.end(),
+         [](const mon_proj &a, const mon_proj &b) { return a.threat > b.threat; });
+
+    auto jnum = [](double v){ return make_stringf("%.4g", v); };
+    string j = "[";
+    for (size_t i = 0; i < mons.size(); ++i)
+    {
+        const mon_proj &p = mons[i];
+        if (i) j += ",";
+        j += "{";
+        j += "\"name\":" + _json_str(p.name) + ",";
+        j += make_stringf("\"dist\":%d,\"hd\":%d,", p.dist, p.hd);
+        j += "\"our_dpr\":" + jnum(p.our_dpr) + ",";
+        j += "\"incoming_dpr\":" + jnum(p.incoming_dpr) + ",";
+        j += make_stringf("\"turns_to_kill\":%d,", p.ttk);
+        if (p.ttd < 0) j += "\"turns_to_die\":\"inf\",";
+        else           j += make_stringf("\"turns_to_die\":%d,", p.ttd);
+        j += "\"verdict\":" + _json_str(p.verdict) + ",";
+        j += make_stringf("\"unique\":%s,\"ranged\":%s,",
+                          p.unique ? "true" : "false", p.ranged ? "true" : "false");
+        j += "\"flags\":" + _json_str(p.flags);
+        j += "}";
+    }
+    j += "]";
+    return j;
+}
+
 // FEATURE-2: serialize ONE structured state.json (the dashboard data document) into
 // CRAWL_AP_DEBUG_DIR, ATOMICALLY (tmp + rename, so a poller never reads a torn file).
 // One top-level key per dashboard panel; numbers/marks are the SAME ones the text
@@ -7298,8 +7403,9 @@ static void _ap_write_handoff_state(const string &reason)
     }
     j += "],";
 
-    // -- monsters / spawns: empty placeholders (FEATURE-4 / FEATURE-5 fill these) --
-    j += "\"monsters\":[],";
+    // -- monsters (FEATURE-4): per-hostile fight projection, most-dangerous-first --
+    j += "\"monsters\":" + _ap_monsters_json() + ",";
+    // -- spawns: empty placeholder (FEATURE-5 fills this) --
     j += "\"spawns\":[],";
 
     // -- raw: the debug panel (config knobs in effect + nav-memory + current decision) --

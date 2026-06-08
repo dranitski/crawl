@@ -138,6 +138,13 @@ table.proj tr.unid td { opacity: .75; }
 .mk.wield { background: var(--orange); color: #1a0d04; }
 .mk.wornm { background: var(--panel2); color: var(--muted); font-weight: 400; }
 
+/* PANEL 3 — per-monster fight projection */
+table.proj.mons tr.mon-unique td { font-weight: 700; }
+table.proj td.verdict { font-weight: 700; text-align: center; text-transform: uppercase; font-size: 11px; }
+table.proj td.verdict.v-win   { color: var(--green); }
+table.proj td.verdict.v-risky { color: var(--yellow); }
+table.proj td.verdict.v-lose  { color: var(--red); }
+
 /* PANEL 5 */
 #raw details {
   background: var(--panel2); border: 1px solid var(--border);

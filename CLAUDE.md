@@ -53,7 +53,7 @@ used). Tune by hand against live play, not the frozen suite.
   obj, threats_summary) · **`projection`** (array of the 10 benefit-projection domains, each
   {domain,kind,yardstick,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
-  match) · **`monsters`**:[] (FEATURE-4 placeholder) · **`spawns`**:[] (FEATURE-5 placeholder) ·
+  match) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags}` · **`spawns`**:[] (FEATURE-5 placeholder) ·
   **`raw`** (config knobs, nav summary, current decision) · **`latest_txt`** (the latest.txt dump
   verbatim, as a string).
 - **Serving:** small Node static server under `util/ap_tests/dashboard/` (`bunx http-server` or a
