@@ -1,0 +1,252 @@
+'use strict';
+// Crawl autopilot dashboard — vanilla JS, no framework, no build step.
+// Polls /state.json (served live from the autopilot debug dir) and re-renders
+// only when the document changes. Each panel reads its own top-level key.
+
+const $ = (id) => document.getElementById(id);
+
+let pollTimer = null;
+let lastSig = null;        // change-detect signature (turn + reason + active)
+let pollMs = 1000;
+
+function setConn(state, text) {
+  const el = $('conn');
+  el.className = 'conn ' + state;
+  el.textContent = text;
+}
+
+async function tick() {
+  try {
+    const r = await fetch('/state.json', { cache: 'no-store' });
+    const data = await r.json();
+    if (data && data._dashboard_error) {
+      setConn('waiting', 'waiting for state.json (no handoff yet)');
+      return;
+    }
+    // Re-render only on change.
+    const m = data.meta || {};
+    const h = data.handoff || {};
+    const sig = [m.turn, m.seed, h.active, h.reason, (data.latest_txt || '').length].join('|');
+    if (sig !== lastSig) {
+      lastSig = sig;
+      render(data);
+    }
+    const ts = new Date().toLocaleTimeString();
+    setConn('ok', 'live · turn ' + (m.turn != null ? m.turn : '?') + ' · ' + ts);
+  } catch (e) {
+    setConn('err', 'fetch error: ' + e.message);
+  }
+}
+
+function render(d) {
+  renderHandoff(d);
+  renderProjection(d.projection || []);
+  renderList('monsters', d.monsters || [], 'FEATURE-4');
+  renderList('spawns', d.spawns || [], 'FEATURE-5');
+  renderRaw(d.raw || {});
+}
+
+// ---------- PANEL 1: handoff + state ----------
+function renderHandoff(d) {
+  const h = d.handoff || {};
+  const m = d.meta || {};
+
+  const banner = $('banner');
+  if (h.active) {
+    banner.className = 'banner running';
+    banner.textContent = '● COPILOT RUNNING';
+  } else {
+    banner.className = 'banner paused';
+    const trig = h.trigger ? ' (' + h.trigger + ')' : '';
+    banner.textContent = '⏸ PAUSED: ' + (h.reason || 'unknown') + trig;
+  }
+
+  $('meta').innerHTML = [
+    field('place', m.place), field('turn', m.turn),
+    field('seed', m.seed), field('ts', m.ts),
+  ].join('');
+
+  // HP bar, color-coded by pct.
+  const pct = m.hp_pct != null ? m.hp_pct : 0;
+  const bar = $('hpbar');
+  bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+  bar.className = 'hpbar ' + (pct <= 40 ? 'crit' : pct <= 70 ? 'warn' : 'ok');
+  $('hp-label').textContent =
+    'HP ' + (m.hp != null ? m.hp : '?') + ' / ' + (m.mhp != null ? m.mhp : '?') + '  (' + pct + '%)';
+
+  // Status chips — only the true flags.
+  const sf = h.status_flags || {};
+  const chips = $('status-chips');
+  chips.innerHTML = '';
+  const flags = ['mesmerised', 'confused', 'paralysed', 'petrifying', 'berserk', 'slowed', 'poisoned'];
+  const active = flags.filter((f) => sf[f]);
+  if (sf.code) chips.appendChild(chip('code: ' + sf.code, 'code'));
+  active.forEach((f) => chips.appendChild(chip(f, 'bad')));
+  if (!active.length && !sf.code) chips.appendChild(chip('no afflictions', 'muted'));
+
+  // Threats.
+  const t = h.threats_summary || {};
+  const tdiv = $('threats');
+  if (t.n != null) {
+    const list = (t.nearest_list || []).map((s) => '<span class="threat">' + esc(s) + '</span>').join(' ');
+    tdiv.innerHTML =
+      '<div class="threats-head">threats: <b>' + t.n + '</b>' +
+      ' · adj ' + (t.adjacent || 0) + ' · nearest ' + (t.nearest || 0) +
+      ' · max ' + (t.max_threat || 0) + ' · sum ' + (t.sum_threat || 0) + '</div>' +
+      '<div class="threats-list">' + (list || '<span class="muted">none</span>') + '</div>';
+  } else {
+    tdiv.innerHTML = '<span class="muted">no threat data</span>';
+  }
+
+  $('latest-txt').textContent = d.latest_txt || '(no decision dump)';
+}
+
+// ---------- PANEL 2: gear / skill projection ----------
+function renderProjection(proj) {
+  const root = $('proj-tables');
+  root.innerHTML = '';
+  if (!proj.length) {
+    root.innerHTML = '<div class="muted">no projection data</div>';
+    return;
+  }
+  proj.forEach((dom) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'dom';
+
+    const cap = document.createElement('div');
+    cap.className = 'dom-cap';
+    cap.innerHTML = '<span class="dom-name">' + esc(dom.domain) + '</span>' +
+      '<span class="dom-yard">yardstick: ' + esc(dom.yardstick || '—') + '</span>';
+    wrap.appendChild(cap);
+
+    if (!dom.rows || !dom.rows.length) {
+      const e = document.createElement('div');
+      e.className = 'muted dom-empty';
+      e.textContent = 'no candidates';
+      wrap.appendChild(e);
+      root.appendChild(wrap);
+      return;
+    }
+
+    const tbl = document.createElement('table');
+    tbl.className = 'proj';
+    tbl.innerHTML =
+      '<thead><tr><th>name</th><th>loc</th><th class="num">dieR</th>' +
+      '<th class="num">killR</th><th class="num">score</th><th>mark</th></tr></thead>';
+    const tb = document.createElement('tbody');
+    dom.rows.forEach((r) => {
+      const tr = document.createElement('tr');
+      const acted = r.mark && r.mark.indexOf('would_') === 0;
+      if (acted) tr.className = 'acted';
+      else if (r.worn) tr.className = 'worn';
+      if (!r.ided) tr.classList.add('unid');
+      tr.innerHTML =
+        '<td>' + (acted ? '➜ ' : '') + esc(r.name) + (r.ided ? '' : ' <span class="tag">unid</span>') + '</td>' +
+        '<td class="loc">' + esc(r.loc || '') + '</td>' +
+        '<td class="num">' + num(r.dieR) + '</td>' +
+        '<td class="num">' + num(r.killR) + '</td>' +
+        '<td class="num">' + num(r.score) + '</td>' +
+        '<td>' + markLabel(r.mark, r.worn) + '</td>';
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);
+    wrap.appendChild(tbl);
+    root.appendChild(wrap);
+  });
+}
+
+function markLabel(mark, worn) {
+  if (mark === 'would_train') return '<span class="mk train">would train</span>';
+  if (mark === 'would_wear') return '<span class="mk wear">would wear</span>';
+  if (mark === 'would_wield') return '<span class="mk wield">would wield</span>';
+  if (mark === 'worn' || worn) return '<span class="mk wornm">worn</span>';
+  return '';
+}
+
+// ---------- PANEL 3/4: monsters / spawns (graceful, forward-compatible) ----------
+function renderList(id, arr, feature) {
+  const root = $(id);
+  root.innerHTML = '';
+  if (!arr || !arr.length) {
+    root.innerHTML = '<div class="muted">no data (' + feature + ' placeholder)</div>';
+    return;
+  }
+  // Forward-compatible: render whatever keys the objects carry.
+  const cols = Object.keys(arr[0]);
+  const tbl = document.createElement('table');
+  tbl.className = 'proj';
+  tbl.innerHTML = '<thead><tr>' + cols.map((c) => '<th>' + esc(c) + '</th>').join('') + '</tr></thead>';
+  const tb = document.createElement('tbody');
+  arr.forEach((o) => {
+    tb.innerHTML += '<tr>' + cols.map((c) => '<td>' + esc(String(o[c])) + '</td>').join('') + '</tr>';
+  });
+  tbl.appendChild(tb);
+  root.appendChild(tbl);
+}
+
+// ---------- PANEL 5: raw vars ----------
+function renderRaw(raw) {
+  const root = $('raw');
+  root.innerHTML = '';
+  const sections = ['config', 'nav', 'decision'];
+  sections.forEach((k) => {
+    if (!(k in raw)) return;
+    const det = document.createElement('details');
+    det.open = (k === 'decision');
+    const sum = document.createElement('summary');
+    sum.textContent = k;
+    det.appendChild(sum);
+    const pre = document.createElement('pre');
+    pre.className = 'raw-json';
+    pre.textContent = JSON.stringify(raw[k], null, 2);
+    det.appendChild(pre);
+    root.appendChild(det);
+  });
+  // Any extra keys we didn't anticipate.
+  Object.keys(raw).filter((k) => sections.indexOf(k) < 0).forEach((k) => {
+    const det = document.createElement('details');
+    const sum = document.createElement('summary');
+    sum.textContent = k;
+    det.appendChild(sum);
+    const pre = document.createElement('pre');
+    pre.className = 'raw-json';
+    pre.textContent = JSON.stringify(raw[k], null, 2);
+    det.appendChild(pre);
+    root.appendChild(det);
+  });
+  if (!root.children.length) root.innerHTML = '<div class="muted">no raw data</div>';
+}
+
+// ---------- helpers ----------
+function field(k, v) {
+  return '<span class="kv"><span class="k">' + esc(k) + '</span>' +
+    '<span class="v">' + esc(v == null ? '—' : String(v)) + '</span></span>';
+}
+function chip(text, cls) {
+  const s = document.createElement('span');
+  s.className = 'chip ' + (cls || '');
+  s.textContent = text;
+  return s;
+}
+function num(v) {
+  if (v == null || v === '') return '—';
+  const n = Number(v);
+  if (!isFinite(n)) return esc(String(v));
+  return (Math.round(n * 100) / 100).toString();
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// ---------- boot ----------
+function startPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  tick();
+  pollTimer = setInterval(tick, pollMs);
+}
+$('poll-int').addEventListener('change', (e) => {
+  pollMs = parseInt(e.target.value, 10) || 1000;
+  startPolling();
+});
+startPolling();

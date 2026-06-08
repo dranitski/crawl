@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crawl Autopilot Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="topbar">
+    <span class="brand">⚔ Crawl Copilot Dashboard</span>
+    <span id="conn" class="conn">connecting…</span>
+    <label class="poll">poll
+      <select id="poll-int">
+        <option value="500">0.5s</option>
+        <option value="1000" selected>1s</option>
+        <option value="2000">2s</option>
+        <option value="5000">5s</option>
+      </select>
+    </label>
+  </header>
+
+  <main id="grid">
+    <!-- PANEL 1 — handoff + state -->
+    <section class="panel" id="panel-handoff">
+      <h2>1 · Handoff &amp; State</h2>
+      <div id="banner" class="banner">—</div>
+      <div id="meta" class="meta-row"></div>
+      <div id="hpbar-wrap" class="hpbar-wrap">
+        <div id="hpbar" class="hpbar"></div>
+        <span id="hp-label" class="hp-label"></span>
+      </div>
+      <div id="status-chips" class="chips"></div>
+      <div id="threats" class="threats"></div>
+      <h3>latest.txt (decision dump)</h3>
+      <pre id="latest-txt" class="latest">—</pre>
+    </section>
+
+    <!-- PANEL 2 — gear / skill projection -->
+    <section class="panel" id="panel-proj">
+      <h2>2 · Gear / Skill Projection</h2>
+      <div id="proj-tables"></div>
+    </section>
+
+    <!-- PANEL 3 — monsters (FEATURE-4 placeholder) -->
+    <section class="panel" id="panel-monsters">
+      <h2>3 · Monsters (LOS)</h2>
+      <div id="monsters"></div>
+    </section>
+
+    <!-- PANEL 4 — spawns (FEATURE-5 placeholder) -->
+    <section class="panel" id="panel-spawns">
+      <h2>4 · Branch Spawn Table</h2>
+      <div id="spawns"></div>
+    </section>
+
+    <!-- PANEL 5 — raw vars -->
+    <section class="panel" id="panel-raw">
+      <h2>5 · Raw Autopilot Vars</h2>
+      <div id="raw"></div>
+    </section>
+  </main>
+
+  <script src="dashboard.js"></script>
+</body>
+</html>
