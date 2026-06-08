@@ -790,6 +790,30 @@ static bool _handoff_on(const char *name)
                  && (v[1] == 'f' || v[1] == 'F')));  // off/Off
 }
 
+// FEATURE-6: the win-at-all-costs / rune-progress solo-runner tactics (rune_rush,
+// hunt_unique-to-death incl. cross-level pursuit, unique_reset, and the aggressive
+// Might/Haste-on-a-unique spend in the buff policy) are DEMOTED under the copilot
+// pivot: their trigger conditions are now danger -> handoff (the FEATURE-1
+// _ap_danger() gate hands the keyboard to the player on a hostile unique). They do
+// NOT fire autonomously in normal copilot operation. The code is kept, gated behind
+// an explicit re-enable knob that DEFAULTS OFF -- the INVERSE of the AP_HANDOFF_*
+// "default-ON, set to DISABLE" convention: here unset => OFF, set to a true-ish value
+// (AP_HUNT=1 / AP_UNIQUE_RESET=1 / AP_RUNE_RUSH=1) brings the legacy tactic back for
+// unattended/legacy -autopilot sweeps. Crucially this is independent of the handoff
+// toggles, so even if a user disables AP_HANDOFF_UNIQUE the demoted tactic still does
+// not fire unless its OWN re-enable knob is set.
+static bool _legacy_tactic_on(const char *name)
+{
+    const char *v = getenv(name);
+    if (!v)
+        return false;                      // unset => OFF (demoted)
+    return !(v[0] == '\0' || v[0] == '0'
+             || v[0] == 'n' || v[0] == 'N'
+             || v[0] == 'f' || v[0] == 'F'
+             || ((v[0] == 'o' || v[0] == 'O')
+                 && (v[1] == 'f' || v[1] == 'F')));  // off/Off
+}
+
 // state.json writer (FEATURE-2): serialize ONE structured machine-readable state.json
 // into CRAWL_AP_DEBUG_DIR atomically, the document the browser dashboard polls. Called
 // on every handoff and on Ctrl-D (via autopilot_dump_state). Defined below, after the
@@ -2887,7 +2911,8 @@ static int s_hunt_mid = 0;          // mid of the unique we're hunting (0 = none
 static int s_hunt_start = -1;       // turn we acquired it (pursuit budget)
 static command_type _mode_hunt_unique()
 {
-    if (getenv("AP_NO_HUNT"))
+    // DEMOTED (FEATURE-6): off by default; a hostile unique hands off. Re-enable with AP_HUNT=1.
+    if (!_legacy_tactic_on("AP_HUNT"))
         return CMD_NO_CMD;
     // Acquire / refresh: any hostile unique in view becomes (or stays) the hunt target.
     for (monster_near_iterator mi(&you); mi; ++mi)
@@ -3180,7 +3205,8 @@ static bool _safe_to_ascend()
 static int s_reset_done_mid = 0;
 static command_type _mode_unique_reset()
 {
-    if (getenv("AP_NO_UNIQUE_RESET"))
+    // DEMOTED (FEATURE-6): off by default; a hostile unique hands off. Re-enable with AP_UNIQUE_RESET=1.
+    if (!_legacy_tactic_on("AP_UNIQUE_RESET"))
         return CMD_NO_CMD;
     if (!_safe_to_ascend())
         return CMD_NO_CMD;                  // no cleared level above to prep on -> fight here
@@ -3519,11 +3545,19 @@ static command_type _policy_buff()
         return CMD_NO_CMD;
 
     const threat_survey s = _survey();
-    // Buff at >=60% HP normally, but down to >=40% vs a hostile UNIQUE or a ranged/smiter
-    // foe: those burst fast (AC-ignoring smite) and a BUFFED fast kill is the survival play,
-    // so don't wait for a 60%-HP window the fight may never give us (issue 3: Might/Berserk
-    // vs Jeremiah, who we engage already chipped by its butterfly screen + smite).
-    const bool danger_foe = _hostile_unique_near(3) || s.ranged;
+    // DEMOTED (FEATURE-6): the aggressive Might/Haste-on-a-unique spend (lower HP gate,
+    // unique-only buff trigger, zero-reserve Might, berserk-potion vs a unique) is OFF
+    // by default -- a hostile unique hands off now, so we never autonomously burn scarce
+    // resources to win a unique fight. It returns only when a legacy unique-fighting
+    // tactic is explicitly re-enabled (AP_HUNT / AP_UNIQUE_RESET); the Berserk / Finesse
+    // / Heroism behaviour for bearable fights is UNCHANGED.
+    const bool legacy_unique = _legacy_tactic_on("AP_HUNT")
+                            || _legacy_tactic_on("AP_UNIQUE_RESET");
+    // Buff at >=60% HP normally, but down to >=40% vs a hostile UNIQUE (legacy only) or a
+    // ranged/smiter foe: those burst fast (AC-ignoring smite) and a BUFFED fast kill is the
+    // survival play, so don't wait for a 60%-HP window the fight may never give us (issue 3:
+    // Might/Berserk vs Jeremiah, who we engage already chipped by its butterfly screen + smite).
+    const bool danger_foe = (legacy_unique && _hostile_unique_near(3)) || s.ranged;
     if (you.hp * 100 < you.hp_max * (danger_foe ? 40 : 60))
         return CMD_NO_CMD;
     // Worth a buff: an imminent pack (>= buff_pack hostiles within 2 tiles) or a
@@ -3532,8 +3566,8 @@ static command_type _policy_buff()
     const bool tough = s.adjacent >= 1 && s.max_threat >= MTHRT_TOUGH;
     // A hostile UNIQUE within striking range is buff-worthy even when its (possibly
     // harmless) summon screen keeps adjacency/pack counts low -- this lets Might be
-    // quaffed BEFORE engaging Jeremiah (issue 3).
-    const bool unique = _hostile_unique_near(2);
+    // quaffed BEFORE engaging Jeremiah (issue 3). DEMOTED (FEATURE-6): legacy-only.
+    const bool unique = legacy_unique && _hostile_unique_near(2);
     if (!pack && !tough && !unique)
         return CMD_NO_CMD;
 
@@ -3655,7 +3689,9 @@ static command_type _policy_buff()
         // RESERVE one Might for a UNIQUE fight (Jeremiah): spend freely once a hostile unique
         // is in play, but otherwise keep a one-potion reserve so a scarce Might is still in
         // hand when we reach the unique. Guarantees Might for the reset+engage on Jeremiah.
-        const int keep = _hostile_unique_near(LOS_DEFAULT_RANGE) ? 0 : 1;
+        // DEMOTED (FEATURE-6): the zero-reserve unique spend is legacy-only; otherwise we
+        // always keep the one-Might reserve (a unique hands off, never an autonomous fight).
+        const int keep = (legacy_unique && _hostile_unique_near(LOS_DEFAULT_RANGE)) ? 0 : 1;
         if (_count_potion(POT_MIGHT) > keep)
             if (item_def *p = _find_potion(POT_MIGHT))
                 if (drink(p))
@@ -5342,7 +5378,9 @@ static int _subbranch_difficulty(branch_type b)
 // below survival/retreat/avoid_hydra (still escape lethal spots). Sub-branch only.
 static command_type _mode_rune_rush()
 {
-    if (getenv("AP_NO_RUNE_RUSH"))     // off-switch for A/B
+    // DEMOTED (FEATURE-6): off by default (rune-progress is no longer a goal).
+    // Re-enable with AP_RUNE_RUSH=1 for legacy/unattended -autopilot sweeps.
+    if (!_legacy_tactic_on("AP_RUNE_RUSH"))
         return CMD_NO_CMD;
     if (parent_branch(level_id::current().branch) != BRANCH_LAIR)
         return CMD_NO_CMD;

@@ -37,9 +37,14 @@ used). Tune by hand against live play, not the frozen suite.
   - **stuck / no-progress** (`AP_HANDOFF_STUCK`) — **replaces the suicide watchdog**: hand off, don't suicide.
 - **Bearable fights stay automated:** the tactical toolkit (`retreat`/`position`/`reach_choke`/
   `break_los`/`buff`/`combat`/`stair_lure`) wins fights the model expects to win. The
-  **win-at-all-costs / rune-progress** tactics (`rune_rush`, `hunt_unique`-to-death, `unique_reset`,
-  cross-level pursuit, aggressive Might/Haste on a unique) are **demoted**: their conditions are now
-  danger → handoff. Code kept behind toggles, not ripped out.
+  **win-at-all-costs / rune-progress** tactics (`rune_rush`, `hunt_unique`-to-death incl. cross-level
+  pursuit, `unique_reset`, aggressive Might/Haste on a unique) are **demoted (FEATURE-6)**: they do
+  **NOT fire autonomously under default config** — their conditions are danger → handoff. Code kept,
+  gated behind explicit re-enable knobs that **DEFAULT OFF** (the inverse of the `AP_HANDOFF_*`
+  default-ON convention): `AP_HUNT` / `AP_UNIQUE_RESET` / `AP_RUNE_RUSH` (set to a true-ish value to
+  re-enable for legacy/unattended `-autopilot`). The gate (`_legacy_tactic_on()`) is **independent of
+  the handoff toggles** — even with `AP_HANDOFF_UNIQUE=0` a demoted tactic stays off unless its own
+  re-enable knob is set.
 - **NOT handoffs** (kept autonomous): choice points (altars / shops / god gifts / abilities / portal
   & branch entrances) and yes/no & menu prompts (auto-answerer keeps running).
 
@@ -149,7 +154,9 @@ eliminate stucks.
 > **Copilot gating:** in copilot mode `_ap_danger()` pre-empts this whole chain — a danger trigger
 > (unique / HP≤40% / tough pack / nasty foe / status / stuck) hands control to the player instead of
 > acting. The chain below runs only for **bearable** situations; the `unique_reset` / `hunt_unique` /
-> `rune_rush` policies are **demoted to handoff** (kept behind toggles, no longer fire autonomously).
+> `rune_rush` policies are **demoted to handoff (FEATURE-6): they early-return unless their re-enable
+> knob (`AP_UNIQUE_RESET` / `AP_HUNT` / `AP_RUNE_RUSH`, all DEFAULT OFF) is set**, so under default
+> config they never fire — the demoted-tactic rows below describe LEGACY behaviour (re-enabled only).
 
 **Key tactics** (priority order): `survival` (cure poison / quaff heal **only with a hostile present** /
 Trog's Hand / Berserk / **active fear+fog when surrounded** / teleport) → `confused_hold` (never move
@@ -157,19 +164,22 @@ while confused) → **`beheld`** (mesmerised by a merfolk siren: the engine refu
 increases distance to it, so peel/nav spin on refused away-moves → watchdog suicide. Take FULL control:
 attack an adjacent foe in place / step TOWARD the beholder to close & kill it / else WAIT out the song
 till it submerges) → `retreat` → **`arrival`** (just descended onto a clear level → **shout once + bounded
-wait** to pull near-stair packs to the peelable arrival tile) → **`unique_reset`** (on meeting a hostile
-unique e.g. Jeremiah: walk to the up-stair, ascend WITHOUT it following → heal to full above → descend
-back and fight it fresh near the stair, isolated from any pack; one reset per unique) → `stair_lure` →
+wait** to pull near-stair packs to the peelable arrival tile) → **`unique_reset`** *(DEMOTED, legacy
+`AP_UNIQUE_RESET=1` only)* (on meeting a hostile unique e.g. Jeremiah: walk to the up-stair, ascend
+WITHOUT it following → heal to full above → descend back and fight it fresh near the stair, isolated
+from any pack; one reset per unique) → `stair_lure` →
 `stairdance` (peel a pack 1-2 at a time up an up-stair) → **`break_los`** (vs a far ranged/caster: step
 behind a wall that breaks its LOS, then wait for it to approach into melee) → `vs_summoner`/`reach_choke`/
 `position` (funnel to a corridor/corner) → `buff` (Berserk/Finesse/Heroism; **Might/Haste CONSERVED —
-spent only on NASTY/high-threat/not-a-comfortable-win, with one Might reserved for a unique** so Jeremiah
-gets it; HP-gate drops to 40% vs a unique/smiter) → `combat` (summoner-first,
+spent only on NASTY/high-threat/not-a-comfortable-win**; the **aggressive Might/Haste-on-a-unique spend
+is DEMOTED (FEATURE-6)** — the one-Might-reserved-for-a-unique, the unique-only buff trigger, the
+zero-reserve spend and the 40%-HP gate vs a unique fire ONLY with a legacy unique tactic re-enabled
+(`AP_HUNT`/`AP_UNIQUE_RESET`); by default a unique hands off, so no autonomous unique buff) → `combat` (summoner-first,
 ranged, then kill-weakest; **rams THROUGH harmless butterflies** to reach the summoner; **waits for a
 pure-melee foe to close so we strike first** when no ranged threat, but NOT vs a sleeping/fleeing/
-incapacitated foe) → **`hunt_unique`** (pursue a kiting hostile unique — e.g. Jeremiah — by its `mid`
-even out of LOS so it gets KILLED not abandoned; never leaves the level while it's alive; ~400-turn
-budget) → `equip_gear` (jewel swaps compare a pack ring's add-value vs a worn ring's **removal**-value —
+incapacitated foe) → **`hunt_unique`** *(DEMOTED, legacy `AP_HUNT=1` only)* (pursue a kiting hostile
+unique — e.g. Jeremiah — by its `mid` even out of LOS so it gets KILLED not abandoned; never leaves the
+level while it's alive; ~400-turn budget) → `equip_gear` (jewel swaps compare a pack ring's add-value vs a worn ring's **removal**-value —
 no A↔B ping-pong) → `shop`/`god`/`rest` → **`read_id`**
 (when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit) → **`stair_nibble`**
 (on a fresh multi-entrance level, work EVERY parent down-stair entrance — shout + radius-25 clear +
@@ -297,17 +307,25 @@ cleanly, never suicides) → **`stair_first`**
   watchdog replacement). `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
 - **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. the unified benefit-projection
   table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
+- **Demoted win-at-all-costs tactics (FEATURE-6; all DEFAULT OFF — the inverse of `AP_HANDOFF_*`: set
+  the knob to a true-ish value to RE-ENABLE the legacy solo-runner tactic; otherwise the condition hands
+  off):** `AP_RUNE_RUSH` (Lair-subbranch rune B-line), `AP_HUNT` (pursue a kiting hostile unique to the
+  death, incl. cross-level by `mid`), `AP_UNIQUE_RESET` (stair-reset + heal + Might before fighting a
+  unique — the Jeremiah kill tactic). The same `AP_HUNT`/`AP_UNIQUE_RESET` also re-enable the aggressive
+  Might/Haste-on-a-unique spend in the buff policy (zero-reserve Might, unique-only buff trigger, 40%-HP
+  gate vs a unique). Gate is `_legacy_tactic_on()`, independent of the handoff toggles. (Legacy off-name
+  aliases `AP_NO_RUNE_RUSH`/`AP_NO_HUNT`/`AP_NO_UNIQUE_RESET` are GONE — these tactics are off by default.)
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
-  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_RUNE_RUSH`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`, `AP_NO_NIBBLE`.
+  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`, `AP_NO_NIBBLE`.
 - **2026-06 fix toggles (all default-ON; set to DISABLE):** `AP_NO_WAIT_APPROACH` (combat wait-for-
   melee-to-close), `AP_NO_LOS_BREAK` (break-LOS vs ranged/caster), `AP_NO_HEAL_GATE` (require a hostile
   before quaffing heal/curing), `AP_NO_BUFF_GATE` (Might/Haste only on real threat), `AP_NO_ACTIVE_ESCAPE`
   (read known fear/fog when surrounded), `AP_NO_READ_ID` (safe blind read-to-ID), `AP_NO_STAIR_FIRST`
-  (chart downstairs before full-explore), `AP_NO_SHOUT_ARRIVAL` (shout+wait on arrival), `AP_NO_HUNT`
-  (pursue a kiting hostile unique to the death), `AP_NO_UNIQUE_RESET` (stair-reset + heal + Might before
-  fighting a unique — the Jeremiah kill tactic). The butterfly/harmless filter, the ram-through, the
-  jewel removal-value comparison, the Might reserve, and the never-blind-read-a-cloud/menu-scroll guard
-  are always on (strictly correct).
+  (chart downstairs before full-explore), `AP_NO_SHOUT_ARRIVAL` (shout+wait on arrival). (The
+  `hunt_unique` / `unique_reset` tactics moved to the **Demoted win-at-all-costs tactics** bullet above
+  — now DEFAULT OFF, re-enabled by `AP_HUNT` / `AP_UNIQUE_RESET`.) The butterfly/harmless filter, the
+  ram-through, the jewel removal-value comparison, the Might reserve, and the never-blind-read-a-cloud/
+  menu-scroll guard are always on (strictly correct).
 - **Stair-nibble:** `AP_NO_NIBBLE` (disable the per-entrance routine), `AP_NIBBLE_R` (radius
   around each arrival stair, default 25), `AP_NIBBLE_BUDGET` (per-level turn backstop before
   abandoning the routine, default 600).
