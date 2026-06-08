@@ -58,6 +58,7 @@
 #include "los-type.h"     // LOS_NO_TRANS (break-LOS positioning)
 #include "losglobal.h"    // cell_see_cell (break-LOS positioning)
 #include "macro.h"        // command_to_name (debug-harness dump)
+#include "mon-pick.h"     // spawn_weights_at (FEATURE-5 branch spawn table)
 #include "mon-util.h"
 #include "package.h"      // you.save->get_filename (snapshot copy)
 #include "spell-type.h"
@@ -7317,6 +7318,42 @@ static string _ap_monsters_json()
     return j;
 }
 
+// FEATURE-5: the branch spawn table -- which monsters can SPAWN at the current
+// branch:depth and their relative chance, sourced from the engine population
+// tables (mon-pick.cc spawn_weights_at over the per-branch population_ arrays),
+// NOT invented. Weight is the engine's depth-scaled rarity (rarity_at) normalized
+// to a 0-100% selection probability -- exactly what pick_monster() would roll.
+// Built only at handoff/Ctrl-D write time (like _ap_monsters_json). Capped to the
+// top SPAWN_CAP rows; *truncated reports whether the cap clipped the list. Verdict
+// is OMITTED: the FEATURE-4 fight model needs a live monster* (our_dpr/incoming_dpr
+// read a real monster instance), and constructing a representative one per type is
+// not cheap/side-effect-free here -- we expose engine hd as a cheap difficulty hint
+// instead and leave the per-instance verdict to the monsters[] panel (live LOS).
+static string _ap_spawns_json(bool *truncated, int *total)
+{
+    const level_id here = level_id::current();
+    const vector<spawn_weight_entry> sp = spawn_weights_at(here);
+    const size_t SPAWN_CAP = 40;
+    if (total)     *total = (int) sp.size();
+    if (truncated) *truncated = sp.size() > SPAWN_CAP;
+
+    string j = "[";
+    for (size_t i = 0; i < sp.size() && i < SPAWN_CAP; ++i)
+    {
+        const spawn_weight_entry &s = sp[i];
+        if (i) j += ",";
+        j += "{";
+        j += "\"name\":" + _json_str(mons_type_name(s.mons, DESC_PLAIN)) + ",";
+        j += make_stringf("\"rarity\":%d,", s.rarity);
+        j += "\"weight\":" + make_stringf("%.1f", s.weight / 10.0) + ","; // per-mille -> %
+        j += make_stringf("\"min_depth\":%d,\"max_depth\":%d,", s.minr, s.maxr);
+        j += make_stringf("\"hd\":%d", mons_class_hit_dice(s.mons));
+        j += "}";
+    }
+    j += "]";
+    return j;
+}
+
 // FEATURE-2: serialize ONE structured state.json (the dashboard data document) into
 // CRAWL_AP_DEBUG_DIR, ATOMICALLY (tmp + rename, so a poller never reads a torn file).
 // One top-level key per dashboard panel; numbers/marks are the SAME ones the text
@@ -7405,8 +7442,15 @@ static void _ap_write_handoff_state(const string &reason)
 
     // -- monsters (FEATURE-4): per-hostile fight projection, most-dangerous-first --
     j += "\"monsters\":" + _ap_monsters_json() + ",";
-    // -- spawns: empty placeholder (FEATURE-5 fills this) --
-    j += "\"spawns\":[],";
+    // -- spawns (FEATURE-5): branch spawn table from the engine population tables --
+    bool spawns_trunc = false; int spawns_total = 0;
+    j += "\"spawns\":" + _ap_spawns_json(&spawns_trunc, &spawns_total) + ",";
+    j += "\"spawns_meta\":{";
+    j += make_stringf("\"truncated\":%s,\"total\":%d,\"cap\":40,",
+                      spawns_trunc ? "true" : "false", spawns_total);
+    j += "\"weighting\":" + _json_str("engine rarity_at depth-scaled, normalized to % of level total") + ",";
+    j += "\"verdict_included\":false";
+    j += "},";
 
     // -- raw: the debug panel (config knobs in effect + nav-memory + current decision) --
     j += "\"raw\":{";

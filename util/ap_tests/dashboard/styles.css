@@ -145,6 +145,14 @@ table.proj td.verdict.v-win   { color: var(--green); }
 table.proj td.verdict.v-risky { color: var(--yellow); }
 table.proj td.verdict.v-lose  { color: var(--red); }
 
+/* PANEL 4 — branch spawn table */
+.spawns-note { font-size: 10px; margin-bottom: 6px; }
+table.proj.spawns td.bar-cell { width: 40%; }
+table.proj.spawns .bar {
+  display: inline-block; height: 9px; min-width: 1px; border-radius: 2px;
+  background: var(--accent); vertical-align: middle;
+}
+
 /* PANEL 5 */
 #raw details {
   background: var(--panel2); border: 1px solid var(--border);

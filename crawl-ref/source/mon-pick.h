@@ -19,6 +19,22 @@ int monster_probability(level_id place, monster_type m);
 int monster_pop_depth_avg(branch_type branch, monster_type m);
 int monster_how_ood(branch_type branch, int depth, monster_type m);
 
+// FEATURE-5 (autopilot spawn table): one spawnable monster type at a level, with
+// its engine-sourced rarity band and depth-scaled relative weight.
+struct spawn_weight_entry
+{
+    monster_type mons;
+    int rarity;   // raw base rarity of the dominant band for this type (0..1000)
+    int weight;   // depth-scaled rarity normalized to per-mille (0..1000) of the
+                  // level's total -- i.e. the engine pick() selection probability
+    int minr;     // band start (branch-relative depth)
+    int maxr;     // band end
+};
+// Spawnable monsters at `place` (branch core population only -- no fish/zombie/
+// noncore pools), depth-scaled per the engine's rarity_at and normalized, sorted
+// most-likely-first. Matches what pick_monster() would roll on this level.
+vector<spawn_weight_entry> spawn_weights_at(level_id place);
+
 monster_type pick_monster(level_id place, mon_pick_vetoer veto = nullptr);
 monster_type pick_monster_from(const vector<pop_entry>& fpop, int depth,
                                mon_pick_vetoer = nullptr);

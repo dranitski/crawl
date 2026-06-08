@@ -8,6 +8,8 @@
 #include "mon-pick.h"
 #include "mon-pick-data.h"
 
+#include <algorithm>
+
 #include "branch.h"
 #include "coord.h"
 #include "env.h"
@@ -259,6 +261,56 @@ int monster_how_ood(branch_type branch, int depth, monster_type m)
         if (pop.value == m)
             return max(0, pop.minr - depth);
     return -1;
+}
+
+// FEATURE-5: the spawnable monsters at `place` with depth-scaled, normalized
+// weights -- exactly the entries pick_monster() would consider on this level and
+// the relative chance each would be rolled. Aggregates multi-band monsters the
+// same way pick() does (it sums their depth-scaled rarities).
+vector<spawn_weight_entry> spawn_weights_at(level_id place)
+{
+    vector<spawn_weight_entry> out;
+    if (!place.is_valid())
+        return out;
+
+    const vector<pop_entry>& pop = population[place.branch];
+    const int depth = place.depth;
+    monster_picker picker = monster_picker();
+
+    int total = 0;
+    for (const pop_entry& e : pop)
+    {
+        if (depth < e.minr || depth > e.maxr)
+            continue;
+        const int rar = picker.rarity_at(e, depth);
+        if (rar <= 0)
+            continue;
+        total += rar;
+
+        bool merged = false;
+        for (spawn_weight_entry& s : out)
+            if (s.mons == e.value)
+            {
+                s.weight += rar;                 // sum depth-scaled rarity (pick())
+                s.rarity  = max(s.rarity, e.rarity);
+                s.minr    = min(s.minr, e.minr);
+                s.maxr    = max(s.maxr, e.maxr);
+                merged    = true;
+                break;
+            }
+        if (!merged)
+            out.push_back({ e.value, e.rarity, rar, e.minr, e.maxr });
+    }
+
+    // normalize to per-mille; 64-bit multiply -- a 1000-rarity FLAT band is already
+    // rarity*2520 == 2.52M of depth-scaled weight, and *1000 overflows 32-bit int.
+    for (spawn_weight_entry& s : out)
+        s.weight = total > 0 ? (int) ((int64_t) s.weight * 1000 / total) : 0;
+
+    sort(out.begin(), out.end(),
+         [](const spawn_weight_entry& a, const spawn_weight_entry& b)
+         { return a.weight > b.weight; });
+    return out;
 }
 
 #if defined(DEBUG_DIAGNOSTICS) || defined(DEBUG_TESTS)

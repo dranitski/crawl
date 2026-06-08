@@ -42,7 +42,7 @@ function render(d) {
   renderHandoff(d);
   renderProjection(d.projection || []);
   renderMonsters(d.monsters || []);
-  renderList('spawns', d.spawns || [], 'FEATURE-5');
+  renderSpawns(d.spawns || [], d.spawns_meta || null);
   renderRaw(d.raw || {});
 }
 
@@ -206,7 +206,54 @@ function renderMonsters(arr) {
   root.appendChild(tbl);
 }
 
-// ---------- PANEL 4: spawns (graceful, forward-compatible) ----------
+// ---------- PANEL 4: branch spawn table (FEATURE-5) ----------
+// Monsters that can spawn at the current branch:depth, sourced from the engine
+// population tables (mon-pick spawn_weights_at), ordered most-likely-first. Weight
+// is the engine's depth-scaled, normalized selection chance (%), drawn as a bar.
+// Band is the [min,max] branch-depth window the monster appears in; HD a cheap
+// difficulty hint. Empty -> the FEATURE-5 placeholder.
+function renderSpawns(arr, meta) {
+  const root = $('spawns');
+  root.innerHTML = '';
+  if (!arr || !arr.length) {
+    root.innerHTML = '<div class="muted">no data (FEATURE-5 placeholder)</div>';
+    return;
+  }
+  if (meta) {
+    const note = document.createElement('div');
+    note.className = 'muted spawns-note';
+    let t = (meta.total != null ? meta.total : arr.length) + ' types';
+    if (meta.truncated) t += ' (showing top ' + (meta.cap || arr.length) + ')';
+    if (meta.weighting) t += ' · ' + meta.weighting;
+    note.textContent = t;
+    root.appendChild(note);
+  }
+  const tbl = document.createElement('table');
+  tbl.className = 'proj spawns';
+  tbl.innerHTML =
+    '<thead><tr><th>name</th><th class="num">HD</th>' +
+    '<th class="num">weight%</th><th>chance</th><th class="num">band</th></tr></thead>';
+  const tb = document.createElement('tbody');
+  const maxW = arr.reduce((m, o) => Math.max(m, Number(o.weight) || 0), 0) || 1;
+  arr.forEach((o) => {
+    const w = Number(o.weight) || 0;
+    const pct = (w / maxW) * 100;
+    const band = (o.min_depth != null && o.max_depth != null)
+      ? (o.min_depth + '–' + o.max_depth) : '';
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td>' + esc(String(o.name)) + '</td>' +
+      '<td class="num">' + esc(String(o.hd != null ? o.hd : '')) + '</td>' +
+      '<td class="num">' + esc(w.toFixed(1)) + '</td>' +
+      '<td class="bar-cell"><span class="bar" style="width:' + pct.toFixed(1) + '%"></span></td>' +
+      '<td class="num">' + esc(band) + '</td>';
+    tb.appendChild(tr);
+  });
+  tbl.appendChild(tb);
+  root.appendChild(tbl);
+}
+
+// ---------- generic graceful list (forward-compatible) ----------
 function renderList(id, arr, feature) {
   const root = $(id);
   root.innerHTML = '';
