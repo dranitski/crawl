@@ -4,16 +4,58 @@
 > same change whenever the goal, a build/run command, the key files, or a core autopilot
 > tactic changes. No status logs / narrative history — just what the next session needs to act.
 
-## Goal (current)
-Let a **human drive the autopilot turn-by-turn in a real terminal game session**, watch its
-decision dump, and use that to **make the autopilot and its tooling better**. Workflow: launch a
-seed in manual mode, step the bot one decision at a time (`Ctrl-V`), read why it chose what it did
-(`latest.txt`), and when a decision is wrong — snapshot it (`Ctrl-T`), fix the policy, rebuild,
-replay the snapshot.
+## Goal (current) — COPILOT, not solo runner
+The autopilot is a **copilot for a human playing a real session**. It automates the boring/easy
+~90% (explore, descend, loot, rest, **bearable** fights) and **hands the keyboard back to the
+player** the moment a situation is dangerous or ambiguous. **Reaching the rune / autonomous
+full-clear is NO LONGER a goal** — assisting the human and automating the tedium is.
 
-**We do NOT run the test suite or collect cases now** — `util/ap_tests/run_tests.py`,
+Workflow: player launches a seed in manual mode, presses **`Ctrl-A`** to engage the copilot,
+watches the **browser dashboard** alongside the game, and takes over whenever the copilot pauses
+on a hard situation (then `Ctrl-A` to resume). Full design + build-out: `docs/superpowers/specs/
+2026-06-08-copilot-pivot-design.md`.
+
+**We do NOT run the test suite or collect cases** — `util/ap_tests/run_tests.py`,
 `collect_cases.py`, `build_checkpoints.py`, `cases.json`, `.checkpoints/` are **legacy** (kept, not
 used). Tune by hand against live play, not the frozen suite.
+
+## Copilot model (control loop + handoff)
+> Target behaviour being built per the spec above; danger classifier / handoff / dashboard /
+> `state.json` are the new work, the projection + fight-model + tactics below already exist.
+
+- **Engage/resume:** `Ctrl-A` engages the copilot (runs continuously). On a **handoff trigger** it
+  auto-disengages (`s_active=false`), prints `⏸ Copilot paused: <reason>`, writes `state.json`, and
+  returns control. Player resolves by hand, then `Ctrl-A` to resume. **Resume is manual only** — the
+  copilot never re-engages itself.
+- **Danger classifier (`_ap_danger()`)** — the central gate, checked before any autonomous action;
+  returns a `<reason>` or none. Each trigger a toggle knob (default ON):
+  - hostile **unique** in LOS (`AP_HANDOFF_UNIQUE`)
+  - **HP ≤ 40%** of max (`AP_HANDOFF_HP_PCT`, default 40)
+  - **tough pack** — aggregate incoming-threat score ≥ cutoff (`AP_HANDOFF_THREAT`)
+  - **nasty / out-of-depth** single foe the fight model rates a likely loss (`AP_HANDOFF_NASTY`)
+  - **status affliction** — mesmerised / confused / paralysed / heavy-poison / petrifying (`AP_HANDOFF_STATUS`)
+  - **stuck / no-progress** (`AP_HANDOFF_STUCK`) — **replaces the suicide watchdog**: hand off, don't suicide.
+- **Bearable fights stay automated:** the tactical toolkit (`retreat`/`position`/`reach_choke`/
+  `break_los`/`buff`/`combat`/`stair_lure`) wins fights the model expects to win. The
+  **win-at-all-costs / rune-progress** tactics (`rune_rush`, `hunt_unique`-to-death, `unique_reset`,
+  cross-level pursuit, aggressive Might/Haste on a unique) are **demoted**: their conditions are now
+  danger → handoff. Code kept behind toggles, not ripped out.
+- **NOT handoffs** (kept autonomous): choice points (altars / shops / god gifts / abilities / portal
+  & branch entrances) and yes/no & menu prompts (auto-answerer keeps running).
+
+## Dashboard (browser, opened alongside the game)
+- **Data:** autopilot writes one structured **`state.json`** into `CRAWL_AP_DEBUG_DIR` **on each
+  handoff** and **on `Ctrl-D`** (NOT per-turn) — one top-level key per panel, extending the
+  `autopilot_dump_state` content.
+- **Serving:** small Node static server under `util/ap_tests/dashboard/` (`bunx http-server` or a
+  tiny express script); the static HTML+JS page polls `state.json`. **No web server embedded in
+  C++** (keeps the ~4s incremental `autopilot.cc` build).
+- **v1 panels** (independent, each reads its own `state.json` key, grow over time): (1) **handoff
+  reason + state** (trigger, HP/status/threats, the `latest.txt` decision dump); (2) **gear/skill
+  projection tables**; (3) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
+  / verdict per hostile in LOS); (4) **branch spawn table** (spawnable monsters at this
+  `branch:depth` + weights — new data source, DCSS `mon-pick`/population tables); (5) **raw
+  autopilot variables** debug panel.
 
 ## Branch baseline + dirs changed
 Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is the
@@ -33,8 +75,8 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
   `autopilot_recompute_projections`, `autopilot_snapshot`, `autopilot_record_death`, `autopilot_toggle`,
   `autopilot_pace`).
 - **`crawl-ref/source/main.cc`** — `_get_next_cmd()` calls the autopilot when idle; in
-  `_keycode_to_command()`: **Ctrl-A** toggle + the debug keys **Ctrl-V / Ctrl-D / Ctrl-T** (these
-  intercept before the keymap, so no new `command_type`).
+  `_keycode_to_command()`: **Ctrl-A** engage/resume + the keys **Ctrl-V / Ctrl-D / Ctrl-T** (these
+  intercept before the keymap, so no new `command_type`). The danger classifier disengages here.
 - Small engine hooks: **`end.cc`** (death telemetry), **`initfile.cc`** (`-autopilot` CLI flag),
   **`prompt.cc`** (auto-answer yes/no for unattended play), **`package.cc`** (save-file path for
   snapshots), **`shopping.cc/.h`** + **`player-stats.cc`** (helpers the bot reads),
@@ -46,9 +88,12 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
 - **`util/ap_tests/play_snapshot.sh`** — replay a snapshot by hand (copies it to a throwaway dir,
   launches crawl WITHOUT `-autopilot`).
 - **`util/ap_tests/.debug/`** (gitignored) — live dump: `latest.txt` (current decision, atomic) +
-  `decisions.jsonl` (history). **`util/ap_tests/.snapshots/`** (gitignored) — immutable snapshot saves.
-- **`docs/superpowers/specs/`** — `…c-auto-player`, `…autopilot-debug-harness`,
-  `…skill-investment-projection`, `…stair-camp-avoid-reroute`.
+  `decisions.jsonl` (history) + **`state.json`** (the dashboard document, written on handoff/Ctrl-D).
+  **`util/ap_tests/.snapshots/`** (gitignored) — immutable snapshot saves.
+- **`util/ap_tests/dashboard/`** — the static browser dashboard (HTML+JS) + its Node static server;
+  reads `state.json`.
+- **`docs/superpowers/specs/`** — `…copilot-pivot` (current direction), `…c-auto-player`,
+  `…autopilot-debug-harness`, `…skill-investment-projection`, `…stair-camp-avoid-reroute`.
 
 ## Build
 `cd crawl-ref/source && make -j"$(nproc)"`. Incremental autopilot.cc-only builds are ~4s; keep it
@@ -56,26 +101,29 @@ that way (don't move autopilot state into widely-included headers or add `comman
 One-time: `sudo apt install flex`; bundled Lua via `git submodule update --init contrib/lua`;
 prebuild DBs once with `./crawl --builddb`.
 
-## Run — drive it by hand, turn-by-turn
+## Run — copilot alongside a human game
 ```
-# start new game (you drive; NO -autopilot)
+# start new game (player drives; NO -autopilot)
 cd crawl-ref/source
 ./crawl -name s1 -species Mi -background Fi -extra-opt-first "weapon=war axe" -seed 1
 
-# watch decisions (separate pane)
-watch -n0.2 cat util/ap_tests/.debug/latest.txt
+# dashboard (separate pane) — see util/ap_tests/dashboard/
+bunx http-server util/ap_tests/dashboard -p 8080   # open http://localhost:8080
 ```
 keys (in-game):
-- **Ctrl-V** — step the autopilot one decision; auto-dumps policy + why + threat + nav-memory to `latest.txt`
-- **Ctrl-D** — **force-recompute every projection** (`autopilot_recompute_projections(true)`) then re-dump, without taking a turn (so the tables reflect NOW, not the last cached recompute)
-- **Ctrl-T** — snapshot the exact situation to `util/ap_tests/.snapshots/seed<seed>_<place>_t<turn>/` (immutable)
+- **Ctrl-A** — **engage / resume the copilot** (runs until a handoff trigger, then auto-pauses and
+  returns control); press again after handling a situation to resume.
+- **Ctrl-D** — **force-recompute every projection** (`autopilot_recompute_projections(true)`) then
+  re-dump + rewrite `state.json`, without taking a turn — the **"refresh after I played some turns
+  by hand"** key (tables/dashboard reflect NOW, not the last cached recompute).
+- **Ctrl-V** — step the copilot one decision (debug); auto-dumps policy + why + threat + nav-memory to `latest.txt`.
+- **Ctrl-T** — snapshot the exact situation to `util/ap_tests/.snapshots/seed<seed>_<place>_t<turn>/` (immutable).
 
 Replay a snapshot by hand: `util/ap_tests/play_snapshot.sh [name]` (default: newest).
-Set `CRAWL_AP_RUNLOG=<path>` (hand-driven or `-autopilot`) to also get a narrative per-turn
-run-log (`<turn> [SYSTEM] text`; see Env knobs).
-`Ctrl-A` toggles full autopilot. The dump reflects the decision AS COMPUTED — pre-execution for
-plain commands, post-hoc for the `CMD_NEXT_CMD` act-then-return policies (quaff/berserk/travel);
-snapshot-before-step on a suspicious turn to make those replayable.
+Set `CRAWL_AP_RUNLOG=<path>` to also get a narrative per-turn run-log (`<turn> [SYSTEM] text`; see
+Env knobs). The dump reflects the decision AS COMPUTED — pre-execution for plain commands, post-hoc
+for the `CMD_NEXT_CMD` act-then-return policies (quaff/berserk/travel); snapshot-before-step on a
+suspicious turn to make those replayable.
 
 ## Autopilot architecture (how to improve it)
 `autopilot_next_command()` → `_decide()` runs a fixed **priority of policies**; each returns a
@@ -88,9 +136,17 @@ target + descend stair instrumented; add more as needed).
 keystroke injection, no game-code hacks); never fight surrounded (keep a stair/corner to lure to);
 eliminate stucks.
 
+> **Copilot gating:** in copilot mode `_ap_danger()` pre-empts this whole chain — a danger trigger
+> (unique / HP≤40% / tough pack / nasty foe / status / stuck) hands control to the player instead of
+> acting. The chain below runs only for **bearable** situations; the `unique_reset` / `hunt_unique` /
+> `rune_rush` policies are **demoted to handoff** (kept behind toggles, no longer fire autonomously).
+
 **Key tactics** (priority order): `survival` (cure poison / quaff heal **only with a hostile present** /
 Trog's Hand / Berserk / **active fear+fog when surrounded** / teleport) → `confused_hold` (never move
-while confused) → `retreat` → **`arrival`** (just descended onto a clear level → **shout once + bounded
+while confused) → **`beheld`** (mesmerised by a merfolk siren: the engine refuses every move that
+increases distance to it, so peel/nav spin on refused away-moves → watchdog suicide. Take FULL control:
+attack an adjacent foe in place / step TOWARD the beholder to close & kill it / else WAIT out the song
+till it submerges) → `retreat` → **`arrival`** (just descended onto a clear level → **shout once + bounded
 wait** to pull near-stair packs to the peelable arrival tile) → **`unique_reset`** (on meeting a hostile
 unique e.g. Jeremiah: walk to the up-stair, ascend WITHOUT it following → heal to full above → descend
 back and fight it fresh near the stair, isolated from any pack; one reset per unique) → `stair_lure` →
@@ -115,6 +171,25 @@ cleanly, never suicides) → **`stair_first`**
   (`MONS_BUTTERFLY`); `_combat_step` rams onto a harmless tile (a 1-HP kill) to reach the monster
   behind a butterfly screen (Jeremiah). `break_los` ignores a unique/`BLINK_RANGE` foe (it kites and
   won't enter cover — buff+combat+hunt own it). Mirrors qw `is_harmless`.
+
+- **Kiter filter (`_is_kiter`):** blink frog / swamp dragon / spriggan druid out-pace us, so combat
+  SKIPS them at range (still cleaves when they end up adjacent) and `_nav_blocked_by_hostile` lets
+  explore/descend route PAST them — chasing a blink frog forever (or waiting beside a flickering one)
+  was the seed-1 Lair "not-moving" spin. `_mode_stair_lure` also stands down vs a `_blinker_swarm`.
+  Kiters appear only in the Lair/Swamp, so the Dungeon path stays byte-identical.
+
+- **Door-diagonal step (`_dir_cmd`):** DCSS refuses a diagonal move INTO/OUT of a door tile (a door
+  sits in a wall gap). `_step_toward` used to issue that raw diagonal → silently refused (0 turns) →
+  spin watchdog suicide (peel_herd at a Lair:3 up-stair door). `_dir_cmd` reroutes a door-diagonal to
+  an orthogonal step. `peel_herd` also picks only a `_nearest_reachable_feat` stair (one engine
+  `fill_travel_point_distance` flood) so it never steps toward a walled-off stair.
+
+- **Monotonic-depth archetype (`_depth_archetype`):** the gear/skill yardstick is keyed to the DEEPEST
+  level reached in the branch, not the momentary one — stairdancing/nibbling across a depth band (D:7
+  WOLF↔D:8 TROLL) no longer flips the projected-best gear each crossing (was 8× ring + plate/scale-mail
+  swaps on D:8). **Skill switcher has hysteresis** (`AP_SKILL_MARGIN`, default 1.5): keep the current
+  focus until another skill beats it by the margin, so XP concentrates to a breakpoint instead of
+  thrashing Axes/Fighting/Dodging (the split-XP low-accuracy death — missed a 16-HP iguana at D:3).
 
 - **Explore = the engine's own `CMD_EXPLORE` only** (greedy: visits + grabs item piles, routes
   natively). A level is marked **`cleared`** when autoexplore reports "Done exploring." (a zero-turn
@@ -182,10 +257,12 @@ cleanly, never suicides) → **`stair_first`**
 - **Nav-memory persistence:** the cleared-levels set + sub-branch/Lair entrances + avoid-set are
   mirrored into `you.props` each turn (`_persist_ap_state`) and restored once on load
   (`_restore_ap_state`) so ascend/peel/stairdance survive a reload.
-- **Anti-stuck watchdog** (USER RULE): a stuck loop (confined+XP-starved for `AP_STUCK_TURNS`, or a
-  busy-spin) **SUICIDES** with a `trapped` record rather than rerouting — a hidden reroute masks
-  bugs. Fix the real nav gap in the responsible policy. (Caveat for hand-stepping: `_decide`
-  re-enters this watchdog, so sitting ~4000 turns on one level then stepping can suicide.)
+- **Anti-stuck watchdog** (USER RULE, copilot-mode change): a stuck loop (confined+XP-starved for
+  `AP_STUCK_TURNS`, or a busy-spin) now **HANDS OFF to the player** (the `AP_HANDOFF_STUCK` trigger)
+  instead of suiciding — a stuck character is the player's to rescue, not to kill. Still: a hidden
+  reroute masks bugs, so don't reroute — pause and fix the real nav gap in the responsible policy.
+  (The old `trapped`-record SUICIDE remains available for unattended/legacy `-autopilot` runs behind
+  a knob, OFF by default.)
 
 ## Env knobs
 - **Debug/run:** `CRAWL_AP_DEBUG_DIR` (dump dir, default `../../util/ap_tests/.debug/`),
@@ -200,8 +277,14 @@ cleanly, never suicides) → **`stair_first`**
 - **Benefit projection (shared):** `AP_W_SURVIVE` / `AP_W_KILL` / `AP_W_RESIST` (unified score weights,
   default 1 / 20 / 0.5; old `AP_SKW_SURVIVE`/`AP_SKW_KILL`/`AP_ARM_RESIST` honoured as aliases),
   `AP_ARM_RECONSIDER_TURNS` (200; recompute cadence for ALL domains), `AP_SKILL_PROJECT_XP` (override the
-  +N skill-points). `AP_NO_AUTO_SKILLS` reverts skills to engine training; `AP_NO_ARMOR_PROJ` keeps every
+  +N skill-points), `AP_SKILL_MARGIN` (1.5; skill-switch hysteresis — a new skill must beat the current
+  focus by this to switch, stops XP-splitting thrash). `AP_NO_AUTO_SKILLS` reverts skills to engine training; `AP_NO_ARMOR_PROJ` keeps every
   table but stops the acting (equip/wield/wear/drop) across all gear domains.
+- **Copilot handoff (all default-ON; set to DISABLE that trigger):** `AP_HANDOFF_UNIQUE` (hostile
+  unique in LOS), `AP_HANDOFF_HP_PCT` (HP% gate, default 40), `AP_HANDOFF_THREAT` (tough-pack
+  aggregate-threat cutoff), `AP_HANDOFF_NASTY` (nasty/out-of-depth single foe), `AP_HANDOFF_STATUS`
+  (mesmerised/confused/paralysed/heavy-poison/petrifying), `AP_HANDOFF_STUCK` (stuck → hand off, the
+  watchdog replacement). `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
 - **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. the unified benefit-projection
   table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
