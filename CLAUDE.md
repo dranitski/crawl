@@ -44,9 +44,18 @@ used). Tune by hand against live play, not the frozen suite.
   & branch entrances) and yes/no & menu prompts (auto-answerer keeps running).
 
 ## Dashboard (browser, opened alongside the game)
-- **Data:** autopilot writes one structured **`state.json`** into `CRAWL_AP_DEBUG_DIR` **on each
-  handoff** and **on `Ctrl-D`** (NOT per-turn) — one top-level key per panel, extending the
-  `autopilot_dump_state` content.
+- **Data (FEATURE-2, DONE):** autopilot writes one structured **`state.json`** into
+  `CRAWL_AP_DEBUG_DIR` **on each handoff** and **on `Ctrl-D`** (NOT per-turn) — written ATOMICALLY
+  (tmp+rename) by `_ap_write_handoff_state()`, driven from `autopilot_dump_state()` (the single
+  state.json call site → covers Ctrl-D for free; handoff routes through it via the
+  `s_pending_handoff_reason` global). Top-level keys, one per panel: **`meta`** (ts/place/turn/seed/
+  hp/mhp/hp_pct) · **`handoff`** (active, reason, trigger=which `AP_HANDOFF_*` fired, status_flags
+  obj, threats_summary) · **`projection`** (array of the 10 benefit-projection domains, each
+  {domain,kind,yardstick,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
+  `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
+  match) · **`monsters`**:[] (FEATURE-4 placeholder) · **`spawns`**:[] (FEATURE-5 placeholder) ·
+  **`raw`** (config knobs, nav summary, current decision) · **`latest_txt`** (the latest.txt dump
+  verbatim, as a string).
 - **Serving:** small Node static server under `util/ap_tests/dashboard/` (`bunx http-server` or a
   tiny express script); the static HTML+JS page polls `state.json`. **No web server embedded in
   C++** (keeps the ~4s incremental `autopilot.cc` build).

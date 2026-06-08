@@ -789,16 +789,12 @@ static bool _handoff_on(const char *name)
                  && (v[1] == 'f' || v[1] == 'F')));  // off/Off
 }
 
-// state.json hook -- FEATURE-2 fills this on handoff/Ctrl-D. Intentionally a stub
-// here so the handoff control loop has a single, named place to write the dashboard
-// document later without re-touching the danger gate. (Do NOT implement now.)
-static void _ap_write_handoff_state(const string &reason)
-{
-    // TODO(FEATURE-2): serialize one structured state.json into CRAWL_AP_DEBUG_DIR
-    // (handoff reason + HP/status/per-monster threats + the benefit-projection
-    // tables) for the browser dashboard to poll. No-op until then.
-    (void) reason;
-}
+// state.json writer (FEATURE-2): serialize ONE structured machine-readable state.json
+// into CRAWL_AP_DEBUG_DIR atomically, the document the browser dashboard polls. Called
+// on every handoff and on Ctrl-D (via autopilot_dump_state). Defined below, after the
+// dump/projection/danger helpers it depends on; forward-declared here so the handoff
+// control loop has a single named call site.
+static void _ap_write_handoff_state(const string &reason);
 
 // The central danger gate. Returns true + sets *reason when any enabled trigger
 // fires; the control loop then performs the handoff. Covers the unique / low-HP /
@@ -1595,6 +1591,34 @@ static string       s_dom_table[AP_NDOM];
 static proj_winner  s_dom_winner[AP_NDOM];
 static bool         s_dom_has_winner[AP_NDOM];
 
+// FEATURE-2: a STRUCTURED mirror of each rendered domain table, filled by _render_domain
+// in the SAME pass (so the numbers/marks match the text table exactly) and serialized into
+// state.json by _ap_write_handoff_state. One dom_json per AP domain.
+struct dom_row
+{
+    string name;
+    string loc;                 // "worn"/"pack"/level id, or "" for skills
+    bool   worn = false;        // currently equipped/wielded -> baseline row
+    bool   ided = true;         // false => unid floor piece (info only, no numbers)
+    double dieR = 0, killR = 0; // PROJECTED values (the WITH-this-option numbers)
+    double score = 0;
+    string mark;                // "would_train"/"would_wear"/"would_wield"/"worn"/""
+};
+struct dom_json
+{
+    string domain;              // dom.title, e.g. "SKILLS" / "ARMOUR / Body"
+    string kind;                // "skill"/"armour"/"weapon"/"jewel"
+    vector<dom_row> rows;
+};
+static dom_json     s_dom_json[AP_NDOM];
+
+// FEATURE-2: the latest.txt body of the most recent dump, mirrored verbatim into
+// state.json's "latest_txt" key (so dashboard panel 1 shows the decision dump). And
+// the handoff reason carried from _ap_handoff into the next state.json write (empty
+// for a plain Ctrl-D/Ctrl-V refresh, which is not a handoff).
+static string       s_last_dump_body;
+static string       s_pending_handoff_reason;
+
 // A known gear item, from inventory or the whole-dungeon stash search.
 // `where` is the physical location (level + coord) so the true-move can fetch it;
 // for inventory items `where` is just our position (never materialised).
@@ -1806,10 +1830,21 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
 // candidate, the winner marked. Fills `winner` (identified, beats baseline). The shared
 // yardstick line is emitted ONCE by the dump driver, not here.
 static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
-                             const archetype_info &a, bool &have_winner, proj_winner &winner)
+                             const archetype_info &a, bool &have_winner, proj_winner &winner,
+                             dom_json *jout = nullptr)
 {
     (void) a;
     have_winner = false;
+    // FEATURE-2: reset the structured mirror; rows pushed alongside each text row below
+    // so the JSON carries the SAME numbers/marks the table prints.
+    if (jout)
+    {
+        jout->domain = dom.title;
+        jout->kind = dom.kind == PK_SKILL  ? "skill"
+                   : dom.kind == PK_WEAPON ? "weapon"
+                   : dom.kind == PK_JEWEL  ? "jewel" : "armour";
+        jout->rows.clear();
+    }
     auto fL = [](double c, double p){ return c==p ? string("-") : make_stringf("%.1f->%.1f",c,p); };
     auto fI = [](int c, int p){ return c==p ? string("-") : make_stringf("%d->%d",c,p); };
     string body;
@@ -1837,6 +1872,14 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
                         fL(c.cur.dieR,c.proj.dieR).c_str(),
                         fL(c.cur.killR,c.proj.killR).c_str(),
                         c.score, (int) i==wi ? "  <- would train" : "");
+            if (jout)
+            {
+                dom_row r;
+                r.name = skill_name(c.sk);
+                r.dieR = c.proj.dieR; r.killR = c.proj.killR; r.score = c.score;
+                r.mark = (int) i==wi ? "would_train" : "";
+                jout->rows.push_back(r);
+            }
         }
         if (wi >= 0)
         {
@@ -1872,7 +1915,10 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
             const proj_cand &c = cands[i];
             const string loc = c.worn ? "worn" : c.in_inv ? "pack" : c.where.id.describe();
             if (!c.ided) { body += make_stringf("  %-26s %-10s [unid -- grabbed on explore]\n",
-                                c.disp.name(DESC_PLAIN).c_str(), loc.c_str()); continue; }
+                                c.disp.name(DESC_PLAIN).c_str(), loc.c_str());
+                if (jout) { dom_row r; r.name = c.disp.name(DESC_PLAIN); r.loc = loc;
+                            r.ided = false; jout->rows.push_back(r); }
+                continue; }
             const char *mark = c.worn ? "  [worn]"
                              : ((int) i==wi ? "  <- would wear" : "");
             body += make_stringf("  %-26s %-10s %-8s %-8s %-12s %-12s %8.0f%s\n",
@@ -1880,6 +1926,14 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
                         fI(c.cur.ac,c.proj.ac).c_str(), fI(c.cur.ev,c.proj.ev).c_str(),
                         fL(c.cur.dieR,c.proj.dieR).c_str(), fL(c.cur.killR,c.proj.killR).c_str(),
                         c.score, mark);
+            if (jout)
+            {
+                dom_row r;
+                r.name = c.real.name(DESC_PLAIN); r.loc = loc; r.worn = c.worn;
+                r.dieR = c.proj.dieR; r.killR = c.proj.killR; r.score = c.score;
+                r.mark = c.worn ? "worn" : ((int) i==wi ? "would_wear" : "");
+                jout->rows.push_back(r);
+            }
         }
         if (wi>=0){ have_winner=true; winner.kind=PK_JEWEL; winner.slot=dom.slot;
                     winner.it=cands[wi].real; winner.where=cands[wi].where; winner.gain=wbest; }
@@ -1913,7 +1967,10 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
         const proj_cand &c = cands[i];
         const string loc = c.worn ? "worn" : c.in_inv ? "pack" : c.where.id.describe();
         if (!c.ided){ body += make_stringf("  %-26s [%s, unid -- assume +0; grabbed on explore]\n",
-                            c.disp.name(DESC_PLAIN).c_str(), loc.c_str()); continue; }
+                            c.disp.name(DESC_PLAIN).c_str(), loc.c_str());
+            if (jout) { dom_row r; r.name = c.disp.name(DESC_PLAIN); r.loc = loc;
+                        r.ided = false; jout->rows.push_back(r); }
+            continue; }
         const char *mark = c.worn ? "  [worn]"
                          : ((int) i==wi ? (wpn ? "  <- would wield" : "  <- would wear") : "");
         if (wpn)
@@ -1933,6 +1990,15 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
                         fI(c.cur.ac,c.proj.ac).c_str(), fI(c.cur.ev,c.proj.ev).c_str(),
                         fI(c.cur.sh,c.proj.sh).c_str(), fL(c.cur.dieR,c.proj.dieR).c_str(),
                         c.score, res.c_str(), mark);
+        }
+        if (jout)
+        {
+            dom_row r;
+            r.name = c.real.name(DESC_PLAIN); r.loc = loc; r.worn = c.worn;
+            r.dieR = c.proj.dieR; r.killR = c.proj.killR; r.score = c.score;
+            r.mark = c.worn ? "worn"
+                   : ((int) i==wi ? (wpn ? "would_wield" : "would_wear") : "");
+            jout->rows.push_back(r);
         }
     }
     if (wi>=0){ have_winner=true; winner.kind=dom.kind; winner.slot=dom.slot;
@@ -2003,7 +2069,7 @@ static void _recompute_all_domains()
             if (c.kind==PK_SKILL || c.ided)
                 _project_cand(dom, c, a, N, worn);
         proj_winner w; bool hw=false;
-        s_dom_table[di] = _render_domain(dom, cands, a, hw, w);
+        s_dom_table[di] = _render_domain(dom, cands, a, hw, w, &s_dom_json[di]);
         s_dom_has_winner[di] = hw; if (hw) s_dom_winner[di] = w;
     }
 }
@@ -7100,6 +7166,14 @@ void autopilot_dump_state()
         fclose(f);
         rename(tmp.c_str(), latest.c_str());
     }
+    // FEATURE-2: cache the body for state.json's verbatim latest_txt panel, then emit the
+    // structured state.json alongside latest.txt. This is the SINGLE place state.json is
+    // written, so it covers both Ctrl-D (main.cc calls recompute+dump_state) and a handoff
+    // (_ap_handoff sets s_pending_handoff_reason then calls dump_state). NOT per-turn:
+    // dump_state runs only on handoff / Ctrl-D / Ctrl-V / AP_DUMP_EVERY.
+    s_last_dump_body = body;
+    _ap_write_handoff_state(s_pending_handoff_reason);
+    s_pending_handoff_reason.clear();   // consumed; a later plain refresh is not a handoff
 
     const string log = dir + "decisions.jsonl";
     if (FILE *f = fopen(log.c_str(), "a"))
@@ -7117,6 +7191,167 @@ void autopilot_dump_state()
     }
     // (No in-game message: Ctrl-V/Ctrl-D dump every step and would spam the log.
     //  The file update is silent; watch it in another pane.)
+}
+
+// FEATURE-2: map a handoff reason string to the AP_HANDOFF_* trigger that produced it
+// (the trigger toggles all live in _ap_danger / the stuck watchdog and the reason text
+// is the only thing carried out, so we classify by its content).
+static string _handoff_trigger(const string &reason)
+{
+    if (reason.empty())
+        return "";
+    auto has = [&](const char *s){ return reason.find(s) != string::npos; };
+    if (has("unique"))                return "AP_HANDOFF_UNIQUE";
+    if (has("HP ") && has("<="))      return "AP_HANDOFF_HP_PCT";
+    if (has("tough pack"))            return "AP_HANDOFF_THREAT";
+    if (has("nasty foe"))             return "AP_HANDOFF_NASTY";
+    if (has("stuck"))                 return "AP_HANDOFF_STUCK";
+    if (has("mesmerised") || has("confused") || has("paralysed")
+        || has("petrifying") || has("poison"))
+        return "AP_HANDOFF_STATUS";
+    return "";
+}
+
+// FEATURE-2: serialize ONE structured state.json (the dashboard data document) into
+// CRAWL_AP_DEBUG_DIR, ATOMICALLY (tmp + rename, so a poller never reads a torn file).
+// One top-level key per dashboard panel; numbers/marks are the SAME ones the text
+// projection table (s_dom_json, filled by _render_domain) prints. Hand-rolled JSON
+// (no deps); every string runs through _json_str. Written only on handoff / Ctrl-D /
+// Ctrl-V / AP_DUMP_EVERY -- never per turn -- so its cost is irrelevant to pacing.
+static void _ap_write_handoff_state(const string &reason)
+{
+    const char *dbg_env = getenv("CRAWL_AP_DEBUG_DIR");
+    string dir = dbg_env ? dbg_env : "../../util/ap_tests/.debug";
+    if (!check_mkdir("Autopilot debug directory", &dir, true))
+        return;                                   // dir now has a trailing separator
+
+    const level_id here = level_id::current();
+    const int hp_pct = you.hp_max > 0 ? (you.hp * 100) / you.hp_max : 0;
+    const danger_info d = _danger_summary();
+    const archetype_info a = _archetype();
+    const string yard = make_stringf("%s [HP%d AC%d EV%d]",
+                            mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev);
+    auto jnum = [](double v){ return make_stringf("%.4g", v); };
+
+    string j = "{";
+
+    // -- meta --
+    j += "\"meta\":{";
+    j += make_stringf("\"ts\":%d,", you.num_turns);
+    j += "\"place\":" + _json_str(here.describe()) + ",";
+    j += make_stringf("\"turn\":%d,", you.num_turns);
+    j += make_stringf("\"seed\":%llu,", (unsigned long long) crawl_state.seed);
+    j += make_stringf("\"hp\":%d,\"mhp\":%d,\"hp_pct\":%d", you.hp, you.hp_max, hp_pct);
+    j += "},";
+
+    // -- handoff --
+    j += "\"handoff\":{";
+    j += make_stringf("\"active\":%s,", s_active ? "true" : "false");
+    j += "\"reason\":" + _json_str(reason) + ",";
+    j += "\"trigger\":" + _json_str(_handoff_trigger(reason)) + ",";
+    j += "\"status_flags\":{";
+    j += make_stringf("\"mesmerised\":%s,", you.beheld() ? "true" : "false");
+    j += make_stringf("\"confused\":%s,",   you.confused() ? "true" : "false");
+    j += make_stringf("\"paralysed\":%s,",  you.paralysed() ? "true" : "false");
+    j += make_stringf("\"petrifying\":%s,", (you.petrifying() || you.petrified()) ? "true" : "false");
+    j += make_stringf("\"berserk\":%s,",    you.berserk() ? "true" : "false");
+    j += make_stringf("\"slowed\":%s,",     you.duration[DUR_SLOW] ? "true" : "false");
+    j += make_stringf("\"poisoned\":%s,",   get_player_poisoning() > 0 ? "true" : "false");
+    j += "\"code\":" + _json_str(_status_flags());
+    j += "},";
+    j += "\"threats_summary\":{";
+    j += make_stringf("\"n\":%d,\"adjacent\":%d,\"nearest\":%d,"
+                      "\"max_threat\":%d,\"sum_threat\":%d,",
+                      d.n, d.adjacent, d.nearest, d.max_threat, d.sum_threat);
+    j += "\"nearest_list\":" + d.list;   // d.list is already a JSON array of strings
+    j += "}";
+    j += "},";
+
+    // -- projection (structured benefit-projection tables, same numbers as the text dump) --
+    j += "\"projection\":[";
+    for (int di = 0; di < AP_NDOM; ++di)
+    {
+        const dom_json &dj = s_dom_json[di];
+        if (di) j += ",";
+        j += "{";
+        j += "\"domain\":" + _json_str(dj.domain) + ",";
+        j += "\"kind\":" + _json_str(dj.kind) + ",";
+        j += "\"yardstick\":" + _json_str(yard) + ",";
+        j += "\"columns\":[\"name\",\"loc\",\"dieR\",\"killR\",\"score\",\"mark\",\"worn\",\"ided\"],";
+        j += "\"rows\":[";
+        for (size_t i = 0; i < dj.rows.size(); ++i)
+        {
+            const dom_row &r = dj.rows[i];
+            if (i) j += ",";
+            j += "{";
+            j += "\"name\":" + _json_str(r.name) + ",";
+            j += "\"loc\":" + _json_str(r.loc) + ",";
+            j += "\"dieR\":" + jnum(r.dieR) + ",";
+            j += "\"killR\":" + jnum(r.killR) + ",";
+            j += "\"score\":" + jnum(r.score) + ",";
+            j += "\"mark\":" + _json_str(r.mark) + ",";
+            j += make_stringf("\"worn\":%s,\"ided\":%s",
+                              r.worn ? "true" : "false", r.ided ? "true" : "false");
+            j += "}";
+        }
+        j += "]}";
+    }
+    j += "],";
+
+    // -- monsters / spawns: empty placeholders (FEATURE-4 / FEATURE-5 fill these) --
+    j += "\"monsters\":[],";
+    j += "\"spawns\":[],";
+
+    // -- raw: the debug panel (config knobs in effect + nav-memory + current decision) --
+    j += "\"raw\":{";
+    j += "\"config\":{";
+    {
+        static const char *KNOBS[] = {
+            "AP_HANDOFF_UNIQUE", "AP_HANDOFF_HP_PCT", "AP_HANDOFF_THREAT",
+            "AP_HANDOFF_NASTY", "AP_HANDOFF_STATUS", "AP_HANDOFF_STUCK",
+            "AP_W_SURVIVE", "AP_W_KILL", "AP_W_RESIST",
+            "AP_NO_ARMOR_PROJ", "AP_NO_AUTO_SKILLS", "AP_DUMP_EVERY",
+            "CRAWL_AP_DEBUG_DIR",
+        };
+        bool first = true;
+        for (const char *k : KNOBS)
+        {
+            const char *v = getenv(k);
+            if (!first) j += ",";
+            first = false;
+            j += _json_str(k) + ":" + (v ? _json_str(v) : "null");
+        }
+    }
+    j += "},";
+    j += "\"nav\":{";
+    j += make_stringf("\"cleared_count\":%d,", (int) s_cleared_levels.size());
+    j += make_stringf("\"avoid_count\":%d,", (int) s_avoid_down.size());
+    j += "\"subbranch\":" + _json_str(_ser_lp(s_subbranch)) + ",";
+    j += "\"lair_pos\":" + _json_str(_ser_lp(s_lair_pos)) + ",";
+    j += make_stringf("\"temple_done\":%s", s_temple_done ? "true" : "false");
+    j += "},";
+    j += "\"decision\":{";
+    j += make_stringf("\"valid\":%s,", g_ap_last.valid ? "true" : "false");
+    j += "\"pol\":" + _json_str(g_ap_last.valid ? g_ap_last.pol : "") + ",";
+    j += "\"why\":" + _json_str(g_ap_last.why) + ",";
+    j += make_stringf("\"cmd\":%d", (int) (g_ap_last.valid ? g_ap_last.command : CMD_NO_CMD));
+    j += "}";
+    j += "},";
+
+    // -- latest_txt: the full current latest.txt decision dump, verbatim (panel 1) --
+    j += "\"latest_txt\":" + _json_str(s_last_dump_body);
+
+    j += "}\n";
+
+    // Atomic replace: write a temp then rename so a polling reader never sees a torn file.
+    const string out = dir + "state.json";
+    const string tmp = out + ".tmp";
+    if (FILE *f = fopen(tmp.c_str(), "w"))
+    {
+        fputs(j.c_str(), f);
+        fclose(f);
+        rename(tmp.c_str(), out.c_str());
+    }
 }
 
 // Snapshot the whole game + autopilot nav-memory aside (immutable copy), so an
@@ -7193,7 +7428,12 @@ static void _ap_handoff(const string &reason)
     s_active = false;
     if (crawl_state.io_inited)
         mprf(MSGCH_PLAIN, "⏸ Copilot paused: %s", reason.c_str());
-    _ap_write_handoff_state(reason);   // FEATURE-2 fills this (state.json)
+    // FEATURE-2: carry the handoff reason into the next dump, then refresh latest.txt AND
+    // state.json in one pass. autopilot_dump_state() consumes s_pending_handoff_reason
+    // when it writes state.json (and clears it), so a later plain Ctrl-D refresh records
+    // reason="". (dump_state never calls back into _ap_handoff -- no recursion.)
+    s_pending_handoff_reason = reason;
+    autopilot_dump_state();
     // Headless evidence: record the handoff to the telemetry stream.
     if (FILE *f = _telem_file())
     {
