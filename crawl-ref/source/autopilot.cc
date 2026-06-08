@@ -766,6 +766,120 @@ static fight_eval _eval_fight(monster *primary)
 }
 
 // ===========================================================================
+// COPILOT DANGER CLASSIFIER + HANDOFF (FEATURE-1)
+// (spec: docs/superpowers/specs/2026-06-08-copilot-pivot-design.md, sections 1 & 3)
+// The single gate evaluated BEFORE the autonomous policy chain commits to any
+// action. When it returns a reason the control loop in _decide() hands the
+// keyboard back to the player (s_active=false) instead of acting. Each trigger
+// is an individual env toggle, default ON; resume is manual only (Ctrl-A).
+// ===========================================================================
+
+// A handoff trigger reads ON by default and is DISABLED only when its env var is
+// set to a false-ish value ("0"/"off"/"no"/"false"/empty) -- matches the
+// "AP_HANDOFF_* default-ON; set to DISABLE" convention documented in CLAUDE.md.
+static bool _handoff_on(const char *name)
+{
+    const char *v = getenv(name);
+    if (!v)
+        return true;                       // unset => ON
+    return !(v[0] == '\0' || v[0] == '0'
+             || v[0] == 'n' || v[0] == 'N'
+             || v[0] == 'f' || v[0] == 'F'
+             || ((v[0] == 'o' || v[0] == 'O')
+                 && (v[1] == 'f' || v[1] == 'F')));  // off/Off
+}
+
+// state.json hook -- FEATURE-2 fills this on handoff/Ctrl-D. Intentionally a stub
+// here so the handoff control loop has a single, named place to write the dashboard
+// document later without re-touching the danger gate. (Do NOT implement now.)
+static void _ap_write_handoff_state(const string &reason)
+{
+    // TODO(FEATURE-2): serialize one structured state.json into CRAWL_AP_DEBUG_DIR
+    // (handoff reason + HP/status/per-monster threats + the benefit-projection
+    // tables) for the browser dashboard to poll. No-op until then.
+    (void) reason;
+}
+
+// The central danger gate. Returns true + sets *reason when any enabled trigger
+// fires; the control loop then performs the handoff. Covers the unique / low-HP /
+// status / tough-pack / nasty-foe triggers. The stuck/no-progress trigger
+// (AP_HANDOFF_STUCK) is wired separately into _decide()'s watchdog (it owns the
+// per-level no-progress state) but routes through the SAME handoff path.
+static bool _ap_danger(string *reason)
+{
+    // 1. Hostile UNIQUE anywhere in LOS (monster_near_iterator => already LOS-bound).
+    if (_handoff_on("AP_HANDOFF_UNIQUE") && _hostile_unique_near(LOS_RADIUS))
+    {
+        if (reason) *reason = "hostile unique in view";
+        return true;
+    }
+
+    // 2. Low HP: HP <= AP_HANDOFF_HP_PCT% of max (default 40; 0 disables).
+    {
+        const char *e = getenv("AP_HANDOFF_HP_PCT");
+        const int pct = e ? atoi(e) : 40;
+        if (pct > 0 && you.hp_max > 0 && you.hp * 100 <= you.hp_max * pct)
+        {
+            if (reason)
+                *reason = make_stringf("HP %d/%d <= %d%%", you.hp, you.hp_max, pct);
+            return true;
+        }
+    }
+
+    // 3. Status affliction: mesmerised / confused / paralysed / petrifying /
+    //    heavy poison (poison queued to drop us below a third of max HP).
+    if (_handoff_on("AP_HANDOFF_STATUS"))
+    {
+        const char *st = nullptr;
+        if (you.beheld())                                  st = "mesmerised";
+        else if (you.confused())                           st = "confused";
+        else if (you.paralysed())                          st = "paralysed";
+        else if (you.petrifying() || you.petrified())      st = "petrifying";
+        else if (get_player_poisoning() > 0
+                 && poison_survival() <= you.hp_max / 3)    st = "heavy poison";
+        if (st)
+        {
+            if (reason) *reason = st;
+            return true;
+        }
+    }
+
+    // The fight-model triggers only matter with a real (non-harmless) hostile near.
+    if (monster *nm = _nearest_hostile())
+    {
+        const fight_eval fe = _eval_fight(nm);
+
+        // 4. Tough pack: >=2 near hostiles whose aggregate incoming-threat the model
+        //    rates a loss OR exceeds the AP_HANDOFF_THREAT cutoff. Default cutoff =
+        //    half our max HP of incoming DPR per round (a pack that can halve us each
+        //    round); set AP_HANDOFF_THREAT=0 to disable, or to an absolute DPR value.
+        if (fe.pack >= 2)
+        {
+            const char *e = getenv("AP_HANDOFF_THREAT");
+            const double cutoff = e ? atof(e) : (you.hp_max * 0.5);
+            const bool enabled = !e || cutoff > 0.0;
+            if (enabled && (!fe.winnable || fe.incoming >= cutoff))
+            {
+                if (reason)
+                    *reason = make_stringf("tough pack (%d foes, incoming %.0f/round)",
+                                           fe.pack, fe.incoming);
+                return true;
+            }
+        }
+
+        // 5. Nasty / out-of-depth SINGLE foe the fight model rates a likely loss.
+        if (_handoff_on("AP_HANDOFF_NASTY") && fe.pack <= 1 && !fe.winnable)
+        {
+            if (reason)
+                *reason = make_stringf("nasty foe: %s",
+                                       nm->name(DESC_PLAIN).c_str());
+            return true;
+        }
+    }
+    return false;
+}
+
+// ===========================================================================
 // SKILL-BENEFIT PROJECTION + 100%-FOCUS AUTO-SWITCHER
 // (spec: docs/superpowers/specs/2026-06-04-skill-investment-projection-design.md)
 // Uses REAL engine math throughout (damage_rating / attack_delay().expected() /
@@ -7072,6 +7186,25 @@ void autopilot_snapshot()
 
 static command_type _decide();
 
+// COPILOT HANDOFF (FEATURE-1): disengage, tell the player why, and leave a hook for
+// the dashboard state.json. Resume is manual only (Ctrl-A => autopilot_toggle).
+static void _ap_handoff(const string &reason)
+{
+    s_active = false;
+    if (crawl_state.io_inited)
+        mprf(MSGCH_PLAIN, "⏸ Copilot paused: %s", reason.c_str());
+    _ap_write_handoff_state(reason);   // FEATURE-2 fills this (state.json)
+    // Headless evidence: record the handoff to the telemetry stream.
+    if (FILE *f = _telem_file())
+    {
+        fprintf(f, "{\"k\":\"handoff\",\"turn\":%d,\"place\":%s,\"hp\":%d,\"mhp\":%d,"
+                   "\"reason\":%s}\n",
+                you.num_turns, _json_str(level_id::current().describe()).c_str(),
+                you.hp, you.hp_max, _json_str(reason).c_str());
+        fflush(f);   // persist immediately: nothing else writes until manual resume
+    }
+}
+
 command_type autopilot_next_command()
 {
     _runlog_install_tee();   // no-op unless CRAWL_AP_RUNLOG set; installs once
@@ -7411,20 +7544,38 @@ static command_type _decide()
     command_type result;
     command_type c;
     const char *pol;
-    if ((c = _policy_survival()) != CMD_NO_CMD)
+    string dreason;
+    // COPILOT DANGER GATE (FEATURE-1): pre-empts the WHOLE policy chain. A hostile
+    // unique / low HP / status affliction / tough pack / nasty foe hands the keyboard
+    // back to the player instead of acting autonomously. Runs above survival so we
+    // pause (player resolves) rather than auto-quaff/teleport into a dangerous spot.
+    if (s_active && _ap_danger(&dreason))
+    {
+        _ap_handoff(dreason);
+        result = CMD_NO_CMD, pol = "handoff";
+    }
+    else if ((c = _policy_survival()) != CMD_NO_CMD)
         result = c, pol = "survival";
     else if (stuck || doomed)
     {
-        // USER DIRECTIVE: a stuck loop must SUICIDE immediately -- never paper over it
-        // with a reroute (which hid the seed-6 D:3<->D:4 oscillation as 20k "alive"
-        // turns). Terminating at the stuck level makes the stall VISIBLE: it records a
-        // trapped event right where progress died, so the death-checkpoint harness and
-        // collect_cases surface it instead of masking it. Any genuine navigation gap
-        // (e.g. a downstair we can't route to) must be fixed in the relevant policy,
-        // not rescued here.
-        _autopilot_terminate(doomed ? (bezotted() ? "bezotted" : "level-cap")
-                                    : "stuck");
-        result = CMD_SAFE_WAIT, pol = "stuck";
+        // COPILOT (FEATURE-1): a stuck/no-progress loop HANDS OFF to the player -- this
+        // REPLACES the suicide watchdog (a stuck character is the player's to rescue,
+        // not to kill). The legacy SUICIDE path stays available behind
+        // AP_SUICIDE_ON_STUCK (default OFF) for unattended/legacy -autopilot sweeps,
+        // where terminating at the stuck level keeps the stall VISIBLE for the harness.
+        if (!getenv("AP_SUICIDE_ON_STUCK") && _handoff_on("AP_HANDOFF_STUCK"))
+        {
+            _ap_handoff(doomed ? (bezotted() ? "stuck: bezotted"
+                                             : "stuck: no progress (level-cap)")
+                               : "stuck: no progress");
+            result = CMD_NO_CMD, pol = "handoff";
+        }
+        else
+        {
+            _autopilot_terminate(doomed ? (bezotted() ? "bezotted" : "level-cap")
+                                        : "stuck");
+            result = CMD_SAFE_WAIT, pol = "stuck";
+        }
     }
     else if ((c = _mode_confused_hold()) != CMD_NO_CMD)
         result = c, pol = "confused";
