@@ -311,6 +311,32 @@ static coord_def _nearest_feat(Pred pred)
     return best;
 }
 
+// Like _nearest_feat but only returns a feature we can actually PATH to (one engine flood;
+// reachable iff its travel-distance cell is positive, our own square reads 0). A policy that
+// steps toward a known-but-walled-off feature (a down-stair across a deep-water band on a
+// fragmented Lair level) issues a move the engine refuses, the turn never advances, and the
+// spin watchdog suicides -- peel_herd did exactly this on Lair:3. Picking only a reachable
+// target makes the step legal, or yields cleanly when none is reachable. Mirrors the
+// reachability filter _nearest_down_avoiding already uses for descent.
+template <typename Pred>
+static coord_def _nearest_reachable_feat(Pred pred)
+{
+    fill_travel_point_distance(you.pos());
+    coord_def best;
+    int best_dist = INT_MAX;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        const coord_def p = *ri;
+        if (!env.map_knowledge(p).known() || !pred(env.map_knowledge(p).feat()))
+            continue;
+        if (!(p == you.pos() || travel_point_distance[p.x][p.y] > 0))
+            continue;                          // known but not pathable -> skip
+        const int d = grid_distance(you.pos(), p);
+        if (d < best_dist) { best_dist = d; best = p; }
+    }
+    return best;
+}
+
 // HARMLESS monsters that are never a combat TARGET or a THREAT: engine "firewood"
 // (plants/fungi/stationary) plus BUTTERFLIES. Jeremiah passively streams 2 hostile
 // butterflies/turn -- 1 HP, no attack, M_NO_THREAT, but NOT engine-firewood (they
@@ -826,7 +852,19 @@ static monster_type _depth_archetype()
     // NOT the rare/huge-hit ogres/giants -- a single lucky big tick over-weights
     // defence). Each gives killR headroom (HP) + non-trivial incoming so both the
     // survive and kill terms stay meaningful. The dump's yardstick line shows them.
-    const int d = here.depth;            // 1-based within branch (D:n for the Dungeon)
+    //
+    // MONOTONIC DEPTH: gear/skill projection is a forward investment for pushing DEEPER,
+    // so value it against the DEEPEST level reached in this branch -- NOT whatever level we
+    // momentarily stand on. Without this, stairdancing/nibbling across a depth-band boundary
+    // (D:7 WOLF <-> D:8 TROLL) flips the projected-best gear every crossing, so the equip
+    // policy ping-pongs rings/body-armour back and forth (observed: 8x +4-protection<->+6-
+    // strength ring swaps + plate<->scale-mail churn on D:8 while nibbling D:7-D:9). The
+    // per-recompute swap-gain is antisymmetric ONLY for a fixed archetype; a changing
+    // archetype made both swap directions read positive. A high-water depth never downgrades
+    // on ascent, so the winner re-tunes only on genuine progress -- the churn cannot recur.
+    static int high[NUM_BRANCHES] = {0};
+    if (here.depth > high[here.branch]) high[here.branch] = here.depth;
+    const int d = high[here.branch];     // deepest reached in this branch (D:n for the Dungeon)
     if (d <= 2)  return MONS_GNOLL;          // 13 HP, d6
     if (d <= 4)  return MONS_ORC_WARRIOR;    // 28 HP, d12
     if (d <= 7)  return MONS_WOLF;           // 22 HP, d12, fast
@@ -1138,27 +1176,45 @@ static void _maybe_switch_skill()
         return;
     const archetype_info a = _archetype();
     const unsigned int N = _project_xp_n();
+    static skill_type s_last_focus = SK_NONE;
     skill_type best = SK_NONE;
-    double bestscore = -1e18;
+    double bestscore = -1e18, cur_score = -1e18;
     for (skill_type s : _allowed_skills())
     {
         const double sc = _skill_score(_project_skill(s, a, N));
         if (sc > bestscore) { bestscore = sc; best = s; }
+        if (s == s_last_focus) cur_score = sc;
     }
     if (best == SK_NONE)
         return;
-    static skill_type s_last_focus = SK_NONE;
+    // HYSTERESIS: keep training the current focus unless another skill beats it by a clear
+    // MARGIN. The raw best flips every recompute between the near-tied top skills (Axes /
+    // Fighting / Dodging scores sit within ~1-2 of each other and re-order as we level), so
+    // training "the best" thrashed across all three (9 switches in 2000 turns) and split XP
+    // so NONE reached its breakpoint -- the bot then could not land hits and missed a 16-HP
+    // iguana to death at D:3 XL4. Committing until genuinely dominated concentrates XP so a
+    // skill actually reaches its accuracy/DPR payoff. AP_SKILL_MARGIN overrides the default.
+    static const double margin = []{
+        const char *e = getenv("AP_SKILL_MARGIN"); double v = e ? atof(e) : 1.5;
+        return v > 0 ? v : 1.5;
+    }();
+    skill_type focus = best;
+    if (s_last_focus != SK_NONE && best != s_last_focus
+        && bestscore < cur_score + margin)
+    {
+        focus = s_last_focus;          // not clearly better -> stay, don't split XP
+    }
     you.auto_training = false;
     for (int i = 0; i < NUM_SKILLS; ++i)
         you.train[(skill_type) i] = TRAINING_DISABLED;
-    you.train[best] = TRAINING_ENABLED;
+    you.train[focus] = TRAINING_ENABLED;
     reset_training();
-    if (best != s_last_focus)
+    if (focus != s_last_focus)
     {
         _runlog("SKILL", "train 100%% %s (was %s)",
-                skill_name(best),
+                skill_name(focus),
                 s_last_focus == SK_NONE ? "engine" : skill_name(s_last_focus));
-        s_last_focus = best;
+        s_last_focus = focus;
     }
 }
 
@@ -1965,6 +2021,33 @@ static item_def *_find_smallest_unid_scroll()
 
 // One step toward target along the travel pathfinder, or CMD_NO_CMD if there
 // is no reachable next step. Moving into a hostile resolves as an attack.
+// Convert a UNIT step delta (from you.pos()) to a movement command, avoiding an ILLEGAL
+// door diagonal: DCSS forbids a diagonal move INTO or OUT of a door tile (a door sits in a
+// wall gap, so the two orthogonally-shared cells are walls -- the "squeeze" the LEGAL-BFS
+// notes). Issuing the raw diagonal is silently refused (0 game turns), so the bot re-decides
+// the same step forever and the spin watchdog suicides (peel_herd marched diagonally at an
+// open door on a Lair:3 up-stair). When the diagonal is door-blocked, step ORTHOGONALLY
+// toward the waypoint along whichever axis is open -- which lines us up to enter/leave the
+// door orthogonally on the next step. Plain wall-corner diagonals stay legal (no guard).
+static command_type _dir_cmd(const coord_def &d)
+{
+    if (d.x != 0 && d.y != 0
+        && (feat_is_door(env.grid(you.pos() + d)) || feat_is_door(env.grid(you.pos()))))
+    {
+        auto open = [](const coord_def &c) {
+            if (!in_bounds(c))
+                return false;
+            const dungeon_feature_type f = env.grid(c);
+            return !feat_is_solid(f) && !feat_is_door(f)
+                && f != DNGN_DEEP_WATER && f != DNGN_LAVA;
+        };
+        if (open(you.pos() + coord_def(d.x, 0))) return direction_to_command(d.x, 0);
+        if (open(you.pos() + coord_def(0, d.y))) return direction_to_command(0, d.y);
+        return CMD_NO_CMD;                  // both orthogonal approaches blocked -> yield
+    }
+    return direction_to_command(d.x, d.y);
+}
+
 static command_type _step_toward(const coord_def &target)
 {
     if (target == you.pos())
@@ -1975,9 +2058,9 @@ static command_type _step_toward(const coord_def &target)
     {
         // Adjacent: step straight there. Diagonal moves between two wall corners are
         // LEGAL in DCSS (no orthogonal-blocking rule for the player), so there is no
-        // "squeeze" to guard against -- trust the engine's own move legality.
-        const coord_def d = target - you.pos();
-        return direction_to_command(d.x, d.y);
+        // "squeeze" to guard against -- trust the engine's own move legality. (A door
+        // diagonal IS refused, though, so _dir_cmd reroutes that orthogonally.)
+        return _dir_cmd(target - you.pos());
     }
 
     const double t0 = _cpu();
@@ -1998,7 +2081,7 @@ static command_type _step_toward(const coord_def &target)
     // stair). Treat a non-unit step as "can't step there" instead of asserting.
     if (abs(d.x) > 1 || abs(d.y) > 1)
         return CMD_NO_CMD;
-    return direction_to_command(d.x, d.y);
+    return _dir_cmd(d);
 }
 
 // Head toward target. Prefer engine autotravel (fast, multi-turn); if travel
@@ -2299,6 +2382,67 @@ static command_type _mode_confused_hold()
     return CMD_WAIT;                     // foe near but not adjacent: hold, don't stagger
 }
 
+// MESMERISE: a merfolk siren's song BEHOLDS us -- the engine then REFUSES every move that
+// increases distance to the beholder ("You cannot move away from the merfolk siren!"). The
+// navigation / peel / retreat policies keep issuing away-steps that are silently refused (0
+// game turns), so the bot re-decides forever and the spin watchdog suicides (seed 1 Lair:3:
+// beheld by a siren across water, full HP). When beheld and no foe is adjacent: step straight
+// TOWARD the nearest beholder if the tile that way is open and shrinks the gap (closing is
+// allowed); else it is unreachable (aquatic, across water) -> WAIT, which elapses a turn
+// (resetting the spin) and lets the song lapse once the siren submerges or leaves our LOS.
+// Yields when a foe is ADJACENT (combat attacks it in place -- an attack is allowed while
+// beheld) and when nothing is beholding us. Runs high, beside confused_hold, so no lower
+// policy issues a refused away-move.
+static command_type _mode_beheld()
+{
+    if (!you.beheld())
+        return CMD_NO_CMD;
+    // Take FULL control while beheld: the away-policies (peel/stairdance/stair_lure) sit
+    // ABOVE combat, so yielding would just hand them control to issue another refused
+    // away-move. Always return a command -- attack / close / wait -- so none of them runs.
+    monster *beholder = nullptr, *adj = nullptr;
+    int nd = INT_MAX, adjd = INT_MAX;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE || _ap_harmless(m))
+            continue;
+        const int d = grid_distance(you.pos(), m->pos());
+        if (d <= 1 && d < adjd) { adjd = d; adj = m; }
+        if (you.beheld_by(*m) && d < nd) { nd = d; beholder = m; }
+    }
+    // An ADJACENT foe can be ATTACKED in place: the engine processes the melee BEFORE the
+    // "can't move away" check, so the swing always lands (and kills the beholder if it is the
+    // adjacent one, breaking the hold). Prefer hitting the beholder itself.
+    if (adj)
+    {
+        const monster *tgt = (beholder && nd <= 1) ? beholder : adj;
+        _ap_why("beheld: attack the adjacent foe (kills the beholder -> breaks the hold)");
+        return direction_to_command(tgt->pos().x - you.pos().x,
+                                    tgt->pos().y - you.pos().y);
+    }
+    // No foe adjacent: step straight TOWARD the nearest beholder if that tile is open and
+    // shrinks the gap (closing is allowed). Otherwise it is unreachable (aquatic siren across
+    // water) -> WAIT, which elapses a turn (resets the spin) and lets the song lapse once the
+    // siren submerges or leaves LOS. WAIT (never NO_CMD) so no away-policy spins meanwhile.
+    if (beholder)
+    {
+        const coord_def dir(
+            (beholder->pos().x > you.pos().x) - (beholder->pos().x < you.pos().x),
+            (beholder->pos().y > you.pos().y) - (beholder->pos().y < you.pos().y));
+        const coord_def cand = you.pos() + dir;
+        if (in_bounds(cand) && !feat_is_solid(env.grid(cand))
+            && env.grid(cand) != DNGN_DEEP_WATER && env.grid(cand) != DNGN_LAVA
+            && grid_distance(cand, beholder->pos()) < nd && !monster_at(cand))
+        {
+            _ap_why("beheld: close on the beholder to break its hold");
+            return _dir_cmd(dir);
+        }
+    }
+    _ap_why("beheld: beholder unreachable -- wait for the song to lapse");
+    return CMD_WAIT;
+}
+
 // Number of non-solid (steppable-into for a monster) tiles around a cell -- a
 // proxy for how many enemies can attack something standing there. A corridor is
 // 2, a doorway/corner ~3, an open room 5-8.
@@ -2333,6 +2477,46 @@ static bool _blinker_swarm()
             ++blink;
     }
     return tot > 0 && blink * 2 >= tot;     // half or more are blinkers
+}
+
+// A foe not worth CHASING: it out-paces us so pursuit is futile and just feeds it free
+// hits while we never close. Combat skips it at RANGE (still cleaves it when it ends up
+// adjacent); the repositioning + navigation policies treat it as a non-blocker. blink
+// frog: teleports away each time we approach (Lair) -- the bot chased one across Lair:2
+// and waited beside the flickering pack on Lair:1 until the watchdog suicided at full HP.
+// swamp dragon / spriggan druid: kiting Swamp casters (poison gas / angry forest), the
+// pre-existing skip this generalises. These appear in the Lair/Swamp only, so the Dungeon
+// path stays byte-identical (no RNG fork).
+static bool _is_kiter(const monster *m)
+{
+    return m && (m->type == MONS_BLINK_FROG
+              || m->type == MONS_SWAMP_DRAGON
+              || m->type == MONS_SPRIGGAN_DRUID);
+}
+
+// Should explore / clear / descend HOLD because of a hostile? Only for one the combat
+// policies will actually engage now: an ADJACENT foe, or a reachable non-kiting foe at
+// range. A kiting foe we deliberately skip in combat (blink frog / swamp caster -- chasing
+// is futile) or an unreachable standoff foe (no progress for many turns) must NOT freeze
+// navigation -- otherwise the bot stares at a flickering blink frog forever (seed 1 Lair:1,
+// full HP -> watchdog suicide). This mirrors the combat skip + the s_standoff release the
+// standoff comment promised but never wired into explore/descend, so the policies agree.
+static bool _nav_blocked_by_hostile()
+{
+    if (s_standoff)
+        return false;                       // stalemate vs unreachable foes -> navigate on
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE || _ap_harmless(m))
+            continue;
+        if (grid_distance(you.pos(), m->pos()) <= 1)
+            return true;                    // adjacent: deal with it before wandering off
+        if (_is_kiter(m))
+            continue;                       // can't catch it -> explore/descend past it
+        return true;                        // a normal foe at range: combat/peel own it first
+    }
+    return false;
 }
 
 // True if every hostile within striking range is a TRIVIAL monster we kill without
@@ -2893,6 +3077,9 @@ static command_type _mode_stair_lure()
 {
     if (getenv("AP_NO_LURE"))
         return CMD_NO_CMD;
+    if (_blinker_swarm())
+        return CMD_NO_CMD;                       // can't lure teleporters to a stair -- combat
+                                                 // cleaves them in place / we navigate past
     const threat_survey s = _survey();
     if (you.hp * 100 < you.hp_max * 40)
         return CMD_NO_CMD;                       // hurt -> survival/retreat handle it
@@ -3039,8 +3226,8 @@ static command_type _mode_peel_herd()
     // Lair:2 when it danced up into an uncleared Lair:1). Fall back to the up/exit
     // only if no down stair is reachable. HOLD on the stair and take it the instant
     // 1-2 are adjacent so only those few follow.
-    const coord_def dn = _nearest_feat(_is_down_stair);
-    const coord_def up = _nearest_feat(_is_up_or_exit);
+    const coord_def dn = _nearest_reachable_feat(_is_down_stair);
+    const coord_def up = _nearest_reachable_feat(_is_up_or_exit);
     const bool go_down = !dn.origin();
     // Only an UP/exit stair is reachable but ascending would MERGE this herd with
     // an uncleared level above (see _safe_to_ascend): do NOT peel up. Fall through
@@ -3533,18 +3720,13 @@ static command_type _policy_combat()
 
     for (monster *m : hostiles)
     {
-        // Don't CHASE a kiting Swamp caster -- chasing (focus_ranged hunts it) just
-        // exposes us to its AC-ignoring ranged attack while it out-paces us:
-        //  - swamp dragon: breathes poison GAS (gassed seed 30 to death on Swamp:2);
-        //  - spriggan druid: FAST (speed 14) + awakens the forest (angry trees).
-        // Skip it unless already adjacent (it cornered us); explore/rune-rush then
-        // routes PAST it to a down stair. These appear on Swamp:2+, so the dragon/
-        // druid-free Swamp:1 path and the Dungeon stay byte-identical (no RNG fork).
-        if ((m->type == MONS_SWAMP_DRAGON || m->type == MONS_SPRIGGAN_DRUID)
-            && grid_distance(you.pos(), m->pos()) > 1)
-        {
+        // Don't CHASE a kiting foe (see _is_kiter): chasing exposes us while it out-paces
+        // us (blink frog teleports off; swamp dragon's poison gas / spriggan druid's angry
+        // forest). Skip it unless already adjacent (it cornered us); explore/rune-rush then
+        // routes PAST it. Kiters appear in the Lair/Swamp only -> the Dungeon stays
+        // byte-identical (no RNG fork).
+        if (_is_kiter(m) && grid_distance(you.pos(), m->pos()) > 1)
             continue;
-        }
         // INNER FLAME: an ignited monster (a Lair:2 will-o-the-wisp casts it) EXPLODES
         // for fire when it dies, so killing it point-blank blows US up (no rF). Skip
         // meleeing it -- BUT ONLY if there's another hostile to hit meanwhile (the
@@ -4457,8 +4639,11 @@ static command_type _policy_explore()
     if (s_cleared_levels.count(here))
         return CMD_NO_CMD;                 // already fully explored -> descend/etc.
     // Autoexplore refuses to run with a hostile in view; the higher policies (combat,
-    // peel, ...) own that case. Only drive it when safe.
-    if (_nearest_hostile())
+    // peel, ...) own that case. Only drive it when safe -- but a kiting/standoff foe we
+    // will never engage (blink frog at range) must not freeze us here: yield to descend,
+    // which single-steps to a known down-stair and escapes the level (the stall-detection
+    // below also nudges via the engine pathfinder).
+    if (_nav_blocked_by_hostile())
         return CMD_NO_CMD;
 
     static level_id s_expl_level;
@@ -4539,7 +4724,7 @@ static command_type _policy_stair_first()
 {
     if (getenv("AP_NO_STAIR_FIRST"))
         return CMD_NO_CMD;
-    if (_nearest_hostile())
+    if (_nav_blocked_by_hostile())
         return CMD_NO_CMD;                  // pack near the stair -> combat/stairdance own it
     const level_id here = level_id::current();
     if (s_cleared_levels.count(here))
@@ -5198,7 +5383,7 @@ static command_type _policy_descend()
     // deeper) -- seed 2 walked off D:4 onto a down-stair with orc wizards still up and
     // died on D:5, never clearing D:4. Handle the monsters (combat/wait), then descend.
     // Temple is exempt (no rune/monsters; leaving it is pure navigation).
-    if (br != BRANCH_TEMPLE && _nearest_hostile())
+    if (br != BRANCH_TEMPLE && _nav_blocked_by_hostile())
         return CMD_NO_CMD;
     // FULLY EXPLORE before descending the Dungeon: only take a down-stair once this
     // level is marked CLEARED (explore ran the frontier dry with nothing in view).
@@ -7243,6 +7428,10 @@ static command_type _decide()
     }
     else if ((c = _mode_confused_hold()) != CMD_NO_CMD)
         result = c, pol = "confused";
+    // beheld: a merfolk siren has us mesmerised -- close on it or WAIT out the song; never
+    // let a lower policy issue an away-move the engine refuses (0-turn spin -> suicide).
+    else if ((c = _mode_beheld()) != CMD_NO_CMD)
+        result = c, pol = "beheld";
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
     // arrival_shout: just descended onto a clear level -> shout once + bounded wait to
