@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# ap — root-directory run wrapper for the Crawl auto-player (copilot).
+#
+# One executable at the repo root so you never have to cd into crawl-ref/source.
+# Subcommands: build · run · snapshots/snap-list · restore · dashboard · help.
+# Run `./ap --help` (or `./ap`) for full usage.
+set -euo pipefail
+
+# --- resolve repo root from this script's location (works invoked from anywhere) ---
+SELF="${BASH_SOURCE[0]}"
+while [ -h "$SELF" ]; do                       # follow symlinks
+  dir="$(cd -P "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  [[ $SELF != /* ]] && SELF="$dir/$SELF"
+done
+ROOT="$(cd -P "$(dirname "$SELF")" && pwd)"
+SRC="$ROOT/crawl-ref/source"
+SNAP_ROOT="$ROOT/util/ap_tests/.snapshots"
+DASH_DIR="$ROOT/util/ap_tests/dashboard"
+SAVES="$SRC/saves"
+
+# --- defaults (match CLAUDE.md Run section) ---
+DEF_SEED=2
+DEF_SPECIES=Mi
+DEF_BACKGROUND=Fi
+DEF_WEAPON="war axe"
+DEF_DASH_PORT=8080
+
+c_bold=$'\033[1m'; c_dim=$'\033[2m'; c_red=$'\033[31m'; c_grn=$'\033[32m'
+c_yel=$'\033[33m'; c_off=$'\033[0m'
+[ -t 1 ] || { c_bold=; c_dim=; c_red=; c_grn=; c_yel=; c_off=; }
+
+die()  { echo "${c_red}ap: $*${c_off}" >&2; exit 1; }
+info() { echo "${c_dim}$*${c_off}" >&2; }
+
+usage() {
+  cat <<EOF
+${c_bold}ap${c_off} — root run wrapper for the Crawl auto-player (copilot)
+
+${c_bold}USAGE${c_off}
+  ./ap <command> [options] [-- extra crawl args]
+  ./ap                 (no args) prints this help
+  ./ap --help | -h     prints this help
+
+${c_bold}COMMANDS${c_off}
+  ${c_bold}build${c_off}                 Incremental build (cd crawl-ref/source && make -j\$(nproc)).
+      --clean             make clean first (full rebuild).
+      -j N                Override job count (default: nproc).
+
+  ${c_bold}run${c_off}                   Build (unless --no-build) then launch crawl.
+      --seed N            RNG seed                (default $DEF_SEED;      env AP_SEED)
+      --species S         Species code            (default $DEF_SPECIES;     env AP_SPECIES)
+      --background B      Background code         (default $DEF_BACKGROUND;     env AP_BACKGROUND)
+      --weapon "W"        Starting weapon         (default "$DEF_WEAPON"; env AP_WEAPON)
+      --name NAME         Game/save name          (default derived: s<seed>; env AP_NAME)
+      --delay MS          Autopilot pace ms       (-> CRAWL_AUTOPILOT_DELAY; env AP_DELAY)
+      --autopilot         Headless unattended run (passes -autopilot to crawl).
+      --no-build          Skip the build step, launch the existing binary.
+      -- ARGS...          Everything after -- is passed straight to ./crawl.
+
+  ${c_bold}snapshots${c_off} | ${c_bold}snap-list${c_off}   List snapshots under util/ap_tests/.snapshots
+                        (name · place · turn · modified).
+
+  ${c_bold}restore${c_off} <name|newest>  Restore a snapshot's save into the MAIN game dir
+                        (crawl-ref/source/saves/) so you resume in the real game.
+      --force             Overwrite an existing same-named save without confirming.
+                        Prints the exact 'ap run --name <name>' command to resume.
+
+  ${c_bold}dashboard${c_off}             Serve the browser dashboard (static) and print the URL.
+      --port N            Port (default $DEF_DASH_PORT; env AP_DASH_PORT).
+
+${c_bold}KEYS (in-game)${c_off}
+  Ctrl-A engage/resume copilot · Ctrl-D refresh projections + state.json
+  Ctrl-V step one decision · Ctrl-T snapshot the situation
+
+${c_bold}EXAMPLES${c_off}
+  ./ap build                         # incremental build
+  ./ap build --clean                 # full rebuild
+  ./ap run                           # build + play seed $DEF_SEED ($DEF_SPECIES $DEF_BACKGROUND)
+  ./ap run --seed 3 --no-build       # play seed 3 with the current binary
+  ./ap run --seed 2 --delay 80 -- -dir /tmp/g   # extra crawl args after --
+  ./ap run --autopilot --seed 2      # headless unattended autopilot
+  ./ap snapshots                     # list snapshots
+  ./ap restore newest                # restore newest snapshot into the game dir
+  ./ap restore seed1_D-2_t1078       # restore a named snapshot
+  ./ap dashboard --port 8080         # serve dashboard at http://localhost:8080
+EOF
+}
+
+# --------------------------------------------------------------------------- build
+cmd_build() {
+  local clean=0 jobs
+  jobs="$(nproc 2>/dev/null || echo 4)"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --clean) clean=1; shift;;
+      -j) jobs="${2:?-j needs a number}"; shift 2;;
+      -h|--help) echo "ap build [--clean] [-j N]"; return 0;;
+      *) die "build: unknown option '$1' (see ./ap --help)";;
+    esac
+  done
+  [ -d "$SRC" ] || die "source dir not found: $SRC"
+  cd "$SRC"
+  local start end
+  start="$(date +%s)"
+  if [ "$clean" = 1 ]; then info "make clean…"; make clean >/dev/null; fi
+  info "building (make -j$jobs) in $SRC …"
+  make -j"$jobs"
+  end="$(date +%s)"
+  echo "${c_grn}build OK${c_off} in $((end - start))s"
+}
+
+# ----------------------------------------------------------------------------- run
+cmd_run() {
+  local seed="${AP_SEED:-$DEF_SEED}" species="${AP_SPECIES:-$DEF_SPECIES}"
+  local background="${AP_BACKGROUND:-$DEF_BACKGROUND}" weapon="${AP_WEAPON:-$DEF_WEAPON}"
+  local name="${AP_NAME:-}" delay="${AP_DELAY:-}" autopilot=0 no_build=0
+  local -a extra=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --seed)       seed="${2:?--seed needs a value}"; shift 2;;
+      --species)    species="${2:?--species needs a value}"; shift 2;;
+      --background) background="${2:?--background needs a value}"; shift 2;;
+      --weapon)     weapon="${2:?--weapon needs a value}"; shift 2;;
+      --name)       name="${2:?--name needs a value}"; shift 2;;
+      --delay)      delay="${2:?--delay needs a value}"; shift 2;;
+      --autopilot)  autopilot=1; shift;;
+      --no-build)   no_build=1; shift;;
+      --)           shift; extra=("$@"); break;;
+      -h|--help)    echo "ap run [--seed N] [--species S] [--background B] [--weapon W] [--name NAME] [--delay MS] [--autopilot] [--no-build] [-- crawl args]"; return 0;;
+      *) die "run: unknown option '$1' (see ./ap --help)";;
+    esac
+  done
+  [ -n "$name" ] || name="s${seed}"
+  if [ "$no_build" = 0 ]; then cmd_build; else info "skipping build (--no-build)"; fi
+  [ -x "$SRC/crawl" ] || die "crawl binary not found at $SRC/crawl (run ./ap build)"
+  cd "$SRC"
+  local -a args=(-name "$name" -species "$species" -background "$background"
+                 -extra-opt-first "weapon=$weapon" -seed "$seed")
+  [ "$autopilot" = 1 ] && args+=(-autopilot)
+  [ "${#extra[@]}" -gt 0 ] && args+=("${extra[@]}")
+  [ -n "$delay" ] && export CRAWL_AUTOPILOT_DELAY="$delay"
+  echo "${c_bold}launching${c_off} ./crawl ${args[*]}"
+  [ -n "$delay" ] && info "CRAWL_AUTOPILOT_DELAY=$delay"
+  exec "$SRC/crawl" "${args[@]}"
+}
+
+# ----------------------------------------------------------------- snapshot listing
+# Parse "<seed>_<place>_t<turn>" best-effort; fall back gracefully.
+_snap_fields() {  # $1=name -> sets _place _turn
+  local n="$1"
+  if [[ $n =~ ^[^_]+_(.+)_t([0-9]+)$ ]]; then
+    _place="${BASH_REMATCH[1]//-/:}"; _turn="${BASH_REMATCH[2]}"
+  else
+    _place="-"; _turn="-"
+  fi
+}
+cmd_snapshots() {
+  [ -d "$SNAP_ROOT" ] || { echo "no snapshots dir ($SNAP_ROOT)"; return 0; }
+  local any=0
+  printf "%-28s %-12s %8s   %s\n" "NAME" "PLACE" "TURN" "MODIFIED"
+  printf "%-28s %-12s %8s   %s\n" "----" "-----" "----" "--------"
+  local d name mtime _place _turn
+  while IFS= read -r d; do
+    [ -d "$d/saves" ] || continue
+    name="$(basename "$d")"
+    _snap_fields "$name"
+    mtime="$(date -r "$d" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '-')"
+    printf "%-28s %-12s %8s   %s\n" "$name" "$_place" "$_turn" "$mtime"
+    any=1
+  done < <(ls -1dt "$SNAP_ROOT"/*/ 2>/dev/null)
+  [ "$any" = 1 ] || echo "(no snapshots under $SNAP_ROOT)"
+}
+
+# --------------------------------------------------------------------------- restore
+cmd_restore() {
+  local force=0 target=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift;;
+      -h|--help) echo "ap restore <name|newest> [--force]"; return 0;;
+      -*) die "restore: unknown option '$1'";;
+      *) [ -z "$target" ] || die "restore: only one snapshot name allowed"; target="$1"; shift;;
+    esac
+  done
+  [ -n "$target" ] || die "restore: need a snapshot name (or 'newest'). See ./ap snapshots"
+  [ -d "$SNAP_ROOT" ] || die "no snapshots dir ($SNAP_ROOT)"
+  if [ "$target" = newest ]; then
+    target="$(ls -1dt "$SNAP_ROOT"/*/ 2>/dev/null | head -1 | xargs -r basename || true)"
+    [ -n "$target" ] || die "no snapshots under $SNAP_ROOT"
+    info "newest snapshot: $target"
+  fi
+  local snap="$SNAP_ROOT/$target"
+  [ -d "$snap/saves" ] || die "no snapshot at $snap (expected $snap/saves/)"
+  local cs
+  cs="$(ls -1 "$snap"/saves/*.cs 2>/dev/null | head -1 || true)"
+  [ -n "$cs" ] || die "no .cs save file in $snap/saves/"
+  local game_name dest
+  game_name="$(basename "$cs" .cs)"
+  dest="$SAVES/$(basename "$cs")"
+  mkdir -p "$SAVES"
+  if [ -e "$dest" ] && [ "$force" = 0 ]; then
+    echo "${c_yel}A save named '$game_name' already exists in the game dir:${c_off}"
+    echo "  $dest"
+    printf "Overwrite it? [y/N] "
+    local ans=""
+    if [ -t 0 ]; then
+      read -r ans || ans=""
+    elif { exec 9</dev/tty; } 2>/dev/null; then
+      read -r ans <&9 || ans=""; exec 9<&-
+    else
+      echo "(no terminal to confirm)"
+    fi
+    case "$ans" in y|Y|yes|YES) ;; *) die "aborted (use --force to overwrite)";; esac
+  fi
+  cp -f "$cs" "$dest"
+  echo "${c_grn}restored${c_off} $target -> $dest"
+  echo
+  echo "Resume in the real game dir with:"
+  echo "  ${c_bold}./ap run --no-build --name $game_name${c_off}"
+  echo "${c_dim}(or directly: cd crawl-ref/source && ./crawl -name $game_name)${c_off}"
+}
+
+# -------------------------------------------------------------------------- dashboard
+cmd_dashboard() {
+  local port="${AP_DASH_PORT:-$DEF_DASH_PORT}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) port="${2:?--port needs a value}"; shift 2;;
+      -h|--help) echo "ap dashboard [--port N]"; return 0;;
+      *) die "dashboard: unknown option '$1'";;
+    esac
+  done
+  [ -d "$DASH_DIR" ] || die "dashboard dir not found: $DASH_DIR"
+  echo "${c_bold}dashboard${c_off} -> http://localhost:$port"
+  echo "${c_dim}(serving $DASH_DIR ; Ctrl-C to stop)${c_off}"
+  if command -v bunx >/dev/null 2>&1; then
+    exec bunx http-server "$DASH_DIR" -p "$port"
+  elif command -v node >/dev/null 2>&1 && [ -f "$DASH_DIR/server.js" ]; then
+    info "bunx not found; falling back to node server.js"
+    exec node "$DASH_DIR/server.js" "$port"
+  elif command -v npx >/dev/null 2>&1; then
+    info "bunx not found; falling back to npx http-server"
+    exec npx --yes http-server "$DASH_DIR" -p "$port"
+  else
+    die "need bunx, node, or npx to serve the dashboard"
+  fi
+}
+
+# ------------------------------------------------------------------------- dispatch
+main() {
+  [ $# -gt 0 ] || { usage; exit 0; }
+  local cmd="$1"; shift || true
+  case "$cmd" in
+    build)               cmd_build "$@";;
+    run)                 cmd_run "$@";;
+    snapshots|snap-list) cmd_snapshots "$@";;
+    restore)             cmd_restore "$@";;
+    dashboard)           cmd_dashboard "$@";;
+    -h|--help|help)      usage;;
+    *) die "unknown command '$cmd' (see ./ap --help)";;
+  esac
+}
+main "$@"

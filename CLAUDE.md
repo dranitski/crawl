@@ -171,14 +171,23 @@ One-time: `sudo apt install flex`; bundled Lua via `git submodule update --init 
 prebuild DBs once with `./crawl --builddb`.
 
 ## Run — copilot alongside a human game
+**Use the root wrapper `./ap`** (no need to `cd` into `crawl-ref/source`); `./ap --help` documents
+every subcommand + flag. It resolves its own dir, so it works invoked from anywhere.
 ```
-# start new game (player drives; NO -autopilot)
-cd crawl-ref/source
-./crawl -name s1 -species Mi -background Fi -extra-opt-first "weapon=war axe" -seed 1
-
-# dashboard (separate pane) — see util/ap_tests/dashboard/
-bunx http-server util/ap_tests/dashboard -p 8080   # open http://localhost:8080
+./ap build                       # incremental build (cd + make -j$(nproc); --clean for full)
+./ap run --seed 2                # build + launch a new game (player drives; def Mi/Fi/war axe)
+./ap run --seed 3 --no-build     # launch with the existing binary
+./ap run --autopilot --seed 2    # headless unattended -autopilot run
+./ap dashboard --port 8080       # serve util/ap_tests/dashboard -> http://localhost:8080
+./ap snapshots                   # list snapshots (name · place · turn · modified)
+./ap restore newest              # restore a snapshot's save INTO crawl-ref/source/saves/,
+                                 # then prints the 'ap run --no-build --name <name>' resume cmd
 ```
+`run` flags: `--seed N` (def 2) `--species` (Mi) `--background` (Fi) `--weapon` ("war axe")
+`--name` (def s<seed>) `--delay MS` (→`CRAWL_AUTOPILOT_DELAY`) `--autopilot` `--no-build`; anything
+after `--` is passed straight to `./crawl`. All flags also read env (`AP_SEED`/`AP_SPECIES`/… ).
+Raw equivalent (no wrapper): `cd crawl-ref/source && ./crawl -name s1 -species Mi -background Fi
+-extra-opt-first "weapon=war axe" -seed 1`.
 keys (in-game):
 - **Ctrl-A** — **engage / resume the copilot** (runs until a handoff trigger, then auto-pauses and
   returns control); press again after handling a situation to resume.
