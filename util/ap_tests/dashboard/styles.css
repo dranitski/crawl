@@ -153,7 +153,26 @@ table.proj.spawns .bar {
   background: var(--accent); vertical-align: middle;
 }
 
-/* PANEL 5 */
+/* PANEL 5 — handoff history timeline (FEATURE-7) */
+.hist-note { font-size: 10px; margin-bottom: 6px; }
+table.proj.hist td.hist-reason { white-space: normal; word-break: break-word; max-width: 260px; }
+table.proj.hist td.num.v-win   { color: var(--green); }
+table.proj.hist td.num.v-risky { color: var(--yellow); }
+table.proj.hist td.num.v-lose  { color: var(--red); }
+.tg {
+  font-size: 10px; font-weight: 700; border-radius: 3px; padding: 1px 5px;
+  text-transform: uppercase; letter-spacing: .3px; white-space: nowrap;
+  border: 1px solid var(--border);
+}
+.tg.tg-unique { background: rgba(248,81,73,.22);  color: var(--red);    border-color: var(--red); }
+.tg.tg-nasty  { background: rgba(248,81,73,.15);  color: var(--red);    border-color: var(--red); }
+.tg.tg-hp     { background: rgba(255,200,0,.18);  color: var(--yellow); border-color: var(--yellow); }
+.tg.tg-threat { background: rgba(255,200,0,.18);  color: var(--yellow); border-color: var(--yellow); }
+.tg.tg-status { background: rgba(108,182,255,.18); color: var(--accent); border-color: var(--accent); }
+.tg.tg-stuck  { background: rgba(160,160,160,.18); color: var(--muted);  }
+.tg.tg-other  { color: var(--muted); }
+
+/* PANEL 6 */
 #raw details {
   background: var(--panel2); border: 1px solid var(--border);
   border-radius: 6px; margin-bottom: 8px; padding: 4px 10px;

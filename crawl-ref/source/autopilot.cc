@@ -1644,6 +1644,22 @@ static dom_json     s_dom_json[AP_NDOM];
 static string       s_last_dump_body;
 static string       s_pending_handoff_reason;
 
+// FEATURE-7: session handoff-history. One record appended at EACH handoff (in
+// _ap_handoff), serialized into state.json's "history" key (newest-first) and mirrored
+// into you.props so the timeline survives a save/reload (like the nav-memory). Capped to
+// the last AP_HISTORY_CAP to bound memory.
+struct handoff_record
+{
+    int    turn = 0;
+    string place;
+    string reason;
+    string trigger;
+    int    hp = 0, mhp = 0, hp_pct = 0;
+    string top_threat;
+};
+static vector<handoff_record> s_handoff_history;
+static const size_t AP_HISTORY_CAP = 200;
+
 // A known gear item, from inventory or the whole-dungeon stash search.
 // `where` is the physical location (level + coord) so the true-move can fetch it;
 // for inventory items `where` is just our position (never materialised).
@@ -7035,6 +7051,26 @@ static void _persist_ap_state()
     for (const level_pos &lp : s_nib_used)
         nu += (nu.empty() ? "" : ";") + _ser_lp(lp);
     you.props["ap_nib_used"] = nu;
+    // FEATURE-7: handoff-history. Records joined by RS (\x1e), fields by US (\x1f) --
+    // control chars that never appear in level/monster names or reasons, so the encoding
+    // is unambiguous without escaping.
+    {
+        const char FS = '\x1f';
+        string hh;
+        for (const handoff_record &r : s_handoff_history)
+        {
+            if (!hh.empty()) hh += '\x1e';
+            hh += make_stringf("%d", r.turn); hh += FS;
+            hh += r.place;                    hh += FS;
+            hh += r.reason;                   hh += FS;
+            hh += r.trigger;                  hh += FS;
+            hh += make_stringf("%d", r.hp);   hh += FS;
+            hh += make_stringf("%d", r.mhp);  hh += FS;
+            hh += make_stringf("%d", r.hp_pct); hh += FS;
+            hh += r.top_threat;
+        }
+        you.props["ap_handoff_hist"] = hh;
+    }
 }
 static void _restore_ap_state()
 {
@@ -7093,6 +7129,28 @@ static void _restore_ap_state()
             const level_pos lp = _parse_lp(t);
             if (lp.is_valid()) s_nib_used.insert(lp);
         }
+    // FEATURE-7: restore the handoff-history timeline so it survives a save/reload.
+    if (you.props.exists("ap_handoff_hist"))
+    {
+        s_handoff_history.clear();
+        for (const string &rec : split_string("\x1e", you.props["ap_handoff_hist"].get_string(),
+                                              false, true))
+        {
+            if (rec.empty()) continue;
+            const vector<string> f = split_string("\x1f", rec, false, true);
+            if (f.size() < 8) continue;
+            handoff_record r;
+            r.turn       = atoi(f[0].c_str());
+            r.place      = f[1];
+            r.reason     = f[2];
+            r.trigger    = f[3];
+            r.hp         = atoi(f[4].c_str());
+            r.mhp        = atoi(f[5].c_str());
+            r.hp_pct     = atoi(f[6].c_str());
+            r.top_threat = f[7];
+            s_handoff_history.push_back(r);
+        }
+    }
 }
 
 // ---- DEBUG HARNESS: state dump + snapshot (bound to keys in main.cc) ----------
@@ -7490,6 +7548,25 @@ static void _ap_write_handoff_state(const string &reason)
     j += "\"verdict_included\":false";
     j += "},";
 
+    // -- history (FEATURE-7): session timeline of every handoff, NEWEST-FIRST. The
+    // current/last handoff is also in the "handoff" key above; this is the running log,
+    // mirrored into you.props so it survives a save/reload (see _persist_ap_state). --
+    j += "\"history\":[";
+    for (size_t i = 0; i < s_handoff_history.size(); ++i)
+    {
+        const handoff_record &r = s_handoff_history[s_handoff_history.size() - 1 - i];
+        if (i) j += ",";
+        j += "{";
+        j += make_stringf("\"turn\":%d,", r.turn);
+        j += "\"place\":" + _json_str(r.place) + ",";
+        j += "\"reason\":" + _json_str(r.reason) + ",";
+        j += "\"trigger\":" + _json_str(r.trigger) + ",";
+        j += make_stringf("\"hp\":%d,\"mhp\":%d,\"hp_pct\":%d,", r.hp, r.mhp, r.hp_pct);
+        j += "\"top_threat\":" + _json_str(r.top_threat);
+        j += "}";
+    }
+    j += "],";
+
     // -- raw: the debug panel (config knobs in effect + nav-memory + current decision) --
     j += "\"raw\":{";
     j += "\"config\":{";
@@ -7609,11 +7686,56 @@ void autopilot_snapshot()
 
 static command_type _decide();
 
+// FEATURE-7: the single most-dangerous hostile in LOS (highest threat, tie -> nearest)
+// for the handoff-history "top_threat" field. Reuses the same harmless filter + threat
+// metric as _danger_summary. Empty when nothing hostile is in view.
+static string _ap_top_threat()
+{
+    string best; int best_thr = -1, best_dist = 99;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE || _ap_harmless(m))
+            continue;
+        const int dist = grid_distance(you.pos(), m->pos());
+        const int thr  = (int) mons_threat_level(*m, false);
+        if (thr > best_thr || (thr == best_thr && dist < best_dist))
+        {
+            best_thr = thr; best_dist = dist;
+            best = m->name(DESC_PLAIN, true);
+        }
+    }
+    return best;
+}
+
+// FEATURE-7: append one record to the session handoff-history at each handoff, then
+// persist (the per-turn _persist_ap_state stops once s_active=false, so mirror NOW so
+// the timeline rides into the save). Capped to the last AP_HISTORY_CAP records.
+static void _ap_history_push(const string &reason)
+{
+    handoff_record r;
+    r.turn       = you.num_turns;
+    r.place      = level_id::current().describe();
+    r.reason     = reason;
+    r.trigger    = _handoff_trigger(reason);
+    r.hp         = you.hp;
+    r.mhp        = you.hp_max;
+    r.hp_pct     = you.hp_max > 0 ? (you.hp * 100) / you.hp_max : 0;
+    r.top_threat = _ap_top_threat();
+    s_handoff_history.push_back(r);
+    if (s_handoff_history.size() > AP_HISTORY_CAP)
+        s_handoff_history.erase(s_handoff_history.begin(),
+            s_handoff_history.begin() + (s_handoff_history.size() - AP_HISTORY_CAP));
+    _persist_ap_state();
+}
+
 // COPILOT HANDOFF (FEATURE-1): disengage, tell the player why, and leave a hook for
 // the dashboard state.json. Resume is manual only (Ctrl-A => autopilot_toggle).
 static void _ap_handoff(const string &reason)
 {
     s_active = false;
+    // FEATURE-7: record this handoff in the session timeline before the state.json write.
+    _ap_history_push(reason);
     if (crawl_state.io_inited)
         mprf(MSGCH_PLAIN, "⏸ Copilot paused: %s", reason.c_str());
     // FEATURE-2: carry the handoff reason into the next dump, then refresh latest.txt AND

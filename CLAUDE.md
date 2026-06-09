@@ -59,7 +59,13 @@ used). Tune by hand against live play, not the frozen suite.
   {domain,kind,yardstick,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
   match) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags}` · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
-  **`raw`** (config knobs, nav summary, current decision) · **`latest_txt`** (the latest.txt dump
+  **`history`** (FEATURE-7, DONE) — session handoff-history: an in-memory `vector<handoff_record>`
+  (cap 200) appended once per handoff in `_ap_handoff` (`_ap_history_push`), serialized NEWEST-FIRST
+  as `[{turn,place,reason,trigger,hp,mhp,hp_pct,top_threat}]` (`top_threat` = most-dangerous LOS
+  hostile via `_ap_top_threat`); the single `handoff` key stays the current/last one. PERSISTED
+  across save/reload via `you.props["ap_handoff_hist"]` (records joined by RS `\x1e`, fields by US
+  `\x1f`) in `_persist_ap_state`/`_restore_ap_state`, exactly like the nav-memory · **`raw`**
+  (config knobs, nav summary, current decision) · **`latest_txt`** (the latest.txt dump
   verbatim, as a string).
 - **Serving:** small Node static server under `util/ap_tests/dashboard/` (`bunx http-server` or a
   tiny express script); the static HTML+JS page polls `state.json`. **No web server embedded in
@@ -69,8 +75,9 @@ used). Tune by hand against live play, not the frozen suite.
   projection tables**; (3) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
   / verdict per hostile in LOS); (4) **branch spawn table** (DONE — spawnable monsters at this
   `branch:depth` + normalized engine weight bar + band + HD, from DCSS `mon-pick` population
-  tables via `spawn_weights_at`); (5) **raw
-  autopilot variables** debug panel.
+  tables via `spawn_weights_at`); (5) **handoff history** (DONE — FEATURE-7: reverse-chronological
+  timeline of every pause this session: # / turn / place / reason / color-coded trigger chip / HP /
+  top threat; "no handoffs yet" when empty); (6) **raw autopilot variables** debug panel.
 
 ## Branch baseline + dirs changed
 Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is the

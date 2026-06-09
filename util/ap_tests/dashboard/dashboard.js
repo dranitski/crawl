@@ -26,7 +26,8 @@ async function tick() {
     // Re-render only on change.
     const m = data.meta || {};
     const h = data.handoff || {};
-    const sig = [m.turn, m.seed, h.active, h.reason, (data.latest_txt || '').length].join('|');
+    const sig = [m.turn, m.seed, h.active, h.reason,
+                 (data.history || []).length, (data.latest_txt || '').length].join('|');
     if (sig !== lastSig) {
       lastSig = sig;
       render(data);
@@ -43,6 +44,7 @@ function render(d) {
   renderProjection(d.projection || []);
   renderMonsters(d.monsters || []);
   renderSpawns(d.spawns || [], d.spawns_meta || null);
+  renderHistory(d.history || []);
   renderRaw(d.raw || {});
 }
 
@@ -247,6 +249,60 @@ function renderSpawns(arr, meta) {
       '<td class="num">' + esc(w.toFixed(1)) + '</td>' +
       '<td class="bar-cell"><span class="bar" style="width:' + pct.toFixed(1) + '%"></span></td>' +
       '<td class="num">' + esc(band) + '</td>';
+    tb.appendChild(tr);
+  });
+  tbl.appendChild(tb);
+  root.appendChild(tbl);
+}
+
+// ---------- PANEL 5: handoff history (FEATURE-7) ----------
+// Session timeline of every copilot pause, newest-on-top (the autopilot serializes
+// history[] most-recent-first). Compact table: # / turn / place / reason (trigger chip)
+// / HP / top threat. The trigger chip is color-coded per AP_HANDOFF_* family. Persists
+// across reload via you.props, so this is the whole session's pause log. Empty -> hint.
+const TRIGGER_CLASS = {
+  AP_HANDOFF_UNIQUE: 'tg-unique',
+  AP_HANDOFF_HP_PCT: 'tg-hp',
+  AP_HANDOFF_THREAT: 'tg-threat',
+  AP_HANDOFF_NASTY: 'tg-nasty',
+  AP_HANDOFF_STATUS: 'tg-status',
+  AP_HANDOFF_STUCK: 'tg-stuck',
+};
+function renderHistory(arr) {
+  const root = $('history');
+  root.innerHTML = '';
+  if (!arr || !arr.length) {
+    root.innerHTML = '<div class="muted">no handoffs yet</div>';
+    return;
+  }
+  const note = document.createElement('div');
+  note.className = 'muted hist-note';
+  note.textContent = arr.length + ' handoff' + (arr.length === 1 ? '' : 's') + ' this session (newest first)';
+  root.appendChild(note);
+
+  const tbl = document.createElement('table');
+  tbl.className = 'proj hist';
+  tbl.innerHTML =
+    '<thead><tr><th class="num">#</th><th class="num">turn</th><th>place</th>' +
+    '<th>reason</th><th>trigger</th><th class="num">HP</th><th>top threat</th></tr></thead>';
+  const tb = document.createElement('tbody');
+  arr.forEach((r, i) => {
+    const tr = document.createElement('tr');
+    const n = arr.length - i;               // # counts down: newest = highest index
+    const tg = String(r.trigger || '');
+    const tgShort = tg.replace(/^AP_HANDOFF_/, '') || '—';
+    const tgCls = TRIGGER_CLASS[tg] || 'tg-other';
+    const pct = r.hp_pct != null ? r.hp_pct : 0;
+    const hpCls = pct <= 40 ? 'v-lose' : pct <= 70 ? 'v-risky' : 'v-win';
+    tr.innerHTML =
+      '<td class="num">' + n + '</td>' +
+      '<td class="num">' + esc(String(r.turn != null ? r.turn : '')) + '</td>' +
+      '<td>' + esc(r.place || '') + '</td>' +
+      '<td class="hist-reason">' + esc(r.reason || '') + '</td>' +
+      '<td><span class="tg ' + tgCls + '">' + esc(tgShort) + '</span></td>' +
+      '<td class="num ' + hpCls + '">' + esc(String(r.hp != null ? r.hp : '?')) +
+        '/' + esc(String(r.mhp != null ? r.mhp : '?')) + ' (' + pct + '%)</td>' +
+      '<td>' + esc(r.top_threat || '—') + '</td>';
     tb.appendChild(tr);
   });
   tbl.appendChild(tb);
