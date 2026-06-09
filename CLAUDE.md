@@ -30,9 +30,28 @@ used). Tune by hand against live play, not the frozen suite.
 - **Danger classifier (`_ap_danger()`)** — the central gate, checked before any autonomous action;
   returns a `<reason>` or none. Each trigger a toggle knob (default ON):
   - hostile **unique** in LOS (`AP_HANDOFF_UNIQUE`)
+  - **dangerous caster** in LOS (`AP_HANDOFF_CASTER`, FEATURE-9) — a hostile whose type is in qw's
+    curated `hand_monsters` set (orc sorcerer, occultist (qw "wizard"), ogre mage, deep elf sorcerer/
+    demonologist, liches, sphinx, vault sentinel, satyr, fenstrider witch, vampire knight, merfolk
+    siren/avatar, golden eye, great orb of eyes, + the named mages Grinder/Rupert/Xtahua/Aizul/Erolcha/
+    Louise/Kirke/the Enchantress). Their lethality (smite/torment/drain/paralyse/banish/hex) is
+    INVISIBLE to the melee DPR fight model — it can call the fight a comfortable WIN while the foe
+    torments us to death — so a curated type list (`_is_hand_caster`) is the only robust signal →
+    handoff `dangerous caster: <name>`. The unique members are ALSO caught by `AP_HANDOFF_UNIQUE`;
+    kept here so the trigger still fires when that knob is off. Read-only in `_ap_danger_all`.
   - **HP ≤ 40%** of max (`AP_HANDOFF_HP_PCT`, default 40)
   - **tough pack** — aggregate incoming-threat score ≥ cutoff (`AP_HANDOFF_THREAT`)
-  - **nasty / out-of-depth** single foe the fight model rates a likely loss (`AP_HANDOFF_NASTY`)
+  - **nasty / out-of-depth** single foe the fight model rates a likely loss (`AP_HANDOFF_NASTY`).
+    **SCARY AMPLIFICATION (FEATURE-9):** a curated scary-monster table (qw `scary_monsters`, ported to
+    engine types: ice beast, fire crab, wolf spider, ice statue, freezing wraith, skeletal warrior,
+    fire/ice dragon, hydra, entropy weaver, shock serpent, spark wasp, sun demon) AMPLIFIES this
+    evaluation while `you.experience_level < xl_threshold` and we lack the named elemental resist
+    (`_ap_scary_amp`, mirroring qw's resist-discount + out-of-depth bump + berserk/haste/slow duration
+    scalers, using the engine `player_res_*`/`player_willpower` getters). The amp shrinks the effective
+    die margin so an out-of-depth / under-resisted foe the raw DPR model calls *winnable* can still
+    flip to a handoff (reason annotated `nasty foe: <name> (rF gap)` / `(out-of-depth)`). amp==1
+    (not on the list / out-levelled / resisted) reproduces the old `!winnable` test exactly — it
+    amplifies, never fabricates: a comfortable win stays a win.
   - **status affliction** — mesmerised / confused / paralysed / heavy-poison / petrifying (`AP_HANDOFF_STATUS`).
     **EXCEPTION (FEATURE-4, `AP_CONFUSED_REST`, default ON):** if the ONLY dangerous status is
     **confusion** and there is **no hostile in LOS**, the copilot does NOT hand off — it
@@ -98,7 +117,7 @@ used). Tune by hand against live play, not the frozen suite.
   {domain,kind,metric,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
   match. **FEATURE-6: `metric` (was `yardstick`) = `"spawn-weighted vs <branch:depth> (N spawns)"`** — the
-  dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr}` (dieR `"inf"` when nothing can hurt us); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
+  dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags(FEATURE-9: includes `hand_caster` when the type ∈ the caster set),scary_reason(FEATURE-9: `"rF gap"`/`"out-of-depth"`/… when the foe is an out-of-depth/under-resisted `scary_monsters` member, else `""`)}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr}` (dieR `"inf"` when nothing can hurt us); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
   **`history`** (FEATURE-7, DONE) — session handoff-history: an in-memory `vector<handoff_record>`
   (cap 200) appended once per handoff in `_ap_handoff` (`_ap_history_push`), serialized NEWEST-FIRST
   as `[{turn,place,reason,trigger,hp,mhp,hp_pct,top_threat}]` (`top_threat` = most-dangerous LOS
@@ -140,7 +159,8 @@ used). Tune by hand against live play, not the frozen suite.
   projection tables** (FEATURE-6: header shows the spawn-weighted metric `spawn-weighted vs <branch:depth>`,
   no more "yardstick"); (4) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
   / verdict per hostile in LOS, with a FEATURE-6 LOS-AGGREGATE header from `monsters_meta`: clear-all
-  rounds · die-in rounds vs combined incoming · total incoming/our DPR); (5) **branch spawn table** (DONE — spawnable monsters at this
+  rounds · die-in rounds vs combined incoming · total incoming/our DPR; FEATURE-9: rows carry a
+  `hand_caster` tag and an orange `⚠ <scary_reason>` chip from `scary_reason`); (5) **branch spawn table** (DONE — spawnable monsters at this
   `branch:depth` + normalized engine weight bar + band + HD, from DCSS `mon-pick` population
   tables via `spawn_weights_at`); (6) **handoff history** (DONE — FEATURE-7: reverse-chronological
   timeline of every pause this session: # / turn / place / reason / color-coded trigger chip / HP /
@@ -442,8 +462,14 @@ cleanly, never suicides) → **`stair_first`**
   focus by this to switch, stops XP-splitting thrash). `AP_NO_AUTO_SKILLS` reverts skills to engine training; `AP_NO_ARMOR_PROJ` keeps every
   table but stops the acting (equip/wield/wear/drop) across all gear domains.
 - **Copilot handoff (all default-ON; set to DISABLE that trigger):** `AP_HANDOFF_UNIQUE` (hostile
-  unique in LOS), `AP_HANDOFF_HP_PCT` (HP% gate, default 40), `AP_HANDOFF_THREAT` (tough-pack
-  aggregate-threat cutoff), `AP_HANDOFF_NASTY` (nasty/out-of-depth single foe), `AP_HANDOFF_STATUS`
+  unique in LOS), `AP_HANDOFF_CASTER` (FEATURE-9 — hostile in LOS whose type ∈ qw's curated
+  `hand_monsters` caster/smite/torment/drain/hex/banish set → handoff `dangerous caster: <name>`;
+  catches the spell-killers the melee DPR model can't see), `AP_HANDOFF_HP_PCT` (HP% gate, default 40),
+  `AP_HANDOFF_THREAT` (tough-pack aggregate-threat cutoff), `AP_HANDOFF_NASTY` (nasty/out-of-depth
+  single foe; FEATURE-9 SCARY AMPLIFICATION folds into this — a curated `scary_monsters` foe below its
+  XL threshold and under-resisted shrinks the effective die margin, flipping a borderline raw-win to a
+  handoff annotated `(rF gap)`/`(out-of-depth)`; there is NO separate scary off-knob, it rides
+  `AP_HANDOFF_NASTY`), `AP_HANDOFF_STATUS`
   (mesmerised/confused/paralysed/heavy-poison/petrifying), `AP_HANDOFF_STUCK` (stuck → hand off, the
   watchdog replacement), `AP_HANDOFF_CONSUMABLE` (FEATURE-3 — never autonomously quaff a potion /
   read·zap a teleport·fear·fog·blink·unid scroll / invoke a buff·escape ability; escalate instead. NOTE

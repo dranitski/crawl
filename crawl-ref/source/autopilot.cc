@@ -913,6 +913,138 @@ static command_type _request_consumable_handoff(const string &reason)
     return CMD_NEXT_CMD;   // short-circuits the dispatch; converted to a handoff in _decide
 }
 
+// ===========================================================================
+// FEATURE-9: qw-derived CASTER + SCARY-MONSTER danger lists.
+// (qw monsters.lua hand_monsters l.161-192, scary_monsters l.108-159,
+//  monster_threat l.678-743). Two static, curated tables distilled from qw's
+// hard-won death record: the lethality these foes carry -- smite/torment/drain/
+// hex/banish for the casters, an elemental burst / out-of-depth damage spike for
+// the scary list -- is INVISIBLE to our melee DPR fight model (which sees only raw
+// to-hit/damage), so a curated name/type list is the only robust signal. Both feed
+// _ap_danger_all (read-only, re-evaluable): casters as their own AP_HANDOFF_CASTER
+// trigger, scary foes by AMPLIFYING (never fabricating) the nasty evaluation.
+// ===========================================================================
+
+// (A) qw's hand_monsters (the want_to_trogs_hand list): casters/smiters/hexers/
+// drainers whose kill comes from a spell, not melee. Ported to engine monster_type
+// (qw "wizard" -> MONS_OCCULTIST, "siren" -> MONS_MERFOLK_SIREN). The mons_is_unique
+// members (Grinder/Rupert/Aizul/...) are ALSO caught by AP_HANDOFF_UNIQUE; kept here
+// so the caster trigger still fires when AP_HANDOFF_UNIQUE is disabled.
+static bool _is_hand_caster(monster_type t)
+{
+    switch (t)
+    {
+    case MONS_ORC_SORCERER:       case MONS_OCCULTIST:
+    case MONS_OGRE_MAGE:          case MONS_DEEP_ELF_SORCERER:
+    case MONS_DEEP_ELF_DEMONOLOGIST:
+    case MONS_LICH:               case MONS_ANCIENT_LICH:
+    case MONS_DREAD_LICH:         case MONS_SPHINX:
+    case MONS_VAULT_SENTINEL:     case MONS_SATYR:
+    case MONS_FENSTRIDER_WITCH:   case MONS_VAMPIRE_KNIGHT:
+    case MONS_MERFOLK_SIREN:      case MONS_MERFOLK_AVATAR:
+    case MONS_GOLDEN_EYE:         case MONS_GREAT_ORB_OF_EYES:
+    case MONS_GRINDER:            case MONS_RUPERT:
+    case MONS_XTAHUA:             case MONS_AIZUL:
+    case MONS_EROLCHA:            case MONS_LOUISE:
+    case MONS_KIRKE:              case MONS_ENCHANTRESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// (B) qw's scary_monsters: a foe is "extra scary" while you.experience_level < xl,
+// and the threat is discounted by how well we resist the named element. Ported to
+// engine types, restricted to the D/Lair/Orc/Swamp/early-Vaults band a melee MiFi
+// actually meets. resist == nullptr => the foe is scary purely on the XL gap.
+struct ap_scary_entry { monster_type type; int xl; const char *resist; double factor; };
+static const ap_scary_entry AP_SCARY[] = {
+    { MONS_ICE_BEAST,        7,  "rC",    0.75 },
+    { MONS_FIRE_CRAB,        14, "rF",    0.65 },
+    { MONS_WOLF_SPIDER,      14, nullptr, 0.0  },
+    { MONS_ICE_STATUE,       14, "rC",    1.0  },
+    { MONS_FREEZING_WRAITH,  15, "rC",    0.75 },
+    { MONS_SKELETAL_WARRIOR, 15, nullptr, 0.0  },
+    { MONS_FIRE_DRAGON,      15, "rF",    0.5  },
+    { MONS_ICE_DRAGON,       15, "rC",    0.5  },
+    { MONS_HYDRA,            17, nullptr, 0.0  },
+    { MONS_ENTROPY_WEAVER,   17, "rCorr", 0.75 },
+    { MONS_SHOCK_SERPENT,    17, "rElec", 0.75 },
+    { MONS_SPARK_WASP,       17, "rElec", 0.75 },
+    { MONS_SUN_DEMON,        17, "rF",    0.75 },
+};
+
+// Our current pip level for a qw resist key (the engine getters qw mirrors).
+static int _ap_resist_level(const char *r)
+{
+    if (!strcmp(r, "rF"))    return player_res_fire();
+    if (!strcmp(r, "rC"))    return player_res_cold();
+    if (!strcmp(r, "rElec")) return player_res_electricity();
+    if (!strcmp(r, "rPois")) return player_res_poison();
+    if (!strcmp(r, "rN"))    return player_prot_life();
+    if (!strcmp(r, "rCorr")) return player_res_corrosion();
+    if (!strcmp(r, "Will"))  return player_willpower();
+    return 0;
+}
+
+// qw player.lua player_resist_percentage: the fraction of damage TAKEN at this
+// resist level (1.0 == unresisted full damage, lower == better resisted).
+static double _ap_resist_percentage(const char *r, int lvl)
+{
+    if (lvl < 0)  return 1.5;
+    if (lvl == 0) return 1.0;
+    if (!strcmp(r, "rF") || !strcmp(r, "rC"))
+        return lvl == 1 ? 0.5 : (lvl == 2 ? 1.0 / 3.0 : 0.2);
+    if (!strcmp(r, "rElec")) return 2.0 / 3.0;
+    if (!strcmp(r, "rPois")) return 1.0 / 3.0;
+    if (!strcmp(r, "rCorr")) return 0.5;
+    if (!strcmp(r, "rN"))    return lvl == 1 ? 0.5 : (lvl == 2 ? 0.25 : 0.0);
+    return 1.0;
+}
+
+// Threat-amplification multiplier (>=1.0) for an out-of-depth / under-resisted
+// scary monster, mirroring qw monster_threat's scary_monsters branch; 1.0 == not
+// scary. Sets *reason ("rF gap" / "out-of-depth" / ...) when amplified. RNG-free.
+static double _ap_scary_amp(const monster *m, string *reason)
+{
+    if (!m)
+        return 1.0;
+    const ap_scary_entry *e = nullptr;
+    for (const ap_scary_entry &s : AP_SCARY)
+        if (s.type == m->type) { e = &s; break; }
+    if (!e)
+        return 1.0;
+    if (you.experience_level >= e->xl)              // we have out-levelled it
+        return 1.0;
+    // qw resist_factor: 1.0 when we lack the resist, falling toward 1-factor as we
+    // resist. If we already resist it well (factor dropped below half), the foe is
+    // no longer scary -- mirrors qw discounting it back down.
+    double rf = 1.0;
+    if (e->resist)
+    {
+        const double pc = _ap_resist_percentage(e->resist,
+                                                 _ap_resist_level(e->resist));
+        rf = 1.0 + e->factor * (pc - 1.0);
+        if (rf <= 0.5)
+            return 1.0;
+    }
+    // Out-of-depth bump: qw adds (xl - player_xl) to an integer threat tier; we
+    // express it as a bounded multiplier (0..~1 of the XL gap) times the resist gap,
+    // so a comfortably-winnable fight stays winnable -- only borderline fights flip.
+    const double gap = (double)(e->xl - you.experience_level) / (double) e->xl;
+    double amp = rf * (1.0 + gap);
+    // qw duration scalers (cheap): a berserk/strong/hasted foe hits materially harder.
+    if (m->berserk())                 amp *= 1.5;
+    else if (m->has_ench(ENCH_HASTE)) amp *= 1.25;
+    if (m->has_ench(ENCH_MIGHT))      amp *= 1.25;
+    if (m->has_ench(ENCH_SLOW))       amp *= 0.8;
+    if (amp < 1.0)
+        amp = 1.0;
+    if (reason)
+        *reason = e->resist ? (string(e->resist) + " gap") : "out-of-depth";
+    return amp;
+}
+
 // FEATURE-8: collect ALL currently-active danger triggers (read-only -- NO handoff,
 // NO state mutation). The single-reason gate _ap_danger() is implemented on top of
 // this (returns the first), so the per-trigger logic + thresholds live in ONE place
@@ -926,6 +1058,31 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
     // 1. Hostile UNIQUE anywhere in LOS (monster_near_iterator => already LOS-bound).
     if (_handoff_on("AP_HANDOFF_UNIQUE") && _hostile_unique_near(LOS_RADIUS))
         reasons.push_back({"AP_HANDOFF_UNIQUE", "hostile unique in view"});
+
+    // 1b. FEATURE-9: a hostile "hand monster" in LOS -- a caster/smiter/hexer/drainer
+    //     (qw hand_monsters) whose lethality (smite/torment/drain/paralyse/banish/
+    //     beckon/hex) is INVISIBLE to our melee DPR model: the model can call the fight
+    //     winnable while the foe paralyses or torments us to death. The curated type
+    //     list is the only robust signal; for a copilot it's a textbook handoff -- the
+    //     player decides. Read-only, so the resume re-eval / dashboard pick it up.
+    if (_handoff_on("AP_HANDOFF_CASTER"))
+    {
+        for (monster_near_iterator mi(&you); mi; ++mi)
+        {
+            monster *m = *mi;
+            if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+                || _ap_harmless(m))
+            {
+                continue;
+            }
+            if (_is_hand_caster(m->type))
+            {
+                reasons.push_back({"AP_HANDOFF_CASTER",
+                                   "dangerous caster: " + m->name(DESC_PLAIN)});
+                break;
+            }
+        }
+    }
 
     // 2. Low HP: HP <= AP_HANDOFF_HP_PCT% of max (default 40; 0 disables).
     {
@@ -981,9 +1138,26 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
         }
 
         // 5. Nasty / out-of-depth SINGLE foe the fight model rates a likely loss.
-        if (_handoff_on("AP_HANDOFF_NASTY") && fe.pack <= 1 && !fe.winnable)
-            reasons.push_back({"AP_HANDOFF_NASTY",
-                make_stringf("nasty foe: %s", nm->name(DESC_PLAIN).c_str())});
+        //    FEATURE-9: a curated scary monster (qw scary_monsters) AMPLIFIES the
+        //    nasty evaluation -- an out-of-depth / under-resisted foe whose elemental
+        //    burst the raw DPR model can't see shrinks the effective die margin, so a
+        //    fight the model would call winnable can still flip to a handoff. amp==1.0
+        //    (not on the list, or out-levelled / resisted) reproduces !fe.winnable.
+        if (_handoff_on("AP_HANDOFF_NASTY") && fe.pack <= 1)
+        {
+            string sreason;
+            const double amp = _ap_scary_amp(nm, &sreason);
+            const double eff_die = fe.die_rounds / amp;
+            const bool winnable_eff = fe.clear_rounds * 1.5 < eff_die;
+            if (!winnable_eff)
+            {
+                string txt = make_stringf("nasty foe: %s",
+                                          nm->name(DESC_PLAIN).c_str());
+                if (amp > 1.0 && !sreason.empty())
+                    txt += " (" + sreason + ")";
+                reasons.push_back({"AP_HANDOFF_NASTY", txt});
+            }
+        }
     }
 
     // 6. FEATURE-3: invisible enemy. A hostile we CANNOT see but the engine has SENSED
@@ -7804,6 +7978,7 @@ static string _handoff_trigger(const string &reason)
                                       return "AP_HANDOFF_CONSUMABLE";  // FEATURE-3
     if (has("fell through"))          return "AP_HANDOFF_FELL";        // FEATURE-3
     if (has("invisible enemy"))       return "AP_HANDOFF_INVIS";       // FEATURE-3
+    if (has("dangerous caster"))      return "AP_HANDOFF_CASTER";      // FEATURE-9
     if (has("unique"))                return "AP_HANDOFF_UNIQUE";
     if (has("HP ") && has("<="))      return "AP_HANDOFF_HP_PCT";
     if (has("tough pack"))            return "AP_HANDOFF_THREAT";
@@ -7825,6 +8000,7 @@ static string _handoff_trigger(const string &reason)
 struct mon_proj
 {
     string name, flags;
+    string scary_reason;        // FEATURE-9: "rF gap"/"out-of-depth"/... ("" if none)
     int    dist = 0, hd = 0;
     double our_dpr = 0.0, incoming_dpr = 0.0;
     double clear_rounds = 0.0, die_rounds = 0.0;
@@ -7882,17 +8058,28 @@ static vector<mon_proj> _ap_collect_monsters()
 
         if (m->is_actual_spellcaster() || m->has_spells()) p.flags += "caster ";
         if (m->is_priest())                                p.flags += "priest ";
+        if (_is_hand_caster(m->type))                      p.flags += "hand_caster ";
         if (_is_kiter(m))                                  p.flags += "kiter ";
         if (mons_is_fleeing(*m))                           p.flags += "fleeing ";
         if (m->asleep())                                   p.flags += "asleep ";
         if (m->berserk())                                  p.flags += "berserk ";
         if (!p.flags.empty()) p.flags.pop_back();   // trim trailing space
 
+        // FEATURE-9: scary-monster amplification reason (independent of distance, so
+        // a far out-of-depth foe still surfaces on the panel before it engages).
+        {
+            string sr;
+            if (_ap_scary_amp(m, &sr) > 1.0)
+                p.scary_reason = sr;
+        }
+
         // Sort key: most dangerous first. A lost/risky fight outranks a won one; uniques
         // float to the top; ties break on raw incoming DPR then proximity.
         const double vrank = !strcmp(p.verdict, "lose") ? 2000.0
                            : !strcmp(p.verdict, "risky") ? 1000.0 : 0.0;
         p.threat = vrank + (p.unique ? 5000.0 : 0.0)
+                   + (_is_hand_caster(m->type) ? 1500.0 : 0.0)   // FEATURE-9
+                   + (!p.scary_reason.empty() ? 800.0 : 0.0)     // FEATURE-9
                    + p.incoming_dpr + (10 - min(10, p.dist));
         mons.push_back(p);
     }
@@ -7920,7 +8107,8 @@ static string _ap_monsters_json(const vector<mon_proj> &mons)
         j += "\"verdict\":" + _json_str(p.verdict) + ",";
         j += make_stringf("\"unique\":%s,\"ranged\":%s,",
                           p.unique ? "true" : "false", p.ranged ? "true" : "false");
-        j += "\"flags\":" + _json_str(p.flags);
+        j += "\"flags\":" + _json_str(p.flags) + ",";
+        j += "\"scary_reason\":" + _json_str(p.scary_reason);   // FEATURE-9
         j += "}";
     }
     j += "]";
@@ -8195,6 +8383,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
             "AP_HANDOFF_UNIQUE", "AP_HANDOFF_HP_PCT", "AP_HANDOFF_THREAT",
             "AP_HANDOFF_NASTY", "AP_HANDOFF_STATUS", "AP_HANDOFF_STUCK",
             "AP_HANDOFF_CONSUMABLE", "AP_HANDOFF_FELL", "AP_HANDOFF_INVIS",
+            "AP_HANDOFF_CASTER",
             "AP_W_SURVIVE", "AP_W_KILL", "AP_W_RESIST",
             "AP_NO_ARMOR_PROJ", "AP_NO_AUTO_SKILLS", "AP_DUMP_EVERY",
             "CRAWL_AP_DEBUG_DIR", "CRAWL_AUTOPILOT_DELAY",

@@ -343,10 +343,13 @@ function renderMonsters(arr, meta) {
     if (mo.ranged) tags.push('ranged');
     if (mo.flags) tags.push(mo.flags);
     const tagHtml = tags.length ? ' <span class="tag">' + esc(tags.join(' ')) + '</span>' : '';
+    // FEATURE-9: scary-monster amplification reason (rF gap / out-of-depth / ...).
+    const scaryHtml = mo.scary_reason
+      ? ' <span class="tag scary">⚠ ' + esc(mo.scary_reason) + '</span>' : '';
     const v = String(mo.verdict || '');
     const vcls = v === 'win' ? 'v-win' : v === 'lose' ? 'v-lose' : 'v-risky';
     tr.innerHTML =
-      '<td>' + esc(mo.name) + tagHtml + '</td>' +
+      '<td>' + esc(mo.name) + tagHtml + scaryHtml + '</td>' +
       '<td class="num">' + esc(String(mo.dist)) + '</td>' +
       '<td class="num">' + esc(String(mo.hd)) + '</td>' +
       '<td class="num">' + num(mo.our_dpr) + '</td>' +
@@ -414,6 +417,7 @@ function renderSpawns(arr, meta) {
 // across reload via you.props, so this is the whole session's pause log. Empty -> hint.
 const TRIGGER_CLASS = {
   AP_HANDOFF_UNIQUE: 'tg-unique',
+  AP_HANDOFF_CASTER: 'tg-caster',
   AP_HANDOFF_HP_PCT: 'tg-hp',
   AP_HANDOFF_THREAT: 'tg-threat',
   AP_HANDOFF_NASTY: 'tg-nasty',
