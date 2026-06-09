@@ -2372,6 +2372,39 @@ static item_def *_find_smallest_unid_scroll()
     return best;
 }
 
+// FEATURE-5 (qw c_choose_identify): the best UNIDENTIFIED item to spend a scroll of IDENTIFY
+// on, or nullptr. Priority mirrors qw's get_unidentified_item with our FEATURE-3 twist:
+//   1. unid POTIONS first -- FEATURE-3 forbids blind-quaffing, so a scroll of identify is the
+//      ONLY way an unknown potion ever becomes a KNOWN/usable item for the player (smallest
+//      stack first: a singleton utility is worth more identified than a duplicate of a big
+//      stack, and IDing one reveals the whole type anyway);
+//   2. then unid scrolls we CANNOT safely BLIND-read (enchant/brand/poison/blinking/amnesia/
+//      acquirement per _unid_scroll_blind_safe) -- those would stall an interactive menu /
+//      gas a cloud if blind-read, so an identify scroll is the only safe reveal.
+// Blind-SAFE unid scrolls are deliberately NOT targeted here: the blind-read step IDs them for
+// free, so we never burn a finite identify scroll on something a free read already reveals.
+static item_def *_find_identify_target()
+{
+    item_def *pot = nullptr, *scr = nullptr;
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        item_def &it = you.inv[i];
+        if (!it.defined() || it.is_identified())
+            continue;
+        if (it.base_type == OBJ_POTIONS)
+        {
+            if (!pot || it.quantity < pot->quantity)
+                pot = &it;
+        }
+        else if (it.base_type == OBJ_SCROLLS && !_unid_scroll_blind_safe(it))
+        {
+            if (!scr || it.quantity < scr->quantity)
+                scr = &it;
+        }
+    }
+    return pot ? pot : scr;        // potions strictly before dangerous-to-blind-read scrolls
+}
+
 // One step toward target along the travel pathfinder, or CMD_NO_CMD if there
 // is no reachable next step. Moving into a hostile resolves as an attack.
 // Convert a UNIT step delta (from you.pos()) to a movement command, avoiding an ILLEGAL
@@ -4810,26 +4843,38 @@ static level_id s_esc_lev;
 static coord_def s_esc_pos;
 static int s_esc_price = 99999;
 
-// SAFE READ-TO-IDENTIFY (issue 2): with NO hostile in view and on a safe tile, identify
-// unknown scrolls so the escape kit (teleport/fear/blink/fog) is KNOWN before it is
-// needed. In 0.34 pickup does NOT id scrolls -- only reading (or a SCR_IDENTIFY) does --
-// so without this the carried escapes stay unusable until a losing fight forces a blind
-// gamble. A blind read is harmless HERE precisely because nothing is in LOS (no
-// immolation-into-a-fight, no fog/silence mid-combat), so unlike the emergency gamble it
-// needs no Dungeon exclusion. Reads the SMALLEST blind-SAFE unid stack (singletons first;
-// _find_smallest_unid_scroll skips the menu/targeter scrolls -- enchant/brand/identify/
-// amnesia/blinking -- whose blind read would stall on an item-menu or blink targeter). Runs
-// BELOW rest (top off first) and ABOVE explore/descend. Off-switch AP_NO_READ_ID.
+// SAFE READ-TO-IDENTIFY (FEATURE-5, qw-style EAGER identification): with NO hostile in view
+// and on a safe tile, work to identify the consumable kit PROMPTLY -- not at rare idle moments.
+// In 0.34 pickup does NOT id scrolls/potions; only reading a scroll (or spending a scroll of
+// identify) reveals them. This policy sits just above explore, so the very FIRST safe decision
+// after a pickup IDs the new item before exploration resumes. Two steps, in qw's priority order:
+//
+//   STEP 1 -- SPEND A SCROLL OF IDENTIFY on the best unknown (qw plan_use_identify_scrolls +
+//     c_choose_identify): if we hold an IDENTIFIED scroll of identify AND a "worth it" unknown
+//     (an unid potion, or an unid scroll we can't safely blind-read), consume one scroll of
+//     identify on it -- POTIONS FIRST (FEATURE-3 forbids blind-quaffing, so identify is the
+//     ONLY route to a usable known potion), then dangerous-to-blind-read scrolls. Driven by the
+//     DIRECT player API (identify_item + dec_inv_item_quantity), NOT read(): a known identify
+//     scroll's read() opens the interactive "Identify which item?" menu (no c_choose_identify
+//     Lua hook in this C++ build), which stalls headless/hand-driven play -- the same menu-stall
+//     reason _unid_scroll_blind_safe blacklists it. Loops naturally across decisions until no
+//     identify scrolls remain or nothing worth identifying is left.
+//
+//   STEP 2 -- BLIND-READ the smallest blind-SAFE unid scroll (qw plan_read_unided_scrolls): a
+//     blind read is harmless HERE precisely because nothing is in LOS (no immolation-into-a-
+//     fight, no fog/silence mid-combat), so it needs no Dungeon exclusion. _find_smallest_unid_
+//     scroll skips the menu/targeter/cloud scrolls (enchant/brand/identify/amnesia/blinking/
+//     poison) whose blind read would stall or self-gas. This is a deliberate single ID-read, not
+//     an escape use -- FEATURE-3's no-autonomous-escape rule is about USING teleport/fear/fog to
+//     flee a fight; revealing teleport via a safe ID read (and we don't flee, nothing's here) is
+//     the accepted identification semantics, so this runs under default config.
+//
+// We deliberately do NOT quaff-ID unknown potions (the old full-HP gamble is GONE): FEATURE-3
+// forbids autonomous blind-quaffing outright -- a scroll of identify (STEP 1) is now the sole
+// way the copilot turns an unknown potion into a known one. Off-switch AP_NO_READ_ID.
 static command_type _policy_read_id()
 {
     if (getenv("AP_NO_READ_ID"))
-        return CMD_NO_CMD;
-    // FEATURE-3: with the no-autonomous-consumable rule ON (default), the copilot must not
-    // quaff/read ANY item on its own -- including this safe identify-the-kit routine. There
-    // is no danger here (it only runs with nothing hostile in LOS), so we simply STAND DOWN
-    // (no handoff -- the would-act sites that hand off are the emergency ones); the player
-    // IDs the kit by hand. Set AP_HANDOFF_CONSUMABLE=0 to restore autonomous blind-ID.
-    if (_consumable_handoff_on())
         return CMD_NO_CMD;
     if (_nearest_hostile())
         return CMD_NO_CMD;                       // only when fully safe (nothing in LOS)
@@ -4837,25 +4882,24 @@ static command_type _policy_read_id()
         return CMD_NO_CMD;                       // cannot read now
     if (cloud_at(you.pos()))
         return CMD_NO_CMD;                       // don't read standing in a cloud
+    // STEP 1: spend a scroll of identify on the best unknown (potions first).
+    if (item_def *id = _find_scroll(SCR_IDENTIFY))
+        if (item_def *tgt = _find_identify_target())
+        {
+            _ap_why(make_stringf("read-id: scroll of identify -> %s (safe)",
+                                 tgt->name(DESC_PLAIN).c_str()));
+            identify_item(*tgt);
+            dec_inv_item_quantity(id->link, 1);
+            you.turn_is_over = true;
+            return CMD_NEXT_CMD;
+        }
+    // STEP 2: blind-read the smallest blind-safe unidentified scroll.
     if (item_def *sc = _find_smallest_unid_scroll())
     {
         _ap_why("read-id: blind-read unknown scroll (safe, no hostile in LOS)");
         if (read(sc))
             return CMD_NEXT_CMD;
     }
-    // Also QUAFF-ID an unidentified potion at FULL HP: reveals heal/curing/might/etc. so
-    // SURVIVAL can deliberately USE them later (the bot died at D:5 holding an UNIDENTIFIED
-    // heal-wounds it could not quaff as a known heal -- it gambled a different unid potion
-    // and got resistance). Full HP bounds the waste (a heal/curing at full HP costs only the
-    // potion) and makes a bad gamble (ambrosia/degeneration/lignify) harmless while nothing
-    // is in view. Options.bad_item_prompt is off -> no prompt/hang. Off-switch AP_NO_READ_ID.
-    if (you.hp == you.hp_max)
-        if (item_def *p = _find_unid_potion())
-        {
-            _ap_why("read-id: quaff-ID an unknown potion (safe, full HP)");
-            if (drink(p))
-                return CMD_NEXT_CMD;
-        }
     return CMD_NO_CMD;
 }
 

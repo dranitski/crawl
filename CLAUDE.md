@@ -45,9 +45,12 @@ used). Tune by hand against live play, not the frozen suite.
     **NEVER autonomously** quaffs ANY potion (heal/curing/might/haste/berserk/resistance/unid gamble),
     reads/zaps any escape (teleport / fear / fog / blink / unid scroll), or invokes a buff/escape ability
     (Trog Berserk / Hand / Brothers, Okawaru Heroism / Finesse). Every old `survival`/`buff`/`retreat`
-    self-use site now ESCALATES to a handoff naming the item (`would quaff <item> — handing off`). The
-    safe identify-the-kit routine (`read_id`) **stands down silently** (no handoff — nothing is dangerous)
-    while this knob is ON. Set `AP_HANDOFF_CONSUMABLE=0` to restore the legacy autonomous self-use.
+    self-use site now ESCALATES to a handoff naming the item (`would quaff <item> — handing off`).
+    **EXCEPTION (FEATURE-5):** the safe identify-the-kit routine (`read_id`) is a deliberate *single
+    ID-read* / *spend-a-scroll-of-identify*, NOT an escape/emergency self-use, so it **runs under this
+    knob ON** (no longer stands down) — revealing the kit is identification, not fleeing a fight. It still
+    NEVER blind-quaffs a potion (a scroll of identify is the only route to a known potion). Set
+    `AP_HANDOFF_CONSUMABLE=0` to restore the legacy autonomous self-use.
   - **fell through shaft / portal / trap** (`AP_HANDOFF_FELL`, FEATURE-3) — an unexpected level change
     the copilot did **not** initiate via a deliberate `>`/`<` stair command (depth/branch delta is the
     reliable signal) → hand off (`fell through shaft/portal — handing off`). Re-anchors on each (re)engage
@@ -288,8 +291,18 @@ no A↔B ping-pong) → `shop`/`god`/**`rest`** (recover before exploring/descen
 **multi-turn long-rest `CMD_REST`** — the `'5'` rest-until-HP/MP-full run — NOT turn-by-turn waits, so one
 rest decision heals many turns; only with no hostile in view + `can_rest_here` + observe-no-op cloud guard;
 honours `AP_REST_PCT`) → **`read_id`**
-(when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit — **stands down under
-FEATURE-3 `AP_HANDOFF_CONSUMABLE`**: no autonomous reads/quaffs, the player IDs by hand) → **`stair_nibble`**
+(FEATURE-5, qw-style EAGER identification — runs as soon as safe (no hostile in LOS, can read, no cloud),
+just above explore so a freshly-picked-up consumable is IDed before exploration resumes. TWO steps in qw
+priority order: **(1) spend a scroll of identify** on the best unknown when one is held — **unid POTIONS
+first** (FEATURE-3 forbids blind-quaffing, so a scroll of identify is the ONLY route to a known/usable
+potion), then dangerous-to-blind-read scrolls (`_find_identify_target`); driven by the DIRECT player API
+(`identify_item` + `dec_inv_item_quantity`), NOT `read()`, since a known identify scroll's read opens an
+interactive item-menu that stalls headless play — and the blind-read blacklist STILL never blind-reads
+SCR_IDENTIFY. **(2) blind-read the smallest menu-safe unid scroll** (`_find_smallest_unid_scroll` skips
+enchant/brand/identify/amnesia/blinking/poison) — a deliberate single ID-read, accepted under FEATURE-3
+because it only fires when nothing's in LOS (revealing teleport here is identification, not an escape).
+The old quaff-ID-at-full-HP gamble is **GONE** (FEATURE-3). **Runs under `AP_HANDOFF_CONSUMABLE` ON**
+(no longer stands down); off-switch `AP_NO_READ_ID`) → **`stair_nibble`**
 (on a fresh multi-entrance level, work EVERY parent down-stair entrance — shout + radius-25 clear +
 ascend — before full-clearing; navigation only, combat policies pre-empt; per-level turn budget abandons
 cleanly, never suicides) → **`stair_first`**
@@ -421,8 +434,10 @@ cleanly, never suicides) → **`stair_first`**
   aggregate-threat cutoff), `AP_HANDOFF_NASTY` (nasty/out-of-depth single foe), `AP_HANDOFF_STATUS`
   (mesmerised/confused/paralysed/heavy-poison/petrifying), `AP_HANDOFF_STUCK` (stuck → hand off, the
   watchdog replacement), `AP_HANDOFF_CONSUMABLE` (FEATURE-3 — never autonomously quaff a potion /
-  read·zap a teleport·fear·fog·blink·unid scroll / invoke a buff·escape ability; escalate instead, and
-  stand `read_id` down; set 0 to restore legacy autonomous self-use), `AP_HANDOFF_FELL` (FEATURE-3 —
+  read·zap a teleport·fear·fog·blink·unid scroll / invoke a buff·escape ability; escalate instead. NOTE
+  (FEATURE-5): the `read_id` ID routine is EXEMPT — it runs under this knob ON (deliberate identification,
+  not an escape), but still never blind-quaffs a potion; set 0 to restore legacy autonomous self-use),
+  `AP_HANDOFF_FELL` (FEATURE-3 —
   unexpected level change not via a deliberate `>`/`<` = shaft/portal/trap fall → hand off),
   `AP_HANDOFF_INVIS` (FEATURE-3 — a sensed-but-invisible hostile nearby → hand off).
   `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
