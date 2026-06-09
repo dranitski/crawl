@@ -33,7 +33,13 @@ used). Tune by hand against live play, not the frozen suite.
   - **HP ≤ 40%** of max (`AP_HANDOFF_HP_PCT`, default 40)
   - **tough pack** — aggregate incoming-threat score ≥ cutoff (`AP_HANDOFF_THREAT`)
   - **nasty / out-of-depth** single foe the fight model rates a likely loss (`AP_HANDOFF_NASTY`)
-  - **status affliction** — mesmerised / confused / paralysed / heavy-poison / petrifying (`AP_HANDOFF_STATUS`)
+  - **status affliction** — mesmerised / confused / paralysed / heavy-poison / petrifying (`AP_HANDOFF_STATUS`).
+    **EXCEPTION (FEATURE-4, `AP_CONFUSED_REST`, default ON):** if the ONLY dangerous status is
+    **confusion** and there is **no hostile in LOS**, the copilot does NOT hand off — it
+    waits/long-rests the confusion out in place (`confused_hold`) and resumes autonomously once it
+    wears off. Confusion WITH any hostile in LOS (or alongside another affliction) still hands off.
+    Wired through `_ap_danger_all`, so the resume re-eval / dashboard agree (confused-but-safe ⇒ status
+    NOT in `still_blocking`, `safe=true`). Set `AP_CONFUSED_REST=0` to restore the old confused→handoff.
   - **stuck / no-progress** (`AP_HANDOFF_STUCK`) — **replaces the suicide watchdog**: hand off, don't suicide.
   - **would self-use a consumable / escape / buff** (`AP_HANDOFF_CONSUMABLE`, FEATURE-3) — the copilot
     **NEVER autonomously** quaffs ANY potion (heal/curing/might/haste/berserk/resistance/unid gamble),
@@ -255,7 +261,9 @@ eliminate stucks.
 **Key tactics** (priority order): `survival` (cure poison / quaff heal **only with a hostile present** /
 Trog's Hand / Berserk / **active fear+fog when surrounded** / teleport — **all escalate to handoff under
 FEATURE-3, `AP_HANDOFF_CONSUMABLE` ON**) → `confused_hold` (never move
-while confused) → **`beheld`** (mesmerised by a merfolk siren: the engine refuses every move that
+while confused; **FEATURE-4: confused with NO hostile in view → long-rest/wait the confusion out in
+place (CMD_REST when hurt else CMD_WAIT) instead of falling through to explore — the engine refuses
+confused movement, a 0-turn spin; gated on `AP_CONFUSED_REST`**) → **`beheld`** (mesmerised by a merfolk siren: the engine refuses every move that
 increases distance to it, so peel/nav spin on refused away-moves → watchdog suicide. Take FULL control:
 attack an adjacent foe in place / step TOWARD the beholder to close & kill it / else WAIT out the song
 till it submerges) → `retreat` → **`arrival`** (just descended onto a clear level → **shout once + bounded
@@ -276,7 +284,10 @@ pure-melee foe to close so we strike first** when no ranged threat, but NOT vs a
 incapacitated foe) → **`hunt_unique`** *(DEMOTED, legacy `AP_HUNT=1` only)* (pursue a kiting hostile
 unique — e.g. Jeremiah — by its `mid` even out of LOS so it gets KILLED not abandoned; never leaves the
 level while it's alive; ~400-turn budget) → `equip_gear` (jewel swaps compare a pack ring's add-value vs a worn ring's **removal**-value —
-no A↔B ping-pong) → `shop`/`god`/`rest` → **`read_id`**
+no A↔B ping-pong) → `shop`/`god`/**`rest`** (recover before exploring/descending; issues the engine's
+**multi-turn long-rest `CMD_REST`** — the `'5'` rest-until-HP/MP-full run — NOT turn-by-turn waits, so one
+rest decision heals many turns; only with no hostile in view + `can_rest_here` + observe-no-op cloud guard;
+honours `AP_REST_PCT`) → **`read_id`**
 (when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit — **stands down under
 FEATURE-3 `AP_HANDOFF_CONSUMABLE`**: no autonomous reads/quaffs, the player IDs by hand) → **`stair_nibble`**
 (on a fresh multi-entrance level, work EVERY parent down-stair entrance — shout + radius-25 clear +
@@ -415,6 +426,10 @@ cleanly, never suicides) → **`stair_first`**
   unexpected level change not via a deliberate `>`/`<` = shaft/portal/trap fall → hand off),
   `AP_HANDOFF_INVIS` (FEATURE-3 — a sensed-but-invisible hostile nearby → hand off).
   `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
+  **`AP_CONFUSED_REST`** (FEATURE-4, default ON — a CONFUSED-status exception to `AP_HANDOFF_STATUS`:
+  confused with NO hostile in LOS ⇒ don't hand off, long-rest/wait the confusion out in place and
+  resume; confused with a hostile in LOS, or any other affliction, still hands off. Set 0 to restore
+  the old confused→handoff).
 - **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. the unified benefit-projection
   table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Demoted win-at-all-costs tactics (FEATURE-6; all DEFAULT OFF — the inverse of `AP_HANDOFF_*`: set

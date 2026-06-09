@@ -899,6 +899,13 @@ static string s_consume_handoff_reason;
 
 static bool _consumable_handoff_on() { return _handoff_on("AP_HANDOFF_CONSUMABLE"); }
 
+// FEATURE-4: when the ONLY active dangerous status is confusion and NO hostile is in
+// view, rest it out autonomously instead of handing off (default ON; set AP_CONFUSED_REST
+// to a false-ish value to restore the old confused -> AP_HANDOFF_STATUS handoff). Confusion
+// only randomizes MOVEMENT, never waiting, so waiting/long-resting in place ticks it down
+// safely. Reuses the _handoff_on default-ON parser (the knob name aside, same semantics).
+static bool _confused_rest_on() { return _handoff_on("AP_CONFUSED_REST"); }
+
 static command_type _request_consumable_handoff(const string &reason)
 {
     s_consume_handoff_req    = true;
@@ -934,8 +941,17 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
     if (_handoff_on("AP_HANDOFF_STATUS"))
     {
         const char *st = nullptr;
+        // FEATURE-4: confusion alone with NO hostile in view is NOT a handoff under
+        // AP_CONFUSED_REST (default ON) -- the copilot rests it out (see
+        // _mode_confused_hold). Suppressing the reason here keeps the resume re-eval /
+        // dashboard still_blocking in agreement (status won't show while confused-but-safe).
+        // Confusion WITH a hostile in view (or alongside another affliction below) still
+        // hands off. (A sensed invisible foe is caught by AP_HANDOFF_INVIS, so a confused
+        // player next to something unseen is NOT mis-classified as safe.)
+        const bool confused_safe = you.confused() && _confused_rest_on()
+                                   && !_nearest_hostile();
         if (you.beheld())                                  st = "mesmerised";
-        else if (you.confused())                           st = "confused";
+        else if (you.confused() && !confused_safe)         st = "confused";
         else if (you.paralysed())                          st = "paralysed";
         else if (you.petrifying() || you.petrified())      st = "petrifying";
         else if (get_player_poisoning() > 0
@@ -2765,8 +2781,33 @@ static command_type _mode_confused_hold()
         return CMD_NO_CMD;
     monster *nm = _nearest_hostile();
     if (!nm)
-        return CMD_NO_CMD;              // no fight: let rest/explore (engine blocks
-                                        // confused travel anyway); don't force a wait
+    {
+        // FEATURE-4: confused with NO hostile in view. Under AP_CONFUSED_REST (default
+        // ON) this is NOT a handoff (_ap_danger_all suppresses the status reason) -- so
+        // WAIT/REST the confusion out in place. We must NOT fall through to explore: the
+        // engine refuses confused movement ("You're confused, stopping explore.") for a
+        // 0-turn no-op -> spin/watchdog. Resting (RestDelay::want_move()==false) is exempt
+        // from that confused-move stop, so it sleeps through the confusion safely. Long-rest
+        // when hurt (heals AND ticks down confusion); else a single safe wait per decision
+        // until it wears off, then normal play resumes autonomously next decision. The
+        // s_cf_rest_turn observe-guard mirrors _policy_rest: if a CMD_REST just no-op'd
+        // (a lingering damaging cloud aborts rest with 0 turns even when can_rest_here is
+        // true), don't re-issue it -> spin; fall to CMD_WAIT, which always elapses a turn
+        // (and any cloud damage then trips the low-HP handoff -- correct, not a spin).
+        if (_confused_rest_on())
+        {
+            static int s_cf_rest_turn = -1;
+            if (you.hp < you.hp_max && can_rest_here(false)
+                && you.num_turns != s_cf_rest_turn)
+            {
+                s_cf_rest_turn = you.num_turns;
+                return CMD_REST;        // long-rest: heal + tick confusion (multi-turn)
+            }
+            return CMD_WAIT;            // full HP, or rest just no-op'd: single safe tick
+        }
+        return CMD_NO_CMD;              // knob off: legacy passthrough (the danger gate
+                                        // has already handed off on the status trigger)
+    }
     for (monster_near_iterator mi(&you); mi; ++mi)
     {
         monster *m = *mi;
