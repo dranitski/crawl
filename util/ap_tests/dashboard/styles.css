@@ -190,3 +190,18 @@ table.proj.hist td.num.v-lose  { color: var(--red); }
 .raw-json { margin: 6px 0 4px; font-size: 11px; color: #b8c0cc; white-space: pre-wrap; word-break: break-word; }
 
 .muted { color: var(--muted); font-style: italic; }
+
+/* FEATURE-9 — escape-kit / consumables panel. */
+.kit-readiness {
+  font-size: 14px; font-weight: 700; text-align: center;
+  padding: 8px; border-radius: 6px; margin-bottom: 10px;
+}
+.kit-readiness.safe     { background: rgba(63,185,80,.18); color: var(--green); border: 1px solid var(--green); }
+.kit-readiness.blocking { background: rgba(248,81,73,.18); color: var(--red);   border: 1px solid var(--red); }
+.kit-grp { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--panel2); }
+.kit-grp:last-child { border-bottom: none; }
+.kit-grp-t { min-width: 92px; font-weight: 600; color: var(--accent); }
+.kit-item { background: var(--panel2); border-radius: 4px; padding: 1px 7px; font-size: 12px; }
+.kit-item.kit-esc { border: 1px solid var(--yellow); }
+.kit-n { font-weight: 700; color: var(--green); }
+.kit-ch { color: var(--muted); }

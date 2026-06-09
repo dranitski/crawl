@@ -70,7 +70,15 @@ used). Tune by hand against live play, not the frozen suite.
   as `[{turn,place,reason,trigger,hp,mhp,hp_pct,top_threat}]` (`top_threat` = most-dangerous LOS
   hostile via `_ap_top_threat`); the single `handoff` key stays the current/last one. PERSISTED
   across save/reload via `you.props["ap_handoff_hist"]` (records joined by RS `\x1e`, fields by US
-  `\x1f`) in `_persist_ap_state`/`_restore_ap_state`, exactly like the nav-memory · **`raw`**
+  `\x1f`) in `_persist_ap_state`/`_restore_ap_state`, exactly like the nav-memory ·
+  **`kit`** (FEATURE-9, DONE) — escape-kit / consumables summary built by `_ap_kit_json()`
+  scanning `you.inv[]` (same item idioms as the survival/read-id policies — `base_type`/`sub_type`/
+  `is_identified()`/`quantity`); ONLY IDENTIFIED items land in the typed buckets, unknowns go to
+  `unidentified`: `{heal:{heal_wounds,curing}, escape:{teleport,blink,fog,fear,wand(escape-wand
+  charges: WAND_DIGGING/WAND_WARPING via `_is_escape_wand`)}, buff:{haste,might,berserk},
+  other_wands:[{name,charges,escape}], unidentified:{potions,scrolls}, summary:{escape_options(=
+  teleport+blink+fog+fear+escape-wand charges), heal_options(=heal_wounds+curing), has_teleport,
+  has_emergency(=escape_options>0||heal_options>0)}}` · **`raw`**
   (config knobs, nav summary, current decision) · **`latest_txt`** (the latest.txt dump
   verbatim, as a string).
 - **Serving:** small Node static server under `util/ap_tests/dashboard/` (`bunx http-server` or a
@@ -79,13 +87,16 @@ used). Tune by hand against live play, not the frozen suite.
 - **v1 panels** (independent, each reads its own `state.json` key, grow over time): (1) **handoff
   reason + state** (trigger, HP/status/threats, the `latest.txt` decision dump; **FEATURE-8: while
   paused, a GREEN "✓ SAFE TO RESUME — press Ctrl-A" / RED "⚠ STILL BLOCKING: <reasons>" sub-banner
-  under the PAUSED banner, from the `resume` key; hidden while the copilot is running**); (2) **gear/skill
-  projection tables**; (3) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
-  / verdict per hostile in LOS); (4) **branch spawn table** (DONE — spawnable monsters at this
+  under the PAUSED banner, from the `resume` key; hidden while the copilot is running**); (2) **escape
+  kit** (DONE — FEATURE-9: reads the `kit` key; a readiness line GREEN if `has_emergency` else RED
+  ("N escape options · M heal · teleport: yes/no"), then grouped Heal / Escape / Buff / Wands /
+  Unidentified count rows; escape wands flagged); (3) **gear/skill
+  projection tables**; (4) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
+  / verdict per hostile in LOS); (5) **branch spawn table** (DONE — spawnable monsters at this
   `branch:depth` + normalized engine weight bar + band + HD, from DCSS `mon-pick` population
-  tables via `spawn_weights_at`); (5) **handoff history** (DONE — FEATURE-7: reverse-chronological
+  tables via `spawn_weights_at`); (6) **handoff history** (DONE — FEATURE-7: reverse-chronological
   timeline of every pause this session: # / turn / place / reason / color-coded trigger chip / HP /
-  top threat; "no handoffs yet" when empty); (6) **raw autopilot variables** debug panel.
+  top threat; "no handoffs yet" when empty); (7) **raw autopilot variables** debug panel.
 
 ## Branch baseline + dirs changed
 Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is the

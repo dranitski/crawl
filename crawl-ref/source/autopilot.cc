@@ -6034,6 +6034,106 @@ static string _resource_json()
     return buf;
 }
 
+// FEATURE-9: a wand whose evocation buys an escape / disengage (creates distance
+// or breaks pursuit), so its charges count toward the escape-options tally.
+static bool _is_escape_wand(int sub)
+{
+    return sub == WAND_DIGGING       // tunnel a fresh exit through rock
+        || sub == WAND_WARPING;      // banish a pursuer (teleport the monster away)
+}
+
+// FEATURE-9: the escape-kit summary -- the survival consumables/wands the player has
+// to respond with at a handoff, computed at handoff/Ctrl-D (never per turn). Mirrors the
+// item-detection idioms the survival/read-id policies use (you.inv[] / base_type /
+// sub_type / is_identified() / quantity). Only IDENTIFIED items land in the typed
+// heal/escape/buff buckets; unknown potions/scrolls are counted as "unidentified"
+// (an unid scroll/potion MIGHT be an escape, so it is decision-relevant). Hand-rolled
+// JSON like the rest of state.json; wand names run through _json_str.
+static string _ap_kit_json()
+{
+    int heal_wounds = 0, curing = 0;                 // heal potions
+    int s_tele = 0, s_blink = 0, s_fog = 0, s_fear = 0; // escape scrolls
+    int w_escape = 0;                                // escape-wand charges
+    int p_haste = 0, p_might = 0, p_berserk = 0;     // buff potions
+    int unid_pot = 0, unid_scroll = 0;
+    struct wand_row { string name; int charges; bool escape; };
+    vector<wand_row> wands;
+
+    for (int i = 0; i < ENDOFPACK; ++i)
+    {
+        const item_def &it = you.inv[i];
+        if (!it.defined())
+            continue;
+        if (it.base_type == OBJ_POTIONS)
+        {
+            if (!it.is_identified()) { unid_pot += it.quantity; continue; }
+            switch (it.sub_type)
+            {
+            case POT_HEAL_WOUNDS:  heal_wounds += it.quantity; break;
+            case POT_CURING:       curing      += it.quantity; break;
+            case POT_HASTE:        p_haste     += it.quantity; break;
+            case POT_MIGHT:        p_might     += it.quantity; break;
+            case POT_BERSERK_RAGE: p_berserk   += it.quantity; break;
+            default: break;
+            }
+        }
+        else if (it.base_type == OBJ_SCROLLS)
+        {
+            if (!it.is_identified()) { unid_scroll += it.quantity; continue; }
+            switch (it.sub_type)
+            {
+            case SCR_TELEPORTATION: s_tele  += it.quantity; break;
+            case SCR_BLINKING:      s_blink += it.quantity; break;
+            case SCR_FOG:           s_fog   += it.quantity; break;
+            case SCR_FEAR:          s_fear  += it.quantity; break;
+            default: break;
+            }
+        }
+        else if (it.base_type == OBJ_WANDS)
+        {
+            wand_row wr;
+            wr.name    = it.name(DESC_BASENAME);   // "wand of digging" (no charge suffix)
+            wr.charges = it.charges;
+            wr.escape  = it.is_identified() && _is_escape_wand(it.sub_type);
+            if (wr.escape)
+                w_escape += max(0, (int) it.charges);
+            wands.push_back(wr);
+        }
+    }
+
+    const int escape_options = s_tele + s_blink + s_fog + s_fear + w_escape;
+    const int heal_options   = heal_wounds + curing;
+    const bool has_teleport  = s_tele > 0;
+    const bool has_emergency = escape_options > 0 || heal_options > 0;
+
+    string j = "{";
+    j += make_stringf("\"heal\":{\"heal_wounds\":%d,\"curing\":%d},",
+                      heal_wounds, curing);
+    j += make_stringf("\"escape\":{\"teleport\":%d,\"blink\":%d,\"fog\":%d,"
+                      "\"fear\":%d,\"wand\":%d},",
+                      s_tele, s_blink, s_fog, s_fear, w_escape);
+    j += make_stringf("\"buff\":{\"haste\":%d,\"might\":%d,\"berserk\":%d},",
+                      p_haste, p_might, p_berserk);
+    j += "\"other_wands\":[";
+    for (size_t i = 0; i < wands.size(); ++i)
+    {
+        if (i) j += ",";
+        j += "{\"name\":" + _json_str(wands[i].name) + ",";
+        j += make_stringf("\"charges\":%d,\"escape\":%s}",
+                          wands[i].charges, wands[i].escape ? "true" : "false");
+    }
+    j += "],";
+    j += make_stringf("\"unidentified\":{\"potions\":%d,\"scrolls\":%d},",
+                      unid_pot, unid_scroll);
+    j += make_stringf("\"summary\":{\"escape_options\":%d,\"heal_options\":%d,"
+                      "\"has_teleport\":%s,\"has_emergency\":%s}",
+                      escape_options, heal_options,
+                      has_teleport ? "true" : "false",
+                      has_emergency ? "true" : "false");
+    j += "}";
+    return j;
+}
+
 // Status flags relevant to combat danger, as a compact lowercase string.
 static string _status_flags()
 {
@@ -7587,6 +7687,11 @@ static void _ap_write_handoff_state(const string &reason)
         j += "}";
     }
     j += "],";
+
+    // -- kit (FEATURE-9): escape-kit / consumables summary -- the survival resources the
+    // player has to respond with, with a readiness summary (escape_options / heal_options
+    // / has_emergency). Drives the dashboard "Escape kit" panel. --
+    j += "\"kit\":" + _ap_kit_json() + ",";
 
     // -- raw: the debug panel (config knobs in effect + nav-memory + current decision) --
     j += "\"raw\":{";

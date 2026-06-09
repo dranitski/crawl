@@ -26,8 +26,10 @@ async function tick() {
     // Re-render only on change.
     const m = data.meta || {};
     const h = data.handoff || {};
+    const k = data.kit && data.kit.summary || {};
     const sig = [m.turn, m.seed, h.active, h.reason,
-                 (data.history || []).length, (data.latest_txt || '').length].join('|');
+                 (data.history || []).length, (data.latest_txt || '').length,
+                 k.escape_options, k.heal_options].join('|');
     if (sig !== lastSig) {
       lastSig = sig;
       render(data);
@@ -41,6 +43,7 @@ async function tick() {
 
 function render(d) {
   renderHandoff(d);
+  renderKit(d.kit || null);
   renderProjection(d.projection || []);
   renderMonsters(d.monsters || []);
   renderSpawns(d.spawns || [], d.spawns_meta || null);
@@ -124,7 +127,59 @@ function renderHandoff(d) {
   $('latest-txt').textContent = d.latest_txt || '(no decision dump)';
 }
 
-// ---------- PANEL 2: gear / skill projection ----------
+// ---------- PANEL 2: escape kit / consumables (FEATURE-9) ----------
+// The survival resources the player has to respond with at a handoff, computed by the
+// autopilot (_ap_kit_json) at handoff/Ctrl-D. A readiness line (GREEN if has_emergency,
+// else RED) over grouped Heal / Escape / Buff / Wands / Unidentified rows with counts.
+function renderKit(kit) {
+  const rl = $('kit-readiness');
+  const root = $('kit');
+  root.innerHTML = '';
+  if (!kit || !kit.summary) {
+    rl.className = 'kit-readiness';
+    rl.textContent = 'no kit data';
+    return;
+  }
+  const s = kit.summary;
+  rl.className = 'kit-readiness ' + (s.has_emergency ? 'safe' : 'blocking');
+  rl.textContent = (s.has_emergency ? '✓ ' : '⚠ ') +
+    (s.escape_options || 0) + ' escape option' + ((s.escape_options === 1) ? '' : 's') +
+    ' · ' + (s.heal_options || 0) + ' heal' +
+    ' · teleport: ' + (s.has_teleport ? 'yes' : 'no') +
+    (s.has_emergency ? '' : ' · NO EMERGENCY KIT');
+
+  const heal = kit.heal || {}, esq = kit.escape || {}, buff = kit.buff || {};
+  const unid = kit.unidentified || {}, wands = kit.other_wands || [];
+
+  // count-pair rows; only non-zero entries shown, with a muted "none" fallback per group.
+  const grp = (title, pairs) => {
+    const items = pairs.filter((p) => Number(p[1]) > 0);
+    const body = items.length
+      ? items.map((p) => '<span class="kit-item"><span class="kit-n">' + Number(p[1]) +
+          '</span> ' + esc(p[0]) + '</span>').join(' ')
+      : '<span class="muted">none</span>';
+    return '<div class="kit-grp"><span class="kit-grp-t">' + esc(title) + '</span>' + body + '</div>';
+  };
+
+  let html = '';
+  html += grp('Heal', [['heal wounds', heal.heal_wounds], ['curing', heal.curing]]);
+  html += grp('Escape', [['teleport', esq.teleport], ['blink', esq.blink],
+                         ['fog', esq.fog], ['fear', esq.fear], ['escape wand', esq.wand]]);
+  html += grp('Buff', [['haste', buff.haste], ['might', buff.might], ['berserk', buff.berserk]]);
+
+  // Wands: one item per wand (name + charges); flag escape wands.
+  const wbody = wands.length
+    ? wands.map((w) => '<span class="kit-item' + (w.escape ? ' kit-esc' : '') + '">' +
+        esc(String(w.name)) + ' <span class="kit-ch">(' + (w.charges != null ? w.charges : '?') +
+        ')</span></span>').join(' ')
+    : '<span class="muted">none</span>';
+  html += '<div class="kit-grp"><span class="kit-grp-t">Wands</span>' + wbody + '</div>';
+
+  html += grp('Unidentified', [['potions', unid.potions], ['scrolls', unid.scrolls]]);
+  root.innerHTML = html;
+}
+
+// ---------- PANEL 3: gear / skill projection ----------
 function renderProjection(proj) {
   const root = $('proj-tables');
   root.innerHTML = '';
@@ -186,7 +241,7 @@ function markLabel(mark, worn) {
   return '';
 }
 
-// ---------- PANEL 3: per-monster fight projection (FEATURE-4) ----------
+// ---------- PANEL 4: per-monster fight projection (FEATURE-4) ----------
 // One row per hostile in LOS, already ordered most-dangerous-first by the autopilot
 // fight model. Verdict cell is color-coded (green win / yellow risky / red lose);
 // the unique row is bolded. Empty -> the FEATURE-4 placeholder.
@@ -229,7 +284,7 @@ function renderMonsters(arr) {
   root.appendChild(tbl);
 }
 
-// ---------- PANEL 4: branch spawn table (FEATURE-5) ----------
+// ---------- PANEL 5: branch spawn table (FEATURE-5) ----------
 // Monsters that can spawn at the current branch:depth, sourced from the engine
 // population tables (mon-pick spawn_weights_at), ordered most-likely-first. Weight
 // is the engine's depth-scaled, normalized selection chance (%), drawn as a bar.
@@ -276,7 +331,7 @@ function renderSpawns(arr, meta) {
   root.appendChild(tbl);
 }
 
-// ---------- PANEL 5: handoff history (FEATURE-7) ----------
+// ---------- PANEL 6: handoff history (FEATURE-7) ----------
 // Session timeline of every copilot pause, newest-on-top (the autopilot serializes
 // history[] most-recent-first). Compact table: # / turn / place / reason (trigger chip)
 // / HP / top threat. The trigger chip is color-coded per AP_HANDOFF_* family. Persists
@@ -351,7 +406,7 @@ function renderList(id, arr, feature) {
   root.appendChild(tbl);
 }
 
-// ---------- PANEL 5: raw vars ----------
+// ---------- PANEL 7: raw vars ----------
 function renderRaw(raw) {
   const root = $('raw');
   root.innerHTML = '';
