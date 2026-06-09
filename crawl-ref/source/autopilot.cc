@@ -88,6 +88,13 @@
 
 static bool s_active = false;
 
+// FEATURE-3: re-anchor the fall-through detector on the next decision (skip one fall
+// check) after a (re)engage. While the copilot is paused the human plays and may legit-
+// imately change levels by hand; on resume the first decision would otherwise see a
+// level change it did not initiate and false-fire the AP_HANDOFF_FELL trigger. Set true
+// whenever the copilot is (re)engaged; cleared after the detector records its baseline.
+static bool s_fell_reanchor = true;
+
 // QA-2: true when the run was launched UNATTENDED via the -autopilot CLI flag (vs an
 // interactive human session that engages with Ctrl-A). Only the CLI path calls
 // autopilot_set_active(); Ctrl-A goes through autopilot_toggle(). Used to bound the
@@ -147,7 +154,10 @@ void autopilot_set_active(bool on)
     // interactive human engages via Ctrl-A -> autopilot_toggle(). So a set_active(true)
     // marks the run as unattended -- there is no human to resume after a handoff.
     if (on)
+    {
         s_unattended = true;
+        s_fell_reanchor = true;      // FEATURE-3: re-anchor the fall detector on engage
+    }
 }
 
 void autopilot_toggle()
@@ -160,6 +170,7 @@ void autopilot_toggle()
         return;
     }
     s_active = true;
+    s_fell_reanchor = true;          // FEATURE-3: don't fall-flag a level change the human made while paused
     if (crawl_state.io_inited)
         mprf(MSGCH_PLAIN, "Autopilot engaged.");
 }
@@ -873,6 +884,28 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
 // and the FEATURE-10 advisory read .code, the dashboard shows .text.
 struct ap_danger { string code; string text; };
 
+// FEATURE-3: NO AUTONOMOUS CONSUMABLES / ESCAPE / BUFF. The copilot must never quaff a
+// potion, read/zap a teleport (or any emergency escape: fear/fog/blink/unid gamble), or
+// invoke a buff/escape ability (Trog Berserk / Hand / Brothers, Okawaru Heroism / Finesse)
+// on its own -- those are the human's call. Whenever a policy would have done so it instead
+// REQUESTS a handoff: the would-act site calls _request_consumable_handoff() and returns
+// CMD_NEXT_CMD (a non-CMD_NO_CMD value) so the dispatch chain SHORT-CIRCUITS to that policy
+// and no lower policy acts; _decide() then turns the pending request into a real handoff
+// after the chain (keeping the policy itself side-effect-free). Knob AP_HANDOFF_CONSUMABLE
+// (default ON); set it false to restore the old autonomous self-use. The request globals are
+// reset at the top of every _decide().
+static bool   s_consume_handoff_req = false;
+static string s_consume_handoff_reason;
+
+static bool _consumable_handoff_on() { return _handoff_on("AP_HANDOFF_CONSUMABLE"); }
+
+static command_type _request_consumable_handoff(const string &reason)
+{
+    s_consume_handoff_req    = true;
+    s_consume_handoff_reason = reason;
+    return CMD_NEXT_CMD;   // short-circuits the dispatch; converted to a handoff in _decide
+}
+
 // FEATURE-8: collect ALL currently-active danger triggers (read-only -- NO handoff,
 // NO state mutation). The single-reason gate _ap_danger() is implemented on top of
 // this (returns the first), so the per-trigger logic + thresholds live in ONE place
@@ -935,6 +968,29 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
         if (_handoff_on("AP_HANDOFF_NASTY") && fe.pack <= 1 && !fe.winnable)
             reasons.push_back({"AP_HANDOFF_NASTY",
                 make_stringf("nasty foe: %s", nm->name(DESC_PLAIN).c_str())});
+    }
+
+    // 6. FEATURE-3: invisible enemy. A hostile we CANNOT see but the engine has SENSED
+    //    nearby -- an invisible monster adjacent/attacking marks its cell with
+    //    MAP_INVISIBLE_MONSTER (the same engine signal i_feel_safe / can_rest_here use).
+    //    Fighting blind is the human's call. Read-only + RNG-free, so it lives here and
+    //    the resume re-eval / dashboard still_blocking pick it up automatically.
+    //    (AP_HANDOFF_INVIS, default ON.)
+    if (_handoff_on("AP_HANDOFF_INVIS"))
+    {
+        for (monster_near_iterator mi(you.pos(), LOS_NO_TRANS); mi; ++mi)
+        {
+            monster *m = *mi;
+            if (!m || m->attitude != ATT_HOSTILE || _ap_harmless(m))
+                continue;
+            if (!m->visible_to(&you)
+                && (env.map_knowledge(m->pos()).flags & MAP_INVISIBLE_MONSTER))
+            {
+                reasons.push_back({"AP_HANDOFF_INVIS",
+                                   "invisible enemy sensed nearby"});
+                break;
+            }
+        }
     }
 }
 
@@ -2408,6 +2464,41 @@ static bool _invoke(ability_type abil)
     return activate_talent(get_talent(abil), nullptr);
 }
 
+// FEATURE-3: would _invoke(abil) actually fire right now? (Same guard, no action.) Lets a
+// policy detect that it WOULD use a buff/escape ability and escalate to a handoff instead.
+static bool _can_invoke(ability_type abil)
+{
+    return player_has_ability(abil) && check_ability_possible(abil, true);
+}
+
+// FEATURE-3: quaff / read / invoke -- OR, when AP_HANDOFF_CONSUMABLE is ON (default),
+// escalate to a handoff instead of self-using the consumable/escape/buff. The three return
+// CMD_NEXT_CMD both when they ACTED and when they requested a handoff (both cases short-
+// circuit the dispatch chain, so the caller just `return`s the result), and CMD_NO_CMD when
+// the action was refused with the knob OFF (caller falls through to its next option -- the
+// exact pre-FEATURE-3 behaviour). The would-act site must already hold a valid item / have
+// passed _can_invoke() before calling these.
+static command_type _drink_or_handoff(item_def *p)
+{
+    if (_consumable_handoff_on())
+        return _request_consumable_handoff(
+            make_stringf("would quaff %s — handing off", p->name(DESC_PLAIN).c_str()));
+    return drink(p) ? CMD_NEXT_CMD : CMD_NO_CMD;
+}
+static command_type _read_or_handoff(item_def *s)
+{
+    if (_consumable_handoff_on())
+        return _request_consumable_handoff(
+            make_stringf("would read %s — handing off", s->name(DESC_PLAIN).c_str()));
+    return read(s) ? CMD_NEXT_CMD : CMD_NO_CMD;
+}
+static command_type _invoke_or_handoff(ability_type a, const char *what)
+{
+    if (_consumable_handoff_on())
+        return _request_consumable_handoff(make_stringf("would %s — handing off", what));
+    return _invoke(a) ? CMD_NEXT_CMD : CMD_NO_CMD;
+}
+
 static bool _wants_god(god_type g) { return g == GOD_TROG || g == GOD_OKAWARU; }
 
 // Defined later (explore frontier); the god policy explores the Temple fully first.
@@ -2490,15 +2581,19 @@ static command_type _policy_survival()
     // even at high HP. Checked before the HP gate.
     if (you.confused())
         if (item_def *p = _find_potion(POT_CURING))
-            if (drink(p))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _drink_or_handoff(p);
+            if (r != CMD_NO_CMD) return r;
+        }
     // Cure serious poison before it ticks us to death -- this can happen from a
     // high HP bar (killer bees, adders), so it is checked before the HP gate.
     // poison_survival() is the HP we'd be left with after all queued poison.
     if (get_player_poisoning() > 0 && poison_survival() <= you.hp_max / 3)
         if (item_def *p = _find_potion(POT_CURING))
-            if (drink(p))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _drink_or_handoff(p);
+            if (r != CMD_NO_CMD) return r;
+        }
 
     // Heal at <40% normally, but earlier (<50%) vs a hostile UNIQUE or a ranged/smiter foe:
     // their AC-ignoring burst (Jeremiah's smite ~12-14) outruns reactive healing from 40%,
@@ -2516,26 +2611,36 @@ static command_type _policy_survival()
     if (_nearest_hostile() || getenv("AP_NO_HEAL_GATE"))
     {
         if (item_def *p = _find_potion(POT_HEAL_WOUNDS))
-            if (drink(p))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _drink_or_handoff(p);
+            if (r != CMD_NO_CMD) return r;
+        }
         if (item_def *p = _find_potion(POT_CURING))
-            if (drink(p))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _drink_or_handoff(p);
+            if (r != CMD_NO_CMD) return r;
+        }
     }
 
     // Surrounded and losing: summon Brothers in Arms to split the pack's attacks
     // off us, then Trog's Hand to sustain. Both are huge for surviving a burst.
     if (_nearest_hostile() && _survey().adjacent >= 2
-        && _invoke(ABIL_TROG_BROTHERS_IN_ARMS))
+        && _can_invoke(ABIL_TROG_BROTHERS_IN_ARMS))
     {
-        return CMD_NEXT_CMD;
+        const command_type r = _invoke_or_handoff(ABIL_TROG_BROTHERS_IN_ARMS,
+                                                  "summon Brothers in Arms");
+        if (r != CMD_NO_CMD) return r;
     }
     // Trog's Hand: strong regeneration to sustain a fight we're losing (after
     // instant heals, which a burst needs more). Guard the re-cast -- re-invoking while
     // it is already up leaks piety AND wastes the (highest-priority) survival turn
     // re-buffing instead of acting; if it's already up, fall through to escapes/combat.
-    if (_nearest_hostile() && !you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
-        return CMD_NEXT_CMD;
+    if (_nearest_hostile() && !you.duration[DUR_TROGS_HAND]
+        && _can_invoke(ABIL_TROG_HAND))
+    {
+        const command_type r = _invoke_or_handoff(ABIL_TROG_HAND, "invoke Trog's Hand");
+        if (r != CMD_NO_CMD) return r;
+    }
 
     // BERSERK as a survival tool, EVEN below the buff policy's 60%-HP threshold: when
     // a pack has us surrounded the buff gate has already shut off, but Trog's Berserk
@@ -2546,8 +2651,12 @@ static command_type _policy_survival()
     {
         const threat_survey ss = _survey();
         if (ss.adjacent >= 2 || (ss.adjacent >= 1 && ss.max_threat >= MTHRT_TOUGH))
-            if (_invoke(ABIL_TROG_BERSERK))
-                return CMD_NEXT_CMD;
+            if (_can_invoke(ABIL_TROG_BERSERK))
+            {
+                const command_type r = _invoke_or_handoff(ABIL_TROG_BERSERK,
+                                                          "berserk (Trog)");
+                if (r != CMD_NO_CMD) return r;
+            }
     }
 
     // Surrounded and hurt with a KNOWN crowd-breaker: read FEAR (whole herd flees) or
@@ -2558,11 +2667,15 @@ static command_type _policy_survival()
     if (!getenv("AP_NO_ACTIVE_ESCAPE") && !you.confused() && _survey().adjacent >= 2)
     {
         if (item_def *s = _find_scroll(SCR_FEAR))
-            if (read(s))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _read_or_handoff(s);
+            if (r != CMD_NO_CMD) return r;
+        }
         if (item_def *s = _find_scroll(SCR_FOG))
-            if (read(s))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _read_or_handoff(s);
+            if (r != CMD_NO_CMD) return r;
+        }
     }
 
     // Losing a fight with no known escape: gamble an unidentified scroll (~1/3 of
@@ -2588,8 +2701,10 @@ static command_type _policy_survival()
             const fight_eval fe = _eval_fight(lm);
             if (!fe.winnable || pois_lethal)
                 if (item_def *s = _find_unid_scroll())
-                    if (read(s))
-                        return CMD_NEXT_CMD;
+                {
+                    const command_type r = _read_or_handoff(s);
+                    if (r != CMD_NO_CMD) return r;
+                }
         }
     }
 
@@ -2600,8 +2715,10 @@ static command_type _policy_survival()
     monster *m = _nearest_hostile();
     if (m && !you.duration[DUR_TELEPORT])
         if (item_def *s = _find_scroll(SCR_TELEPORTATION))
-            if (read(s))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _read_or_handoff(s);
+            if (r != CMD_NO_CMD) return r;
+        }
 
     // Cornered with no known escape: read an unidentified scroll as a last resort.
     // ~1/3 of early scrolls escape (teleport/blink/fear/fog); at <30% HP next to a
@@ -2618,13 +2735,17 @@ static command_type _policy_survival()
         && !_find_scroll(SCR_TELEPORTATION))
     {
         if (item_def *s = _find_unid_scroll())
-            if (read(s))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _read_or_handoff(s);
+            if (r != CMD_NO_CMD) return r;
+        }
     }
 
     if (item_def *p = _find_unid_potion())
-        if (drink(p))
-            return CMD_NEXT_CMD;
+    {
+        const command_type r = _drink_or_handoff(p);
+        if (r != CMD_NO_CMD) return r;
+    }
 
     return CMD_NO_CMD;
 }
@@ -3404,8 +3525,11 @@ static command_type _mode_stair_lure()
 
     // Sustain with Trog's Hand regen if it's unlocked (piety >= 50; was 34 at the
     // D:7 death -- inert there, correct once piety climbs).
-    if (!you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
-        return CMD_NEXT_CMD;
+    if (!you.duration[DUR_TROGS_HAND] && _can_invoke(ABIL_TROG_HAND))
+    {
+        const command_type r = _invoke_or_handoff(ABIL_TROG_HAND, "invoke Trog's Hand");
+        if (r != CMD_NO_CMD) return r;
+    }
 
     // Bail to the cleared level above BEFORE the pack reaches us (no follower comes
     // with us since none is adjacent), then reroute down a different stair.
@@ -3660,12 +3784,18 @@ static command_type _policy_buff()
     // Heroism/Finesse (Okawaru) cost no exhaustion -- always fine. Guard the re-cast:
     // re-invoking while already active just leaks piety (2/5 per turn) and starves the
     // higher-rank abilities. (Neutral on seed 30, which worships Trog -> _invoke no-op.)
-    if (!you.duration[DUR_HEROISM] && _invoke(ABIL_OKAWARU_HEROISM))
-        return CMD_NEXT_CMD;
-    if (s.max_threat >= MTHRT_TOUGH && !you.duration[DUR_FINESSE]
-        && _invoke(ABIL_OKAWARU_FINESSE))
+    if (!you.duration[DUR_HEROISM] && _can_invoke(ABIL_OKAWARU_HEROISM))
     {
-        return CMD_NEXT_CMD;
+        const command_type r = _invoke_or_handoff(ABIL_OKAWARU_HEROISM,
+                                                  "invoke Heroism");
+        if (r != CMD_NO_CMD) return r;
+    }
+    if (s.max_threat >= MTHRT_TOUGH && !you.duration[DUR_FINESSE]
+        && _can_invoke(ABIL_OKAWARU_FINESSE))
+    {
+        const command_type r = _invoke_or_handoff(ABIL_OKAWARU_FINESSE,
+                                                  "invoke Finesse");
+        if (r != CMD_NO_CMD) return r;
     }
 
     // BERSERK math (user guidance) -- applied ONLY in Lair sub-branches (Swamp etc.),
@@ -3732,19 +3862,34 @@ static command_type _policy_buff()
     }
     if (do_berserk)
     {
-        if (!you.duration[DUR_TROGS_HAND] && _invoke(ABIL_TROG_HAND))
-            return CMD_NEXT_CMD;
-        if (_invoke(ABIL_TROG_BERSERK))
-            return CMD_NEXT_CMD;
+        if (!you.duration[DUR_TROGS_HAND] && _can_invoke(ABIL_TROG_HAND))
+        {
+            const command_type r = _invoke_or_handoff(ABIL_TROG_HAND,
+                                                      "invoke Trog's Hand");
+            if (r != CMD_NO_CMD) return r;
+        }
+        if (_can_invoke(ABIL_TROG_BERSERK))
+        {
+            const command_type r = _invoke_or_handoff(ABIL_TROG_BERSERK,
+                                                      "berserk (Trog)");
+            if (r != CMD_NO_CMD) return r;
+        }
         if (s.max_threat >= MTHRT_NASTY || unique)   // berserk-potion vs a hostile unique too
             if (item_def *p = _find_potion(POT_BERSERK_RAGE))
-                if (you.can_go_berserk(true, true) && drink(p))
-                    return CMD_NEXT_CMD;
+                if (you.can_go_berserk(true, true))
+                {
+                    const command_type r = _drink_or_handoff(p);
+                    if (r != CMD_NO_CMD) return r;
+                }
     }
     // Brothers in Arms (no exhaustion): berserk allies that absorb a nasty pack's
     // attacks -- worth it even when our own melee isn't a sure kill.
-    if (s.max_threat >= MTHRT_NASTY && _invoke(ABIL_TROG_BROTHERS_IN_ARMS))
-        return CMD_NEXT_CMD;
+    if (s.max_threat >= MTHRT_NASTY && _can_invoke(ABIL_TROG_BROTHERS_IN_ARMS))
+    {
+        const command_type r = _invoke_or_handoff(ABIL_TROG_BROTHERS_IN_ARMS,
+                                                  "summon Brothers in Arms");
+        if (r != CMD_NO_CMD) return r;
+    }
     // MIGHT/HASTE are scarce -- CONSERVE them for genuinely dangerous fights (e.g. Jeremiah),
     // not the early comfortable wins that drained all 3 Might potions before the bot reached
     // the fight that mattered (issue 1: the seed-1 run blew Might at incoming=0.2 on trivial
@@ -3770,11 +3915,15 @@ static command_type _policy_buff()
         const int keep = (legacy_unique && _hostile_unique_near(LOS_DEFAULT_RANGE)) ? 0 : 1;
         if (_count_potion(POT_MIGHT) > keep)
             if (item_def *p = _find_potion(POT_MIGHT))
-                if (drink(p))
-                    return CMD_NEXT_CMD;
+            {
+                const command_type r = _drink_or_handoff(p);
+                if (r != CMD_NO_CMD) return r;
+            }
         if (item_def *p = _find_potion(POT_HASTE))
-            if (drink(p))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _drink_or_handoff(p);
+            if (r != CMD_NO_CMD) return r;
+        }
     }
     // Resistance vs an elemental/poison threat (swamp/fire/steam dragons, ice beasts,
     // adders): a big chunk of their damage is AC-ignoring, so halving it is worth a
@@ -3784,8 +3933,10 @@ static command_type _policy_buff()
             || player_res_poison(false) <= 0))
     {
         if (item_def *p = _find_potion(POT_RESISTANCE))
-            if (drink(p))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _drink_or_handoff(p);
+            if (r != CMD_NO_CMD) return r;
+        }
     }
     return CMD_NO_CMD;
 }
@@ -3808,8 +3959,10 @@ static command_type _policy_retreat()
     // Instant escape from a fight we are losing: a known teleport scroll.
     if (!you.duration[DUR_TELEPORT])
         if (item_def *sc = _find_scroll(SCR_TELEPORTATION))
-            if (read(sc))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _read_or_handoff(sc);
+            if (r != CMD_NO_CMD) return r;
+        }
 
     // Fleeing on foot only works if we can gain ground. A same-speed monster
     // that is already adjacent just follows us step for step -- and follows us
@@ -4629,6 +4782,13 @@ static int s_esc_price = 99999;
 static command_type _policy_read_id()
 {
     if (getenv("AP_NO_READ_ID"))
+        return CMD_NO_CMD;
+    // FEATURE-3: with the no-autonomous-consumable rule ON (default), the copilot must not
+    // quaff/read ANY item on its own -- including this safe identify-the-kit routine. There
+    // is no danger here (it only runs with nothing hostile in LOS), so we simply STAND DOWN
+    // (no handoff -- the would-act sites that hand off are the emergency ones); the player
+    // IDs the kit by hand. Set AP_HANDOFF_CONSUMABLE=0 to restore autonomous blind-ID.
+    if (_consumable_handoff_on())
         return CMD_NO_CMD;
     if (_nearest_hostile())
         return CMD_NO_CMD;                       // only when fully safe (nothing in LOS)
@@ -7121,14 +7281,17 @@ static command_type _policy_lair_test()
         // (_find_unid_scroll), so later reads draw from the remaining unid scrolls
         // (teleport/blink) and can escape.
         if (item_def *sc = _find_unid_scroll())
-            if (read(sc))
-                return CMD_NEXT_CMD;
+        {
+            const command_type r = _read_or_handoff(sc);
+            if (r != CMD_NO_CMD) return r;
+        }
     }
     if (mode.find("bsk") != string::npos && s.adjacent >= 3
         && you.hp * 100 >= you.hp_max * 50 && !you.berserk()
-        && !you.duration[DUR_EXHAUSTED] && _invoke(ABIL_TROG_BERSERK))
+        && !you.duration[DUR_EXHAUSTED] && _can_invoke(ABIL_TROG_BERSERK))
     {
-        return CMD_NEXT_CMD;
+        const command_type r = _invoke_or_handoff(ABIL_TROG_BERSERK, "berserk (Trog)");
+        if (r != CMD_NO_CMD) return r;
     }
     if (mode.find("sub") != string::npos && br == BRANCH_LAIR)
     {
@@ -7475,6 +7638,10 @@ static string _handoff_trigger(const string &reason)
     if (reason.empty())
         return "";
     auto has = [&](const char *s){ return reason.find(s) != string::npos; };
+    if (has("would quaff") || has("would read") || has("would ") )
+                                      return "AP_HANDOFF_CONSUMABLE";  // FEATURE-3
+    if (has("fell through"))          return "AP_HANDOFF_FELL";        // FEATURE-3
+    if (has("invisible enemy"))       return "AP_HANDOFF_INVIS";       // FEATURE-3
     if (has("unique"))                return "AP_HANDOFF_UNIQUE";
     if (has("HP ") && has("<="))      return "AP_HANDOFF_HP_PCT";
     if (has("tough pack"))            return "AP_HANDOFF_THREAT";
@@ -7610,6 +7777,7 @@ static string _ap_monsters_json(const vector<mon_proj> &mons)
 // Empty handoff (nothing blocking) -> headline "" / severity "info" / no steps (the
 // dashboard hides the panel).
 static string _ap_advice_json(const string &trigger,
+                              const string &reason,
                               const vector<ap_danger> &blocking,
                               const vector<mon_proj> &mons,
                               const ap_kit &kit)
@@ -7627,6 +7795,9 @@ static string _ap_advice_json(const string &trigger,
     const bool pack       = active("AP_HANDOFF_THREAT");
     const bool nasty      = active("AP_HANDOFF_NASTY");
     const bool stuck      = active("AP_HANDOFF_STUCK");
+    const bool consumable = active("AP_HANDOFF_CONSUMABLE");   // FEATURE-3
+    const bool fell       = active("AP_HANDOFF_FELL");         // FEATURE-3
+    const bool invis      = active("AP_HANDOFF_INVIS");        // FEATURE-3
     // Status SUBTYPE (confused/mesmerised/poison/paralysed/petrify) is finer than the
     // single AP_HANDOFF_STATUS code, so read live player state directly -- robust and
     // exact, no prose parsing. Gated on the STATUS trigger being what blocks us.
@@ -7788,6 +7959,42 @@ static string _ap_advice_json(const string &trigger,
         steps.push_back("Move by hand to break the loop, then resume with Ctrl-A.");
         steps.push_back("Check for a hidden door, a blocked route, or a kiting monster.");
     }
+    else if (invis)
+    {
+        // FEATURE-3: a hostile we cannot see was sensed nearby; fighting blind is yours.
+        severity = "danger";
+        headline = "Invisible enemy nearby -- you can't see it";
+        steps.push_back("Something is adjacent/near but unseen -- attack its last square or "
+                        "step away.");
+        steps.push_back("See-invisible (potion/gear) or a fog/teleport escape helps if held.");
+    }
+    else if (fell)
+    {
+        // FEATURE-3: an uninitiated level change (shaft / trap-door / portal-trap).
+        severity = "warn";
+        headline = make_stringf("Fell to %s -- unplanned descent",
+                                level_id::current().describe().c_str());
+        steps.push_back("Check your surroundings before moving -- you landed somewhere "
+                        "unscouted.");
+        steps.push_back("When the spot looks safe, resume with Ctrl-A.");
+        if (top)
+            steps.push_back(make_stringf("Nearest threat here: %s (%s).",
+                                         top->name.c_str(), top->verdict));
+    }
+    else if (consumable)
+    {
+        // FEATURE-3: the copilot wanted to self-use a consumable/escape/buff -- your call.
+        severity = (lose_top || (you.hp_max > 0 && you.hp * 100 < you.hp_max * 40))
+                       ? "danger" : "warn";
+        headline = "Emergency item decision -- the copilot won't auto-use consumables";
+        // The carried reason names exactly what it would have done ("would quaff ...").
+        if (!reason.empty())
+            steps.push_back(reason);
+        steps.push_back("Use it by hand if you judge it worth it, then resume with Ctrl-A.");
+        if (top)
+            steps.push_back(make_stringf("Main threat: %s (%s, ~%.0f dmg/round).",
+                                         top->name.c_str(), top->verdict, top->incoming_dpr));
+    }
     else if (top && (lose_top || risky_top))
     {
         // A live dangerous foe without a named trigger (e.g. a manual Ctrl-D refresh).
@@ -7909,14 +8116,21 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     // reason] at the handoff moment (matching FEATURE-8: "at a handoff still_blocking
     // contains the trigger that fired"). A later clean Ctrl-D refresh carries no trigger,
     // so resume correctly flips green once the player has made progress.
-    if (trig == "AP_HANDOFF_STUCK")
+    // FEATURE-3: AP_HANDOFF_CONSUMABLE (the bot WOULD have self-used a consumable/escape/buff)
+    // and AP_HANDOFF_FELL (an uninitiated level change) are likewise NOT re-derivable read-only
+    // by _ap_danger_all -- the consumable decision depends on transient policy state, the fall
+    // already happened. So, exactly like STUCK, inject the carried trigger into still_blocking
+    // at the handoff moment (resume.safe=false there); a later clean Ctrl-D re-eval carries no
+    // trigger, so resume flips green once the player has resolved it.
+    if (trig == "AP_HANDOFF_STUCK" || trig == "AP_HANDOFF_CONSUMABLE"
+        || trig == "AP_HANDOFF_FELL")
     {
         bool present = false;
         for (const ap_danger &b : blocking)
-            if (b.code == "AP_HANDOFF_STUCK") { present = true; break; }
+            if (b.code == trig) { present = true; break; }
         if (!present)
-            blocking.push_back({"AP_HANDOFF_STUCK",
-                reason.empty() ? string("stuck: no progress") : reason});
+            blocking.push_back({trig,
+                reason.empty() ? trig : reason});
     }
 
     string j = "{";
@@ -7977,7 +8191,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     // which is injected into `blocking` above), the top monster (mons[0]) + its verdict,
     // and the escape-kit counts -- the SAME data the resume / monsters[] / kit{} keys
     // serialize, so it can never contradict them. QA-7: reads structured codes, not prose.
-    j += "\"advice\":" + _ap_advice_json(trig, blocking, mons, kit) + ",";
+    j += "\"advice\":" + _ap_advice_json(trig, reason, blocking, mons, kit) + ",";
 
     // -- projection (structured benefit-projection tables, same numbers as the text dump) --
     j += "\"projection\":[";
@@ -8053,6 +8267,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
         static const char *KNOBS[] = {
             "AP_HANDOFF_UNIQUE", "AP_HANDOFF_HP_PCT", "AP_HANDOFF_THREAT",
             "AP_HANDOFF_NASTY", "AP_HANDOFF_STATUS", "AP_HANDOFF_STUCK",
+            "AP_HANDOFF_CONSUMABLE", "AP_HANDOFF_FELL", "AP_HANDOFF_INVIS",
             "AP_W_SURVIVE", "AP_W_KILL", "AP_W_RESIST",
             "AP_NO_ARMOR_PROJ", "AP_NO_AUTO_SKILLS", "AP_DUMP_EVERY",
             "CRAWL_AP_DEBUG_DIR", "CRAWL_AUTOPILOT_DELAY",
@@ -8567,6 +8782,39 @@ static command_type _decide()
 
     const level_id here = level_id::current();
 
+    // FEATURE-3: reset the per-decision consumable-handoff request (a survival/buff policy
+    // sets it when it WOULD have self-used a consumable/escape/buff -- converted to a real
+    // handoff after the dispatch chain below).
+    s_consume_handoff_req = false;
+
+    // FEATURE-3: FALL-THROUGH escalation. A level change we did NOT initiate via a deliberate
+    // stair command (CMD_GO_DOWNSTAIRS/UPSTAIRS the copilot issued LAST decision) means the
+    // character fell through a shaft / trap-door or was sent through a portal/trap -- hand off
+    // so the human handles landing somewhere unplanned. The (place/depth) delta is the reliable
+    // signal; we treat a change as deliberate only when our own previous command took a stair.
+    // s_fell_reanchor skips the check for the FIRST decision after a (re)engage (the human may
+    // have changed levels by hand while the copilot was paused). (AP_HANDOFF_FELL, default ON.)
+    {
+        static level_id fell_prev_level;
+        if (s_fell_reanchor)
+        {
+            fell_prev_level = here;
+            s_fell_reanchor = false;
+        }
+        else if (here != fell_prev_level)
+        {
+            const bool deliberate = g_ap_last.valid
+                && (g_ap_last.command == CMD_GO_DOWNSTAIRS
+                    || g_ap_last.command == CMD_GO_UPSTAIRS);
+            fell_prev_level = here;              // re-anchor regardless of the outcome
+            if (s_active && !deliberate && _handoff_on("AP_HANDOFF_FELL"))
+            {
+                _ap_handoff("fell through shaft/portal — handing off", "AP_HANDOFF_FELL");
+                return CMD_NO_CMD;
+            }
+        }
+    }
+
     // Goal reached: a rune is in the pack. Hand control back to the player.
     if (runes_in_pack() > 0)
     {
@@ -8755,6 +9003,17 @@ static command_type _decide()
     else
         result = CMD_WAIT, pol = "wait";  // CMD_WAIT elapses a turn even with a hostile
                                           // in view; CMD_SAFE_WAIT would no-op -> spin
+
+    // FEATURE-3: a survival/buff policy asked to ESCALATE instead of self-using a consumable/
+    // escape/buff (AP_HANDOFF_CONSUMABLE). It returned CMD_NEXT_CMD so the dispatch SHORT-
+    // CIRCUITED to it (no lower policy ran / acted); convert that request into a real handoff
+    // now, so the policy bodies stay side-effect-free. The carried code is injected into the
+    // resume re-eval's still_blocking (it cannot be re-derived read-only) -- see _ap_write_handoff_state.
+    if (s_active && s_consume_handoff_req)
+    {
+        _ap_handoff(s_consume_handoff_reason, "AP_HANDOFF_CONSUMABLE");
+        result = CMD_NO_CMD, pol = "handoff";
+    }
 
     _telemetry_tick(result, pol);
 

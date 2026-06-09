@@ -35,6 +35,21 @@ used). Tune by hand against live play, not the frozen suite.
   - **nasty / out-of-depth** single foe the fight model rates a likely loss (`AP_HANDOFF_NASTY`)
   - **status affliction** — mesmerised / confused / paralysed / heavy-poison / petrifying (`AP_HANDOFF_STATUS`)
   - **stuck / no-progress** (`AP_HANDOFF_STUCK`) — **replaces the suicide watchdog**: hand off, don't suicide.
+  - **would self-use a consumable / escape / buff** (`AP_HANDOFF_CONSUMABLE`, FEATURE-3) — the copilot
+    **NEVER autonomously** quaffs ANY potion (heal/curing/might/haste/berserk/resistance/unid gamble),
+    reads/zaps any escape (teleport / fear / fog / blink / unid scroll), or invokes a buff/escape ability
+    (Trog Berserk / Hand / Brothers, Okawaru Heroism / Finesse). Every old `survival`/`buff`/`retreat`
+    self-use site now ESCALATES to a handoff naming the item (`would quaff <item> — handing off`). The
+    safe identify-the-kit routine (`read_id`) **stands down silently** (no handoff — nothing is dangerous)
+    while this knob is ON. Set `AP_HANDOFF_CONSUMABLE=0` to restore the legacy autonomous self-use.
+  - **fell through shaft / portal / trap** (`AP_HANDOFF_FELL`, FEATURE-3) — an unexpected level change
+    the copilot did **not** initiate via a deliberate `>`/`<` stair command (depth/branch delta is the
+    reliable signal) → hand off (`fell through shaft/portal — handing off`). Re-anchors on each (re)engage
+    so a level the human changed while paused never false-fires.
+  - **invisible enemy sensed** (`AP_HANDOFF_INVIS`, FEATURE-3) — a hostile we cannot see but the engine
+    has sensed nearby (`!visible_to` + the cell's `MAP_INVISIBLE_MONSTER` flag, the same signal
+    `i_feel_safe`/`can_rest_here` use) → hand off. Read-only + RNG-free, so it lives in `_ap_danger_all`
+    and the resume re-eval / dashboard `still_blocking` pick it up automatically.
 - **Bearable fights stay automated:** the tactical toolkit (`retreat`/`position`/`reach_choke`/
   `break_los`/`buff`/`combat`/`stair_lure`) wins fights the model expects to win. The
   **win-at-all-costs / rune-progress** tactics (`rune_rush`, `hunt_unique`-to-death incl. cross-level
@@ -62,10 +77,12 @@ used). Tune by hand against live play, not the frozen suite.
   dump (handoff AND Ctrl-D): `{safe(bool), still_blocking([reason strings]), evaluated_at_turn}`,
   computed read-only by `_ap_danger_all()` (re-evaluates every enabled `AP_HANDOFF_*` trigger with NO
   side effects; the single-reason gate `_ap_danger` is a thin wrapper over it so they never disagree).
-  **STUCK exception (QA-1):** the `AP_HANDOFF_STUCK` trigger lives in `_decide()`'s watchdog, not in
-  `_ap_danger_all` (it needs per-level no-progress state), so at a stuck handoff it is INJECTED into
-  `still_blocking` from the carried trigger code → `safe=false` at the pause (a later clean Ctrl-D
-  re-eval, carrying no trigger, flips it green once the player has made progress).
+  **STUCK / CONSUMABLE / FELL exception (QA-1 + FEATURE-3):** the `AP_HANDOFF_STUCK` (watchdog state),
+  `AP_HANDOFF_CONSUMABLE` (transient policy intent) and `AP_HANDOFF_FELL` (the fall already happened)
+  triggers can't be re-derived read-only by `_ap_danger_all`, so at such a handoff the carried trigger
+  code is INJECTED into `still_blocking` → `safe=false` at the pause (a later clean Ctrl-D re-eval,
+  carrying no trigger, flips it green once the player has resolved it). `AP_HANDOFF_INVIS` IS in
+  `_ap_danger_all`, so it re-evaluates normally.
   `safe==false` + `still_blocking` lists every trigger still firing (at a handoff it contains the
   trigger that fired); after the player clears the threat and presses Ctrl-D a clean re-eval yields
   `safe==true,still_blocking==[]`. Drives the dashboard panel-1 GREEN/RED sub-banner · **`projection`** (array of the 10 benefit-projection domains, each
@@ -230,8 +247,14 @@ eliminate stucks.
 > knob (`AP_UNIQUE_RESET` / `AP_HUNT` / `AP_RUNE_RUSH`, all DEFAULT OFF) is set**, so under default
 > config they never fire — the demoted-tactic rows below describe LEGACY behaviour (re-enabled only).
 
+> **FEATURE-3 (no autonomous consumables):** under default config (`AP_HANDOFF_CONSUMABLE` ON) the
+> `survival` / `buff` / `retreat` self-use steps below (every quaff / scroll-read / teleport / Trog ·
+> Okawaru buff·escape ability) **do NOT execute** — they ESCALATE to a handoff naming the item; the
+> human decides. The descriptions below are the LEGACY action (what fires only with the knob OFF).
+
 **Key tactics** (priority order): `survival` (cure poison / quaff heal **only with a hostile present** /
-Trog's Hand / Berserk / **active fear+fog when surrounded** / teleport) → `confused_hold` (never move
+Trog's Hand / Berserk / **active fear+fog when surrounded** / teleport — **all escalate to handoff under
+FEATURE-3, `AP_HANDOFF_CONSUMABLE` ON**) → `confused_hold` (never move
 while confused) → **`beheld`** (mesmerised by a merfolk siren: the engine refuses every move that
 increases distance to it, so peel/nav spin on refused away-moves → watchdog suicide. Take FULL control:
 attack an adjacent foe in place / step TOWARD the beholder to close & kill it / else WAIT out the song
@@ -242,7 +265,8 @@ WITHOUT it following → heal to full above → descend back and fight it fresh 
 from any pack; one reset per unique) → `stair_lure` →
 `stairdance` (peel a pack 1-2 at a time up an up-stair) → **`break_los`** (vs a far ranged/caster: step
 behind a wall that breaks its LOS, then wait for it to approach into melee) → `vs_summoner`/`reach_choke`/
-`position` (funnel to a corridor/corner) → `buff` (Berserk/Finesse/Heroism; **Might/Haste CONSERVED —
+`position` (funnel to a corridor/corner) → `buff` (**escalates to handoff under FEATURE-3** —
+Berserk/Finesse/Heroism; **Might/Haste CONSERVED —
 spent only on NASTY/high-threat/not-a-comfortable-win**; the **aggressive Might/Haste-on-a-unique spend
 is DEMOTED (FEATURE-6)** — the one-Might-reserved-for-a-unique, the unique-only buff trigger, the
 zero-reserve spend and the 40%-HP gate vs a unique fire ONLY with a legacy unique tactic re-enabled
@@ -253,7 +277,8 @@ incapacitated foe) → **`hunt_unique`** *(DEMOTED, legacy `AP_HUNT=1` only)* (p
 unique — e.g. Jeremiah — by its `mid` even out of LOS so it gets KILLED not abandoned; never leaves the
 level while it's alive; ~400-turn budget) → `equip_gear` (jewel swaps compare a pack ring's add-value vs a worn ring's **removal**-value —
 no A↔B ping-pong) → `shop`/`god`/`rest` → **`read_id`**
-(when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit) → **`stair_nibble`**
+(when safe, blind-read the smallest **menu-safe** unid scroll to ID the escape kit — **stands down under
+FEATURE-3 `AP_HANDOFF_CONSUMABLE`**: no autonomous reads/quaffs, the player IDs by hand) → **`stair_nibble`**
 (on a fresh multi-entrance level, work EVERY parent down-stair entrance — shout + radius-25 clear +
 ascend — before full-clearing; navigation only, combat policies pre-empt; per-level turn budget abandons
 cleanly, never suicides) → **`stair_first`**
@@ -384,7 +409,12 @@ cleanly, never suicides) → **`stair_first`**
   unique in LOS), `AP_HANDOFF_HP_PCT` (HP% gate, default 40), `AP_HANDOFF_THREAT` (tough-pack
   aggregate-threat cutoff), `AP_HANDOFF_NASTY` (nasty/out-of-depth single foe), `AP_HANDOFF_STATUS`
   (mesmerised/confused/paralysed/heavy-poison/petrifying), `AP_HANDOFF_STUCK` (stuck → hand off, the
-  watchdog replacement). `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
+  watchdog replacement), `AP_HANDOFF_CONSUMABLE` (FEATURE-3 — never autonomously quaff a potion /
+  read·zap a teleport·fear·fog·blink·unid scroll / invoke a buff·escape ability; escalate instead, and
+  stand `read_id` down; set 0 to restore legacy autonomous self-use), `AP_HANDOFF_FELL` (FEATURE-3 —
+  unexpected level change not via a deliberate `>`/`<` = shaft/portal/trap fall → hand off),
+  `AP_HANDOFF_INVIS` (FEATURE-3 — a sensed-but-invisible hostile nearby → hand off).
+  `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
 - **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. the unified benefit-projection
   table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Demoted win-at-all-costs tactics (FEATURE-6; all DEFAULT OFF — the inverse of `AP_HANDOFF_*`: set
