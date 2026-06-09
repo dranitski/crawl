@@ -27,9 +27,11 @@ async function tick() {
     const m = data.meta || {};
     const h = data.handoff || {};
     const k = data.kit && data.kit.summary || {};
+    const adv = data.advice || {};
     const sig = [m.turn, m.seed, h.active, h.reason,
                  (data.history || []).length, (data.latest_txt || '').length,
-                 k.escape_options, k.heal_options].join('|');
+                 k.escape_options, k.heal_options,
+                 adv.headline, (adv.steps || []).length].join('|');
     if (sig !== lastSig) {
       lastSig = sig;
       render(data);
@@ -42,6 +44,7 @@ async function tick() {
 }
 
 function render(d) {
+  renderAdvice(d.advice || null, d.handoff || {});
   renderHandoff(d);
   renderKit(d.kit || null);
   renderProjection(d.projection || []);
@@ -49,6 +52,31 @@ function render(d) {
   renderSpawns(d.spawns || [], d.spawns_meta || null);
   renderHistory(d.history || []);
   renderRaw(d.raw || {});
+}
+
+// ---------- RECOMMENDED ACTION (FEATURE-10) ----------
+// The synthesis layer: a big severity-colored headline + numbered steps, pinned at the
+// top. Reads the "advice" key (built in the same dump pass as monsters[]/kit). Hidden
+// when there is no active handoff or no headline (advice.steps empty / copilot running).
+function renderAdvice(adv, h) {
+  const sec = $('advice');
+  if (!sec) return;
+  const running = h && h.active;
+  if (running || !adv || !adv.headline || !(adv.steps && adv.steps.length)) {
+    sec.hidden = true;
+    return;
+  }
+  sec.hidden = false;
+  const sev = (adv.severity === 'danger' || adv.severity === 'warn') ? adv.severity : 'info';
+  sec.className = 'advice ' + sev;
+  $('advice-headline').textContent = adv.headline;
+  const ol = $('advice-steps');
+  ol.innerHTML = '';
+  adv.steps.forEach((s) => {
+    const li = document.createElement('li');
+    li.textContent = String(s);
+    ol.appendChild(li);
+  });
 }
 
 // ---------- PANEL 1: handoff + state ----------

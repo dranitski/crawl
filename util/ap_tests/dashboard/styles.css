@@ -36,6 +36,29 @@ body {
 .poll { margin-left: auto; color: var(--muted); font-size: 12px; }
 .poll select { background: var(--panel2); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; }
 
+/* RECOMMENDED ACTION (FEATURE-10) — the synthesis layer, pinned full-width at top. */
+.advice {
+  margin: 12px 12px 0;
+  border-radius: 8px;
+  padding: 12px 16px;
+  border-left: 6px solid var(--accent);
+  background: var(--panel2);
+}
+.advice[hidden] { display: none; }
+.advice-tag {
+  font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+  font-weight: 700; color: var(--muted); margin-bottom: 4px;
+}
+.advice-headline { font-size: 20px; font-weight: 800; line-height: 1.25; }
+.advice-steps { margin: 8px 0 0; padding-left: 26px; }
+.advice-steps li { font-size: 14px; margin: 4px 0; color: var(--fg); }
+.advice.danger { border-left-color: var(--red);    background: rgba(248,81,73,.12); }
+.advice.danger .advice-headline { color: var(--red); }
+.advice.warn   { border-left-color: var(--yellow); background: rgba(210,153,34,.12); }
+.advice.warn   .advice-headline { color: var(--yellow); }
+.advice.info   { border-left-color: var(--accent); background: rgba(108,182,255,.10); }
+.advice.info   .advice-headline { color: var(--accent); }
+
 #grid {
   display: grid;
   grid-template-columns: minmax(360px, 1fr) minmax(360px, 1fr);

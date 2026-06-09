@@ -6049,16 +6049,27 @@ static bool _is_escape_wand(int sub)
 // heal/escape/buff buckets; unknown potions/scrolls are counted as "unidentified"
 // (an unid scroll/potion MIGHT be an escape, so it is decision-relevant). Hand-rolled
 // JSON like the rest of state.json; wand names run through _json_str.
-static string _ap_kit_json()
+// FEATURE-9 / FEATURE-10: the escape-kit snapshot as a struct, so BOTH the kit-panel
+// JSON and the FEATURE-10 advisory read the SAME counts (no second inventory scan, no
+// drift). _ap_collect_kit scans you.inv[] once with the same item idioms as the
+// survival/read-id policies; ONLY identified items land in the typed buckets.
+struct ap_kit
 {
-    int heal_wounds = 0, curing = 0;                 // heal potions
-    int s_tele = 0, s_blink = 0, s_fog = 0, s_fear = 0; // escape scrolls
-    int w_escape = 0;                                // escape-wand charges
-    int p_haste = 0, p_might = 0, p_berserk = 0;     // buff potions
+    int heal_wounds = 0, curing = 0;                  // heal potions
+    int tele = 0, blink = 0, fog = 0, fear = 0;       // escape scrolls
+    int wand_escape = 0;                              // escape-wand charges
+    int haste = 0, might = 0, berserk = 0;            // buff potions
     int unid_pot = 0, unid_scroll = 0;
     struct wand_row { string name; int charges; bool escape; };
     vector<wand_row> wands;
+    // derived
+    int  escape_options = 0, heal_options = 0;
+    bool has_teleport = false, has_emergency = false;
+};
 
+static ap_kit _ap_collect_kit()
+{
+    ap_kit k;
     for (int i = 0; i < ENDOFPACK; ++i)
     {
         const item_def &it = you.inv[i];
@@ -6066,70 +6077,73 @@ static string _ap_kit_json()
             continue;
         if (it.base_type == OBJ_POTIONS)
         {
-            if (!it.is_identified()) { unid_pot += it.quantity; continue; }
+            if (!it.is_identified()) { k.unid_pot += it.quantity; continue; }
             switch (it.sub_type)
             {
-            case POT_HEAL_WOUNDS:  heal_wounds += it.quantity; break;
-            case POT_CURING:       curing      += it.quantity; break;
-            case POT_HASTE:        p_haste     += it.quantity; break;
-            case POT_MIGHT:        p_might     += it.quantity; break;
-            case POT_BERSERK_RAGE: p_berserk   += it.quantity; break;
+            case POT_HEAL_WOUNDS:  k.heal_wounds += it.quantity; break;
+            case POT_CURING:       k.curing      += it.quantity; break;
+            case POT_HASTE:        k.haste       += it.quantity; break;
+            case POT_MIGHT:        k.might       += it.quantity; break;
+            case POT_BERSERK_RAGE: k.berserk     += it.quantity; break;
             default: break;
             }
         }
         else if (it.base_type == OBJ_SCROLLS)
         {
-            if (!it.is_identified()) { unid_scroll += it.quantity; continue; }
+            if (!it.is_identified()) { k.unid_scroll += it.quantity; continue; }
             switch (it.sub_type)
             {
-            case SCR_TELEPORTATION: s_tele  += it.quantity; break;
-            case SCR_BLINKING:      s_blink += it.quantity; break;
-            case SCR_FOG:           s_fog   += it.quantity; break;
-            case SCR_FEAR:          s_fear  += it.quantity; break;
+            case SCR_TELEPORTATION: k.tele  += it.quantity; break;
+            case SCR_BLINKING:      k.blink += it.quantity; break;
+            case SCR_FOG:           k.fog   += it.quantity; break;
+            case SCR_FEAR:          k.fear  += it.quantity; break;
             default: break;
             }
         }
         else if (it.base_type == OBJ_WANDS)
         {
-            wand_row wr;
+            ap_kit::wand_row wr;
             wr.name    = it.name(DESC_BASENAME);   // "wand of digging" (no charge suffix)
             wr.charges = it.charges;
             wr.escape  = it.is_identified() && _is_escape_wand(it.sub_type);
             if (wr.escape)
-                w_escape += max(0, (int) it.charges);
-            wands.push_back(wr);
+                k.wand_escape += max(0, (int) it.charges);
+            k.wands.push_back(wr);
         }
     }
+    k.escape_options = k.tele + k.blink + k.fog + k.fear + k.wand_escape;
+    k.heal_options   = k.heal_wounds + k.curing;
+    k.has_teleport   = k.tele > 0;
+    k.has_emergency  = k.escape_options > 0 || k.heal_options > 0;
+    return k;
+}
 
-    const int escape_options = s_tele + s_blink + s_fog + s_fear + w_escape;
-    const int heal_options   = heal_wounds + curing;
-    const bool has_teleport  = s_tele > 0;
-    const bool has_emergency = escape_options > 0 || heal_options > 0;
-
+static string _ap_kit_json(const ap_kit &k)
+{
     string j = "{";
     j += make_stringf("\"heal\":{\"heal_wounds\":%d,\"curing\":%d},",
-                      heal_wounds, curing);
+                      k.heal_wounds, k.curing);
     j += make_stringf("\"escape\":{\"teleport\":%d,\"blink\":%d,\"fog\":%d,"
                       "\"fear\":%d,\"wand\":%d},",
-                      s_tele, s_blink, s_fog, s_fear, w_escape);
+                      k.tele, k.blink, k.fog, k.fear, k.wand_escape);
     j += make_stringf("\"buff\":{\"haste\":%d,\"might\":%d,\"berserk\":%d},",
-                      p_haste, p_might, p_berserk);
+                      k.haste, k.might, k.berserk);
     j += "\"other_wands\":[";
-    for (size_t i = 0; i < wands.size(); ++i)
+    for (size_t i = 0; i < k.wands.size(); ++i)
     {
         if (i) j += ",";
-        j += "{\"name\":" + _json_str(wands[i].name) + ",";
+        j += "{\"name\":" + _json_str(k.wands[i].name) + ",";
         j += make_stringf("\"charges\":%d,\"escape\":%s}",
-                          wands[i].charges, wands[i].escape ? "true" : "false");
+                          k.wands[i].charges, k.wands[i].escape ? "true" : "false");
     }
     j += "],";
     j += make_stringf("\"unidentified\":{\"potions\":%d,\"scrolls\":%d},",
-                      unid_pot, unid_scroll);
+                      k.unid_pot, k.unid_scroll);
     j += make_stringf("\"summary\":{\"escape_options\":%d,\"heal_options\":%d,"
                       "\"has_teleport\":%s,\"has_emergency\":%s}",
-                      escape_options, heal_options,
-                      has_teleport ? "true" : "false",
-                      has_emergency ? "true" : "false");
+                      k.escape_options, k.heal_options,
+                      k.has_teleport ? "true" : "false",
+                      k.has_emergency ? "true" : "false");
     j += "}";
     return j;
 }
@@ -7428,7 +7442,11 @@ struct mon_proj
     bool   unique = false, ranged = false;
     double threat = 0.0;        // sort key (most dangerous first)
 };
-static string _ap_monsters_json()
+// FEATURE-4 / FEATURE-10: collect the per-hostile fight projection ONCE (the RNG-free
+// fight model over every non-harmless hostile in LOS), sorted most-dangerous-first.
+// Both _ap_monsters_json (serialization) and _ap_advice_json (the FEATURE-10 synthesis)
+// read this same vector, so the advisory's "top threat" is exactly monsters[0].
+static vector<mon_proj> _ap_collect_monsters()
 {
     vector<mon_proj> mons;
     for (monster_near_iterator mi(&you); mi; ++mi)
@@ -7489,7 +7507,11 @@ static string _ap_monsters_json()
     }
     sort(mons.begin(), mons.end(),
          [](const mon_proj &a, const mon_proj &b) { return a.threat > b.threat; });
+    return mons;
+}
 
+static string _ap_monsters_json(const vector<mon_proj> &mons)
+{
     auto jnum = [](double v){ return make_stringf("%.4g", v); };
     string j = "[";
     for (size_t i = 0; i < mons.size(); ++i)
@@ -7511,6 +7533,238 @@ static string _ap_monsters_json()
         j += "}";
     }
     j += "]";
+    return j;
+}
+
+// FEATURE-10 (the capstone): the per-handoff RECOMMENDED-ACTION advisory. Synthesizes
+// the OTHER live state.json signals -- the trigger(s) still blocking resume, HP/HP%,
+// status flags, the most-dangerous monster (monsters[0]) + its fight-model verdict, and
+// the escape-kit counts -- into a short, human-readable "what to do NOW", TAILORED so a
+// step only ever names a consumable the player actually holds (no hallucinated items).
+// Deterministic heuristic (NO RNG): it READS the same vector<mon_proj> the monsters[]
+// panel serialized and the same ap_kit the kit{} panel serialized, so it can never
+// disagree with them. Emits { headline, severity ("info"/"warn"/"danger"), steps[] }.
+// Empty handoff (nothing blocking) -> headline "" / severity "info" / no steps (the
+// dashboard hides the panel).
+static string _ap_advice_json(const string &reason,
+                              const vector<string> &blocking,
+                              const vector<mon_proj> &mons,
+                              const ap_kit &kit)
+{
+    // A trigger is "active" if it shows in resume.still_blocking OR in the handoff reason
+    // (the stuck trigger is wired separately into the watchdog, not into _ap_danger_all,
+    // so it reaches us only via `reason`).
+    auto active = [&](const char *needle) {
+        for (const string &b : blocking)
+            if (b.find(needle) != string::npos) return true;
+        return !reason.empty() && reason.find(needle) != string::npos;
+    };
+    const bool low_hp     = active("HP ") && active("<=");
+    const bool mesmerised = active("mesmerised");
+    const bool confused   = active("confused");
+    const bool paralysed  = active("paralysed");
+    const bool petrify    = active("petrifying") || active("petrified");
+    const bool poison     = active("poison");
+    const bool uniq       = active("unique");
+    const bool pack       = active("tough pack");
+    const bool nasty      = active("nasty foe");
+    const bool stuck      = active("stuck");
+
+    const mon_proj *top = mons.empty() ? nullptr : &mons[0];
+    const bool lose_top  = top && !strcmp(top->verdict, "lose");
+    const bool risky_top = top && !strcmp(top->verdict, "risky");
+
+    // The escape consumables actually HELD, as a human phrase ("teleport, blink") -- so a
+    // step never suggests an item the player lacks. Empty if no escape kit at all.
+    auto escape_desc = [&]() -> string {
+        vector<string> o;
+        if (kit.tele > 0)        o.push_back(make_stringf("teleport (%d)", kit.tele));
+        if (kit.blink > 0)       o.push_back(make_stringf("blink (%d)", kit.blink));
+        if (kit.fog > 0)         o.push_back(make_stringf("fog (%d)", kit.fog));
+        if (kit.fear > 0)        o.push_back(make_stringf("fear (%d)", kit.fear));
+        if (kit.wand_escape > 0) o.push_back(make_stringf("escape wand (%d)", kit.wand_escape));
+        return comma_separated_line(o.begin(), o.end(), ", ", ", ");
+    };
+    auto los_break_desc = [&]() -> string {       // only fog/fear break LOS
+        vector<string> o;
+        if (kit.fog > 0)  o.push_back(make_stringf("fog (%d)", kit.fog));
+        if (kit.fear > 0) o.push_back(make_stringf("fear (%d)", kit.fear));
+        return comma_separated_line(o.begin(), o.end(), ", ", ", ");
+    };
+
+    vector<string> steps;
+    string headline;
+    const char *severity = "info";
+
+    if (paralysed || petrify)
+    {
+        severity = "danger";
+        headline = paralysed ? "Paralysed -- you can't act"
+                             : "Petrified -- you can't act";
+        steps.push_back("You can't act -- nothing to do but wait for it to wear off.");
+        if (top)
+            steps.push_back(make_stringf("On recovery the main threat is %s (%s).",
+                                         top->name.c_str(), top->verdict));
+    }
+    else if (mesmerised)
+    {
+        severity = "danger";
+        headline = "Mesmerised -- you can't flee";
+        const string who = top ? top->name : string("the creature");
+        steps.push_back(make_stringf("Can't move away from %s -- kill it or wait for it "
+                                     "to submerge.", who.c_str()));
+        if (top && !lose_top)
+            steps.push_back(make_stringf("Fight is %s -- attack it directly.", top->verdict));
+    }
+    else if (low_hp)
+    {
+        severity = "danger";
+        headline = make_stringf("Low HP (%d/%d) -- stabilise now", you.hp, you.hp_max);
+        if (kit.heal_options > 0)
+        {
+            if (kit.heal_wounds > 0)
+                steps.push_back(make_stringf("Quaff heal wounds (have %d).", kit.heal_wounds));
+            else
+                steps.push_back(make_stringf("Quaff curing to recover HP (have %d).", kit.curing));
+        }
+        else if (kit.escape_options > 0)
+            steps.push_back(make_stringf("No heal left -- read %s to escape.",
+                                         escape_desc().c_str()));
+        else
+            steps.push_back("No heal or escape -- retreat to the nearest stairs.");
+        if (top)
+            steps.push_back(make_stringf("Main threat: %s (%s, ~%.0f dmg/round).",
+                                         top->name.c_str(), top->verdict, top->incoming_dpr));
+    }
+    else if (uniq)
+    {
+        const string who = top ? top->name : string("a hostile unique");
+        const string flg = (top && !top->flags.empty()) ? " [" + top->flags + "]" : "";
+        if (lose_top || risky_top || !top)
+        {
+            severity = lose_top ? "danger" : "warn";
+            headline = make_stringf("%s%s -- %s fight", who.c_str(), flg.c_str(),
+                                    lose_top ? "likely loss" : "risky");
+            if (kit.escape_options > 0)
+                steps.push_back(make_stringf("Hard fight -- read %s and leave.",
+                                             escape_desc().c_str()));
+            else
+                steps.push_back("No escape items -- retreat to the up-stair and disengage.");
+            if (kit.heal_options > 0)
+                steps.push_back(make_stringf("Top up with heal if cornered (have %d).",
+                                             kit.heal_options));
+            if (kit.might + kit.berserk > 0 && !lose_top)
+                steps.push_back(make_stringf("If you must fight, buff first (might/berserk: %d).",
+                                             kit.might + kit.berserk));
+        }
+        else // winnable (a unique caps at "risky" in monsters[], so rarely reached)
+        {
+            severity = "warn";
+            headline = make_stringf("%s%s -- winnable", who.c_str(), flg.c_str());
+            if (kit.might + kit.haste + kit.berserk > 0)
+                steps.push_back(make_stringf("Engage at a choke point; buff available "
+                                             "(might/haste/berserk: %d).",
+                                             kit.might + kit.haste + kit.berserk));
+            else
+                steps.push_back("Engage at a choke point so only it can reach you.");
+        }
+    }
+    else if (pack || nasty)
+    {
+        int    nfoes = (int) mons.size();
+        double inc = 0.0;
+        for (const mon_proj &m : mons) inc += m.incoming_dpr;
+        const bool lethal = inc > 0.01 && you.hp <= inc * 2.0;   // dies in <=2 rounds
+        severity = (lethal || lose_top) ? "danger" : "warn";
+        if (pack)
+            headline = make_stringf("Pack of %d (incoming ~%.0f/round) -- don't get surrounded",
+                                    nfoes, inc);
+        else
+            headline = make_stringf("%s -- dangerous foe",
+                                    top ? top->name.c_str() : "nasty foe");
+        if (lethal && kit.escape_options > 0)
+            steps.push_back(make_stringf("Incoming ~%.0f/round is near-lethal at %d HP -- "
+                                         "read %s and leave.", inc, you.hp,
+                                         escape_desc().c_str()));
+        steps.push_back("Funnel them into a corridor so only one can hit you at a time.");
+        steps.push_back("Retreat to the up-stair and peel them off one at a time.");
+        if (!los_break_desc().empty())
+            steps.push_back(make_stringf("Read %s to break line of sight.",
+                                         los_break_desc().c_str()));
+    }
+    else if (confused)
+    {
+        severity = "warn";
+        headline = "Confused -- moves may go the wrong way";
+        if (kit.curing > 0)
+            steps.push_back(make_stringf("Quaff curing to clear confusion (have %d).",
+                                         kit.curing));
+        steps.push_back("Don't move toward danger; wait it out (a move may stumble at a foe).");
+    }
+    else if (poison)
+    {
+        severity = "warn";
+        headline = "Heavy poison -- it may drop you low";
+        if (kit.curing > 0)
+            steps.push_back(make_stringf("Quaff curing to clear the poison (have %d).",
+                                         kit.curing));
+        else
+            steps.push_back("No curing -- wait it out away from foes if you'll survive it.");
+        if (kit.heal_wounds > 0)
+            steps.push_back(make_stringf("Heal wounds also stops poison damage (have %d).",
+                                         kit.heal_wounds));
+    }
+    else if (stuck)
+    {
+        severity = "warn";
+        headline = "Stuck -- the copilot made no progress";
+        steps.push_back("Move by hand to break the loop, then resume with Ctrl-A.");
+        steps.push_back("Check for a hidden door, a blocked route, or a kiting monster.");
+    }
+    else if (top && (lose_top || risky_top))
+    {
+        // A live dangerous foe without a named trigger (e.g. a manual Ctrl-D refresh).
+        severity = lose_top ? "danger" : "warn";
+        headline = make_stringf("%s -- %s fight", top->name.c_str(),
+                                lose_top ? "likely loss" : "risky");
+        if (kit.escape_options > 0)
+            steps.push_back(make_stringf("Consider reading %s to disengage.",
+                                         escape_desc().c_str()));
+        steps.push_back("Fight at a choke point or retreat to the stairs.");
+    }
+    else
+    {
+        // No handoff / safe: dashboard hides the panel.
+        return "{\"headline\":\"\",\"severity\":\"info\",\"steps\":[]}";
+    }
+
+    // Desperation fallback: truly out of heal AND escape, in a danger situation, but
+    // holding unidentified consumables -- one might be the escape we lack. Only suggested
+    // when there is genuinely nothing else, and only naming what is actually held.
+    if (!strcmp(severity, "danger") && !kit.has_emergency
+        && (kit.unid_pot + kit.unid_scroll) > 0)
+    {
+        string d = "Desperation: no known heal/escape, but you have ";
+        vector<string> u;
+        if (kit.unid_scroll > 0) u.push_back(make_stringf("%d unid scroll%s",
+                                     kit.unid_scroll, kit.unid_scroll > 1 ? "s" : ""));
+        if (kit.unid_pot > 0)    u.push_back(make_stringf("%d unid potion%s",
+                                     kit.unid_pot, kit.unid_pot > 1 ? "s" : ""));
+        d += comma_separated_line(u.begin(), u.end(), " and ", " and ");
+        d += " -- one may be an escape.";
+        steps.push_back(d);
+    }
+
+    string j = "{";
+    j += "\"headline\":" + _json_str(headline) + ",";
+    j += "\"severity\":" + _json_str(severity) + ",";
+    j += "\"steps\":[";
+    for (size_t i = 0; i < steps.size(); ++i)
+    {
+        if (i) j += ",";
+        j += _json_str(steps[i]);
+    }
+    j += "]}";
     return j;
 }
 
@@ -7571,6 +7825,14 @@ static void _ap_write_handoff_state(const string &reason)
                             mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev);
     auto jnum = [](double v){ return make_stringf("%.4g", v); };
 
+    // Collect the live signals ONCE so every key (and the FEATURE-10 advisory) reads the
+    // SAME data -- the fight projection over LOS hostiles, the escape-kit counts, and the
+    // set of triggers still blocking resume. No second scan / no drift between panels.
+    const vector<mon_proj> mons     = _ap_collect_monsters();
+    const ap_kit           kit      = _ap_collect_kit();
+    vector<string>         blocking;
+    _ap_danger_all(blocking);
+
     string j = "{";
 
     // -- meta --
@@ -7611,8 +7873,6 @@ static void _ap_write_handoff_state(const string &reason)
     // moment safe is false and still_blocking contains the trigger that fired; after the
     // player clears the threat and presses Ctrl-D, a clean re-eval yields safe==true. --
     {
-        vector<string> blocking;
-        _ap_danger_all(blocking);
         j += "\"resume\":{";
         j += make_stringf("\"safe\":%s,", blocking.empty() ? "true" : "false");
         j += "\"still_blocking\":[";
@@ -7625,6 +7885,12 @@ static void _ap_write_handoff_state(const string &reason)
         j += make_stringf("\"evaluated_at_turn\":%d", you.num_turns);
         j += "},";
     }
+
+    // -- advice (FEATURE-10): the recommended-action synthesis. Built from the trigger(s)
+    // in `blocking` (+ the handoff `reason` for the stuck trigger), the top monster
+    // (mons[0]) + its verdict, and the escape-kit counts -- the SAME data the resume /
+    // monsters[] / kit{} keys serialize, so it can never contradict them. --
+    j += "\"advice\":" + _ap_advice_json(reason, blocking, mons, kit) + ",";
 
     // -- projection (structured benefit-projection tables, same numbers as the text dump) --
     j += "\"projection\":[";
@@ -7658,7 +7924,7 @@ static void _ap_write_handoff_state(const string &reason)
     j += "],";
 
     // -- monsters (FEATURE-4): per-hostile fight projection, most-dangerous-first --
-    j += "\"monsters\":" + _ap_monsters_json() + ",";
+    j += "\"monsters\":" + _ap_monsters_json(mons) + ",";
     // -- spawns (FEATURE-5): branch spawn table from the engine population tables --
     bool spawns_trunc = false; int spawns_total = 0;
     j += "\"spawns\":" + _ap_spawns_json(&spawns_trunc, &spawns_total) + ",";
@@ -7691,7 +7957,7 @@ static void _ap_write_handoff_state(const string &reason)
     // -- kit (FEATURE-9): escape-kit / consumables summary -- the survival resources the
     // player has to respond with, with a readiness summary (escape_options / heal_options
     // / has_emergency). Drives the dashboard "Escape kit" panel. --
-    j += "\"kit\":" + _ap_kit_json() + ",";
+    j += "\"kit\":" + _ap_kit_json(kit) + ",";
 
     // -- raw: the debug panel (config knobs in effect + nav-memory + current decision) --
     j += "\"raw\":{";
