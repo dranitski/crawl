@@ -206,6 +206,12 @@ function renderKit(kit) {
 }
 
 // ---------- PANEL 3: gear / skill projection ----------
+// FEATURE-8: ONE unified table for ALL domains (skills + every gear slot). Subsection
+// header rows separate the domains, but the single <table> + fixed colgroup keep every
+// column position/width identical so the whole section reads as one aligned table.
+// Same highlight idiom in every subsection: winner row gets ➜ + would-train/wear/wield
+// badge + accent tint; the worn/trained row gets a ● prefix + subtle tint (no "[worn]"
+// text). Strictly-dominated duplicate rows are filtered out (filterDominated).
 function renderProjection(proj) {
   const root = $('proj-tables');
   root.innerHTML = '';
@@ -213,39 +219,41 @@ function renderProjection(proj) {
     root.innerHTML = '<div class="muted">no projection data</div>';
     return;
   }
+
+  const tbl = document.createElement('table');
+  tbl.className = 'proj gearproj';
+  tbl.innerHTML =
+    '<colgroup><col class="c-name"><col class="c-loc"><col class="c-num">' +
+    '<col class="c-num"><col class="c-num"><col class="c-mark"></colgroup>' +
+    '<thead><tr><th>name</th><th>loc</th><th class="num">dieR</th>' +
+    '<th class="num">killR</th><th class="num">score</th><th>mark</th></tr></thead>';
+  const tb = document.createElement('tbody');
+
   proj.forEach((dom) => {
-    const wrap = document.createElement('div');
-    wrap.className = 'dom';
+    // subsection header row (spans the data columns; domain name + metric).
+    const head = document.createElement('tr');
+    head.className = 'dom-head';
+    const metric = dom.metric ? '<span class="dom-yard">' + esc(dom.metric) + '</span>' : '';
+    head.innerHTML =
+      '<td colspan="6"><span class="dom-name">' + esc(dom.domain) + '</span>' + metric + '</td>';
+    tb.appendChild(head);
 
-    const cap = document.createElement('div');
-    cap.className = 'dom-cap';
-    cap.innerHTML = '<span class="dom-name">' + esc(dom.domain) + '</span>' +
-      '<span class="dom-yard">metric: ' + esc(dom.metric || '—') + '</span>';
-    wrap.appendChild(cap);
-
-    if (!dom.rows || !dom.rows.length) {
-      const e = document.createElement('div');
-      e.className = 'muted dom-empty';
-      e.textContent = 'no candidates';
-      wrap.appendChild(e);
-      root.appendChild(wrap);
+    const rows = filterDominated(dom.rows || []);
+    if (!rows.length) {
+      const e = document.createElement('tr');
+      e.innerHTML = '<td colspan="6" class="muted dom-empty">no candidates</td>';
+      tb.appendChild(e);
       return;
     }
-
-    const tbl = document.createElement('table');
-    tbl.className = 'proj';
-    tbl.innerHTML =
-      '<thead><tr><th>name</th><th>loc</th><th class="num">dieR</th>' +
-      '<th class="num">killR</th><th class="num">score</th><th>mark</th></tr></thead>';
-    const tb = document.createElement('tbody');
-    dom.rows.forEach((r) => {
+    rows.forEach((r) => {
       const tr = document.createElement('tr');
       const acted = r.mark && r.mark.indexOf('would_') === 0;
-      if (acted) tr.className = 'acted';
-      else if (r.worn) tr.className = 'worn';
+      let prefix = '';
+      if (acted) { tr.className = 'acted'; prefix = '<span class="row-arrow">➜</span>'; }
+      else if (r.worn || r.mark === 'worn') { tr.className = 'worn'; prefix = '<span class="row-pin">●</span>'; }
       if (!r.ided) tr.classList.add('unid');
       tr.innerHTML =
-        '<td>' + (acted ? '➜ ' : '') + esc(r.name) + (r.ided ? '' : ' <span class="tag">unid</span>') + '</td>' +
+        '<td>' + prefix + esc(r.name) + (r.ided ? '' : ' <span class="tag">unid</span>') + '</td>' +
         '<td class="loc">' + esc(r.loc || '') + '</td>' +
         '<td class="num">' + num(r.dieR) + '</td>' +
         '<td class="num">' + num(r.killR) + '</td>' +
@@ -253,18 +261,46 @@ function renderProjection(proj) {
         '<td>' + markLabel(r.mark, r.worn) + '</td>';
       tb.appendChild(tr);
     });
-    tbl.appendChild(tb);
-    wrap.appendChild(tbl);
-    root.appendChild(wrap);
+  });
+
+  tbl.appendChild(tb);
+  root.appendChild(tbl);
+}
+
+// FEATURE-8 dominated-row filter. Drop a candidate strictly inferior to a KNOWN/worn
+// item of the SAME base type + brand: same base (the name with the leading enchant
+// stripped, so the " of <ego>" suffix stays part of the base — a different/extra ego is
+// a different base and is NOT dominated), strictly lower enchant. Never drops the worn
+// row, the acted winner, or unidentified rows (their true stats are unknown). Done in
+// the dashboard layer so the C++ state.json stays complete.
+function parseEnch(name) {
+  const m = /^([+-]\d+)\s+(.+)$/.exec(String(name || ''));
+  if (!m) return null;                 // no enchant prefix (skills, rings, unid blobs)
+  return { ench: parseInt(m[1], 10), base: m[2].trim() };
+}
+function filterDominated(rows) {
+  // dominators = identified rows that carry an enchant + base (worn rows included).
+  const doms = rows.map((r) => parseEnch(r.name));
+  return rows.filter((r, i) => {
+    if (r.worn || r.mark === 'worn') return true;            // keep the worn row
+    if (r.mark && r.mark.indexOf('would_') === 0) return true; // keep the winner
+    if (r.ided === false) return true;                        // unid: stats unknown
+    const c = doms[i];
+    if (!c) return true;
+    return !rows.some((o, j) => {
+      if (j === i) return false;
+      if (o.ided === false) return false;                     // unknowns can't dominate
+      const d = doms[j];
+      return d && d.base === c.base && d.ench > c.ench;       // same base, higher enchant
+    });
   });
 }
 
-function markLabel(mark, worn) {
+function markLabel(mark) {
   if (mark === 'would_train') return '<span class="mk train">would train</span>';
   if (mark === 'would_wear') return '<span class="mk wear">would wear</span>';
   if (mark === 'would_wield') return '<span class="mk wield">would wield</span>';
-  if (mark === 'worn' || worn) return '<span class="mk wornm">worn</span>';
-  return '';
+  return '';   // FEATURE-8: worn/trained conveyed by the ● prefix + row tint, no label
 }
 
 // ---------- PANEL 4: per-monster fight projection (FEATURE-4) ----------
