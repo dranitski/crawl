@@ -1843,11 +1843,10 @@ struct dom_json
 };
 static dom_json     s_dom_json[AP_NDOM];
 
-// FEATURE-2: the latest.txt body of the most recent dump, mirrored verbatim into
-// state.json's "latest_txt" key (so dashboard panel 1 shows the decision dump). And
-// the handoff reason carried from _ap_handoff into the next state.json write (empty
-// for a plain Ctrl-D/Ctrl-V refresh, which is not a handoff).
-static string       s_last_dump_body;
+// FEATURE-7: the handoff reason carried from _ap_handoff into the next state.json
+// write (empty for a plain Ctrl-D/Ctrl-V refresh, which is not a handoff). The
+// dashboard no longer reads latest.txt verbatim -- the decision is emitted as a
+// structured "decision" key instead -- so the latest.txt body is no longer cached here.
 static string       s_pending_handoff_reason;
 // QA-7: the structured trigger code (AP_HANDOFF_*) of the pending handoff, carried
 // alongside s_pending_handoff_reason so handoff.trigger / advice / resume read the
@@ -7763,12 +7762,12 @@ void autopilot_dump_state()
         fclose(f);
         rename(tmp.c_str(), latest.c_str());
     }
-    // FEATURE-2: cache the body for state.json's verbatim latest_txt panel, then emit the
-    // structured state.json alongside latest.txt. This is the SINGLE place state.json is
-    // written, so it covers both Ctrl-D (main.cc calls recompute+dump_state) and a handoff
-    // (_ap_handoff sets s_pending_handoff_reason then calls dump_state). NOT per-turn:
-    // dump_state runs only on handoff / Ctrl-D / Ctrl-V / AP_DUMP_EVERY.
-    s_last_dump_body = body;
+    // FEATURE-7: latest.txt (the file above) stays for terminal/Ctrl-V debugging, but it no
+    // longer feeds the dashboard -- emit the structured state.json alongside it. This is the
+    // SINGLE place state.json is written, so it covers both Ctrl-D (main.cc calls
+    // recompute+dump_state) and a handoff (_ap_handoff sets s_pending_handoff_reason then
+    // calls dump_state). NOT per-turn: dump_state runs only on handoff / Ctrl-D / Ctrl-V /
+    // AP_DUMP_EVERY.
     _ap_write_handoff_state(s_pending_handoff_reason, s_pending_handoff_trigger);
     s_pending_handoff_reason.clear();   // consumed; a later plain refresh is not a handoff
     s_pending_handoff_trigger.clear();
@@ -7835,10 +7834,9 @@ struct mon_proj
     bool   unique = false, ranged = false;
     double threat = 0.0;        // sort key (most dangerous first)
 };
-// FEATURE-4 / FEATURE-10: collect the per-hostile fight projection ONCE (the RNG-free
-// fight model over every non-harmless hostile in LOS), sorted most-dangerous-first.
-// Both _ap_monsters_json (serialization) and _ap_advice_json (the FEATURE-10 synthesis)
-// read this same vector, so the advisory's "top threat" is exactly monsters[0].
+// FEATURE-4: collect the per-hostile fight projection ONCE (the RNG-free fight model
+// over every non-harmless hostile in LOS), sorted most-dangerous-first. _ap_monsters_json
+// serializes this same vector for the monsters[] panel.
 static vector<mon_proj> _ap_collect_monsters()
 {
     vector<mon_proj> mons;
@@ -7926,282 +7924,6 @@ static string _ap_monsters_json(const vector<mon_proj> &mons)
         j += "}";
     }
     j += "]";
-    return j;
-}
-
-// FEATURE-10 (the capstone): the per-handoff RECOMMENDED-ACTION advisory. Synthesizes
-// the OTHER live state.json signals -- the trigger(s) still blocking resume, HP/HP%,
-// status flags, the most-dangerous monster (monsters[0]) + its fight-model verdict, and
-// the escape-kit counts -- into a short, human-readable "what to do NOW", TAILORED so a
-// step only ever names a consumable the player actually holds (no hallucinated items).
-// Deterministic heuristic (NO RNG): it READS the same vector<mon_proj> the monsters[]
-// panel serialized and the same ap_kit the kit{} panel serialized, so it can never
-// disagree with them. Emits { headline, severity ("info"/"warn"/"danger"), steps[] }.
-// Empty handoff (nothing blocking) -> headline "" / severity "info" / no steps (the
-// dashboard hides the panel).
-static string _ap_advice_json(const string &trigger,
-                              const string &reason,
-                              const vector<ap_danger> &blocking,
-                              const vector<mon_proj> &mons,
-                              const ap_kit &kit)
-{
-    // QA-7: a trigger is "active" if its STRUCTURED code (no prose substring matching)
-    // shows in resume.still_blocking OR is the carried handoff trigger code (the stuck
-    // trigger is wired separately into the watchdog, so it reaches us only via `trigger`).
-    auto active = [&](const char *code) {
-        for (const ap_danger &b : blocking)
-            if (b.code == code) return true;
-        return trigger == code;
-    };
-    const bool low_hp     = active("AP_HANDOFF_HP_PCT");
-    const bool uniq       = active("AP_HANDOFF_UNIQUE");
-    const bool pack       = active("AP_HANDOFF_THREAT");
-    const bool nasty      = active("AP_HANDOFF_NASTY");
-    const bool stuck      = active("AP_HANDOFF_STUCK");
-    const bool consumable = active("AP_HANDOFF_CONSUMABLE");   // FEATURE-3
-    const bool fell       = active("AP_HANDOFF_FELL");         // FEATURE-3
-    const bool invis      = active("AP_HANDOFF_INVIS");        // FEATURE-3
-    // Status SUBTYPE (confused/mesmerised/poison/paralysed/petrify) is finer than the
-    // single AP_HANDOFF_STATUS code, so read live player state directly -- robust and
-    // exact, no prose parsing. Gated on the STATUS trigger being what blocks us.
-    const bool status     = active("AP_HANDOFF_STATUS");
-    const bool mesmerised = status && you.beheld();
-    const bool confused   = status && you.confused();
-    const bool paralysed  = status && you.paralysed();
-    const bool petrify    = status && (you.petrifying() || you.petrified());
-    const bool poison     = status && get_player_poisoning() > 0;
-
-    const mon_proj *top = mons.empty() ? nullptr : &mons[0];
-    const bool lose_top  = top && !strcmp(top->verdict, "lose");
-    const bool risky_top = top && !strcmp(top->verdict, "risky");
-
-    // The escape consumables actually HELD, as a human phrase ("teleport, blink") -- so a
-    // step never suggests an item the player lacks. Empty if no escape kit at all.
-    auto escape_desc = [&]() -> string {
-        vector<string> o;
-        if (kit.tele > 0)        o.push_back(make_stringf("teleport (%d)", kit.tele));
-        if (kit.blink > 0)       o.push_back(make_stringf("blink (%d)", kit.blink));
-        if (kit.fog > 0)         o.push_back(make_stringf("fog (%d)", kit.fog));
-        if (kit.fear > 0)        o.push_back(make_stringf("fear (%d)", kit.fear));
-        if (kit.wand_escape > 0) o.push_back(make_stringf("escape wand (%d)", kit.wand_escape));
-        return comma_separated_line(o.begin(), o.end(), ", ", ", ");
-    };
-    auto los_break_desc = [&]() -> string {       // only fog/fear break LOS
-        vector<string> o;
-        if (kit.fog > 0)  o.push_back(make_stringf("fog (%d)", kit.fog));
-        if (kit.fear > 0) o.push_back(make_stringf("fear (%d)", kit.fear));
-        return comma_separated_line(o.begin(), o.end(), ", ", ", ");
-    };
-
-    vector<string> steps;
-    string headline;
-    const char *severity = "info";
-
-    if (paralysed || petrify)
-    {
-        severity = "danger";
-        headline = paralysed ? "Paralysed -- you can't act"
-                             : "Petrified -- you can't act";
-        steps.push_back("You can't act -- nothing to do but wait for it to wear off.");
-        if (top)
-            steps.push_back(make_stringf("On recovery the main threat is %s (%s).",
-                                         top->name.c_str(), top->verdict));
-    }
-    else if (mesmerised)
-    {
-        severity = "danger";
-        headline = "Mesmerised -- you can't flee";
-        const string who = top ? top->name : string("the creature");
-        steps.push_back(make_stringf("Can't move away from %s -- kill it or wait for it "
-                                     "to submerge.", who.c_str()));
-        if (top && !lose_top)
-            steps.push_back(make_stringf("Fight is %s -- attack it directly.", top->verdict));
-    }
-    else if (low_hp)
-    {
-        severity = "danger";
-        headline = make_stringf("Low HP (%d/%d) -- stabilise now", you.hp, you.hp_max);
-        if (kit.heal_options > 0)
-        {
-            if (kit.heal_wounds > 0)
-                steps.push_back(make_stringf("Quaff heal wounds (have %d).", kit.heal_wounds));
-            else
-                steps.push_back(make_stringf("Quaff curing to recover HP (have %d).", kit.curing));
-        }
-        else if (kit.escape_options > 0)
-            steps.push_back(make_stringf("No heal left -- read %s to escape.",
-                                         escape_desc().c_str()));
-        else
-            steps.push_back("No heal or escape -- retreat to the nearest stairs.");
-        if (top)
-            steps.push_back(make_stringf("Main threat: %s (%s, ~%.0f dmg/round).",
-                                         top->name.c_str(), top->verdict, top->incoming_dpr));
-    }
-    else if (uniq)
-    {
-        const string who = top ? top->name : string("a hostile unique");
-        const string flg = (top && !top->flags.empty()) ? " [" + top->flags + "]" : "";
-        if (lose_top || risky_top || !top)
-        {
-            severity = lose_top ? "danger" : "warn";
-            headline = make_stringf("%s%s -- %s fight", who.c_str(), flg.c_str(),
-                                    lose_top ? "likely loss" : "risky");
-            if (kit.escape_options > 0)
-                steps.push_back(make_stringf("Hard fight -- read %s and leave.",
-                                             escape_desc().c_str()));
-            else
-                steps.push_back("No escape items -- retreat to the up-stair and disengage.");
-            if (kit.heal_options > 0)
-                steps.push_back(make_stringf("Top up with heal if cornered (have %d).",
-                                             kit.heal_options));
-            if (kit.might + kit.berserk > 0 && !lose_top)
-                steps.push_back(make_stringf("If you must fight, buff first (might/berserk: %d).",
-                                             kit.might + kit.berserk));
-        }
-        else // winnable (a unique caps at "risky" in monsters[], so rarely reached)
-        {
-            severity = "warn";
-            headline = make_stringf("%s%s -- winnable", who.c_str(), flg.c_str());
-            if (kit.might + kit.haste + kit.berserk > 0)
-                steps.push_back(make_stringf("Engage at a choke point; buff available "
-                                             "(might/haste/berserk: %d).",
-                                             kit.might + kit.haste + kit.berserk));
-            else
-                steps.push_back("Engage at a choke point so only it can reach you.");
-        }
-    }
-    else if (pack || nasty)
-    {
-        int    nfoes = (int) mons.size();
-        double inc = 0.0;
-        for (const mon_proj &m : mons) inc += m.incoming_dpr;
-        const bool lethal = inc > 0.01 && you.hp <= inc * 2.0;   // dies in <=2 rounds
-        severity = (lethal || lose_top) ? "danger" : "warn";
-        if (pack)
-            headline = make_stringf("Pack of %d (incoming ~%.0f/round) -- don't get surrounded",
-                                    nfoes, inc);
-        else
-            headline = make_stringf("%s -- dangerous foe",
-                                    top ? top->name.c_str() : "nasty foe");
-        if (lethal && kit.escape_options > 0)
-            steps.push_back(make_stringf("Incoming ~%.0f/round is near-lethal at %d HP -- "
-                                         "read %s and leave.", inc, you.hp,
-                                         escape_desc().c_str()));
-        steps.push_back("Funnel them into a corridor so only one can hit you at a time.");
-        steps.push_back("Retreat to the up-stair and peel them off one at a time.");
-        if (!los_break_desc().empty())
-            steps.push_back(make_stringf("Read %s to break line of sight.",
-                                         los_break_desc().c_str()));
-    }
-    else if (confused)
-    {
-        severity = "warn";
-        headline = "Confused -- moves may go the wrong way";
-        if (kit.curing > 0)
-            steps.push_back(make_stringf("Quaff curing to clear confusion (have %d).",
-                                         kit.curing));
-        steps.push_back("Don't move toward danger; wait it out (a move may stumble at a foe).");
-    }
-    else if (poison)
-    {
-        severity = "warn";
-        headline = "Heavy poison -- it may drop you low";
-        if (kit.curing > 0)
-            steps.push_back(make_stringf("Quaff curing to clear the poison (have %d).",
-                                         kit.curing));
-        else
-            steps.push_back("No curing -- wait it out away from foes if you'll survive it.");
-        if (kit.heal_wounds > 0)
-            steps.push_back(make_stringf("Heal wounds also stops poison damage (have %d).",
-                                         kit.heal_wounds));
-    }
-    else if (stuck)
-    {
-        severity = "warn";
-        headline = "Stuck -- the copilot made no progress";
-        steps.push_back("Move by hand to break the loop, then resume with Ctrl-A.");
-        steps.push_back("Check for a hidden door, a blocked route, or a kiting monster.");
-    }
-    else if (invis)
-    {
-        // FEATURE-3: a hostile we cannot see was sensed nearby; fighting blind is yours.
-        severity = "danger";
-        headline = "Invisible enemy nearby -- you can't see it";
-        steps.push_back("Something is adjacent/near but unseen -- attack its last square or "
-                        "step away.");
-        steps.push_back("See-invisible (potion/gear) or a fog/teleport escape helps if held.");
-    }
-    else if (fell)
-    {
-        // FEATURE-3: an uninitiated level change (shaft / trap-door / portal-trap).
-        severity = "warn";
-        headline = make_stringf("Fell to %s -- unplanned descent",
-                                level_id::current().describe().c_str());
-        steps.push_back("Check your surroundings before moving -- you landed somewhere "
-                        "unscouted.");
-        steps.push_back("When the spot looks safe, resume with Ctrl-A.");
-        if (top)
-            steps.push_back(make_stringf("Nearest threat here: %s (%s).",
-                                         top->name.c_str(), top->verdict));
-    }
-    else if (consumable)
-    {
-        // FEATURE-3: the copilot wanted to self-use a consumable/escape/buff -- your call.
-        severity = (lose_top || (you.hp_max > 0 && you.hp * 100 < you.hp_max * 40))
-                       ? "danger" : "warn";
-        headline = "Emergency item decision -- the copilot won't auto-use consumables";
-        // The carried reason names exactly what it would have done ("would quaff ...").
-        if (!reason.empty())
-            steps.push_back(reason);
-        steps.push_back("Use it by hand if you judge it worth it, then resume with Ctrl-A.");
-        if (top)
-            steps.push_back(make_stringf("Main threat: %s (%s, ~%.0f dmg/round).",
-                                         top->name.c_str(), top->verdict, top->incoming_dpr));
-    }
-    else if (top && (lose_top || risky_top))
-    {
-        // A live dangerous foe without a named trigger (e.g. a manual Ctrl-D refresh).
-        severity = lose_top ? "danger" : "warn";
-        headline = make_stringf("%s -- %s fight", top->name.c_str(),
-                                lose_top ? "likely loss" : "risky");
-        if (kit.escape_options > 0)
-            steps.push_back(make_stringf("Consider reading %s to disengage.",
-                                         escape_desc().c_str()));
-        steps.push_back("Fight at a choke point or retreat to the stairs.");
-    }
-    else
-    {
-        // No handoff / safe: dashboard hides the panel.
-        return "{\"headline\":\"\",\"severity\":\"info\",\"steps\":[]}";
-    }
-
-    // Desperation fallback: truly out of heal AND escape, in a danger situation, but
-    // holding unidentified consumables -- one might be the escape we lack. Only suggested
-    // when there is genuinely nothing else, and only naming what is actually held.
-    if (!strcmp(severity, "danger") && !kit.has_emergency
-        && (kit.unid_pot + kit.unid_scroll) > 0)
-    {
-        string d = "Desperation: no known heal/escape, but you have ";
-        vector<string> u;
-        if (kit.unid_scroll > 0) u.push_back(make_stringf("%d unid scroll%s",
-                                     kit.unid_scroll, kit.unid_scroll > 1 ? "s" : ""));
-        if (kit.unid_pot > 0)    u.push_back(make_stringf("%d unid potion%s",
-                                     kit.unid_pot, kit.unid_pot > 1 ? "s" : ""));
-        d += comma_separated_line(u.begin(), u.end(), " and ", " and ");
-        d += " -- one may be an escape.";
-        steps.push_back(d);
-    }
-
-    string j = "{";
-    j += "\"headline\":" + _json_str(headline) + ",";
-    j += "\"severity\":" + _json_str(severity) + ",";
-    j += "\"steps\":[";
-    for (size_t i = 0; i < steps.size(); ++i)
-    {
-        if (i) j += ",";
-        j += _json_str(steps[i]);
-    }
-    j += "]}";
     return j;
 }
 
@@ -8351,12 +8073,29 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
         j += "},";
     }
 
-    // -- advice (FEATURE-10): the recommended-action synthesis. Built from the structured
-    // trigger code(s) in `blocking` (+ the carried handoff `trig` for the stuck trigger,
-    // which is injected into `blocking` above), the top monster (mons[0]) + its verdict,
-    // and the escape-kit counts -- the SAME data the resume / monsters[] / kit{} keys
-    // serialize, so it can never contradict them. QA-7: reads structured codes, not prose.
-    j += "\"advice\":" + _ap_advice_json(trig, reason, blocking, mons, kit) + ",";
+    // -- decision (FEATURE-7): the copilot's current/last decision as structured fields --
+    // policy that fired, its human-readable reason (g_ap_why), the resolved command, and
+    // the turn it was reached. This REPLACES the old verbatim latest_txt dump the dashboard
+    // used to parse: panel 1 now reads these typed fields instead of scraping the text. --
+    {
+        const command_type dcmd = g_ap_last.valid ? g_ap_last.command : CMD_NO_CMD;
+        // Truthful label for the synthetic dispatch values (mirrors the latest.txt dump).
+        string dcmdname;
+        if (dcmd == CMD_NEXT_CMD)      dcmdname = "CMD_NEXT_CMD (policy acted directly)";
+        else if (dcmd == CMD_NO_CMD)   dcmdname = "CMD_NO_CMD";
+        else
+        {
+            const string n = command_to_name(dcmd);
+            dcmdname = (n.empty() || n == "CMD_NO_CMD") ? make_stringf("cmd#%d", (int) dcmd) : n;
+        }
+        j += "\"decision\":{";
+        j += make_stringf("\"valid\":%s,", g_ap_last.valid ? "true" : "false");
+        j += "\"policy\":" + _json_str(g_ap_last.valid ? g_ap_last.pol : "") + ",";
+        j += "\"why\":" + _json_str(g_ap_last.why) + ",";
+        j += "\"command\":" + _json_str(dcmdname) + ",";
+        j += make_stringf("\"turn\":%d", g_ap_last.valid ? g_ap_last.turn : you.num_turns);
+        j += "},";
+    }
 
     // -- projection (structured benefit-projection tables, same numbers as the text dump) --
     j += "\"projection\":[";
@@ -8479,17 +8218,8 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     j += "\"subbranch\":" + _json_str(_ser_lp(s_subbranch)) + ",";
     j += "\"lair_pos\":" + _json_str(_ser_lp(s_lair_pos)) + ",";
     j += make_stringf("\"temple_done\":%s", s_temple_done ? "true" : "false");
-    j += "},";
-    j += "\"decision\":{";
-    j += make_stringf("\"valid\":%s,", g_ap_last.valid ? "true" : "false");
-    j += "\"pol\":" + _json_str(g_ap_last.valid ? g_ap_last.pol : "") + ",";
-    j += "\"why\":" + _json_str(g_ap_last.why) + ",";
-    j += make_stringf("\"cmd\":%d", (int) (g_ap_last.valid ? g_ap_last.command : CMD_NO_CMD));
-    j += "}";
-    j += "},";
-
-    // -- latest_txt: the full current latest.txt decision dump, verbatim (panel 1) --
-    j += "\"latest_txt\":" + _json_str(s_last_dump_body);
+    j += "}";                 // close nav (FEATURE-7: raw.decision moved to top-level "decision")
+    j += "}";                 // close raw (the last top-level key)
 
     j += "}\n";
 

@@ -8,6 +8,7 @@ const $ = (id) => document.getElementById(id);
 let pollTimer = null;
 let lastSig = null;        // change-detect signature (turn + reason + active)
 let pollMs = 1000;
+let lastData = null;       // FEATURE-7: most recent full state.json (for the copy button)
 
 function setConn(state, text) {
   const el = $('conn');
@@ -23,19 +24,19 @@ async function tick() {
       setConn('waiting', 'waiting for state.json (no handoff yet)');
       return;
     }
+    lastData = data;       // FEATURE-7: keep the full doc for the copy-JSON button
     // Re-render only on change.
     const m = data.meta || {};
     const h = data.handoff || {};
     const k = data.kit && data.kit.summary || {};
-    const adv = data.advice || {};
+    const dec = data.decision || {};
     const res = data.resume || {};
     // QA-5: fold the live-data panels (monsters/projection/spawns/resume) into the
     // change-detect signature so a same-turn Ctrl-D refresh that moves only those
     // (turn/reason unchanged) still repaints instead of showing stale panels.
     const sig = [m.turn, m.seed, h.active, h.reason,
-                 (data.history || []).length, (data.latest_txt || '').length,
+                 (data.history || []).length, dec.why, dec.policy,
                  k.escape_options, k.heal_options,
-                 adv.headline, (adv.steps || []).length,
                  (data.monsters || []).length, (data.projection || []).length,
                  (data.spawns || []).length, res.safe,
                  (res.still_blocking || []).length].join('|');
@@ -51,7 +52,6 @@ async function tick() {
 }
 
 function render(d) {
-  renderAdvice(d.advice || null, d.handoff || {});
   renderHandoff(d);
   renderKit(d.kit || null);
   renderProjection(d.projection || []);
@@ -59,31 +59,6 @@ function render(d) {
   renderSpawns(d.spawns || [], d.spawns_meta || null);
   renderHistory(d.history || []);
   renderRaw(d.raw || {});
-}
-
-// ---------- RECOMMENDED ACTION (FEATURE-10) ----------
-// The synthesis layer: a big severity-colored headline + numbered steps, pinned at the
-// top. Reads the "advice" key (built in the same dump pass as monsters[]/kit). Hidden
-// when there is no active handoff or no headline (advice.steps empty / copilot running).
-function renderAdvice(adv, h) {
-  const sec = $('advice');
-  if (!sec) return;
-  const running = h && h.active;
-  if (running || !adv || !adv.headline || !(adv.steps && adv.steps.length)) {
-    sec.hidden = true;
-    return;
-  }
-  sec.hidden = false;
-  const sev = (adv.severity === 'danger' || adv.severity === 'warn') ? adv.severity : 'info';
-  sec.className = 'advice ' + sev;
-  $('advice-headline').textContent = adv.headline;
-  const ol = $('advice-steps');
-  ol.innerHTML = '';
-  adv.steps.forEach((s) => {
-    const li = document.createElement('li');
-    li.textContent = String(s);
-    ol.appendChild(li);
-  });
 }
 
 // ---------- PANEL 1: handoff + state ----------
@@ -161,7 +136,21 @@ function renderHandoff(d) {
     tdiv.innerHTML = '<span class="muted">no threat data</span>';
   }
 
-  $('latest-txt').textContent = d.latest_txt || '(no decision dump)';
+  // FEATURE-7: the copilot's current/last decision, from the structured "decision" key
+  // (replaces the old verbatim latest.txt scrape). policy / why / command / turn.
+  const dec = d.decision || {};
+  const dbox = $('decision');
+  if (dbox) {
+    if (dec.valid) {
+      dbox.innerHTML =
+        field('policy', dec.policy) +
+        field('command', dec.command) +
+        field('turn', dec.turn) +
+        '<div class="dec-why">' + (dec.why ? esc(dec.why) : '<span class="muted">(no reason recorded)</span>') + '</div>';
+    } else {
+      dbox.innerHTML = '<span class="muted">no decision recorded yet</span>';
+    }
+  }
 }
 
 // ---------- PANEL 2: escape kit / consumables (FEATURE-9) ----------
@@ -461,11 +450,11 @@ function renderList(id, arr, feature) {
 function renderRaw(raw) {
   const root = $('raw');
   root.innerHTML = '';
-  const sections = ['config', 'nav', 'decision'];
+  const sections = ['config', 'nav'];   // FEATURE-7: decision moved to top-level "decision" key
   sections.forEach((k) => {
     if (!(k in raw)) return;
     const det = document.createElement('details');
-    det.open = (k === 'decision');
+    det.open = (k === 'config');
     const sum = document.createElement('summary');
     sum.textContent = k;
     det.appendChild(sum);
@@ -512,6 +501,49 @@ function esc(s) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+// ---------- copy-JSON button (FEATURE-7) ----------
+// Copies the ENTIRE current state.json (pretty-printed) to the clipboard so it can be
+// pasted into Claude for a bug report. navigator.clipboard with a textarea fallback.
+function copyState() {
+  const btn = $('copy-json');
+  if (!btn) return;
+  if (!lastData) { flashBtn(btn, 'no data yet', false); return; }
+  const text = JSON.stringify(lastData, null, 2);
+  const done = (ok) => flashBtn(btn, ok ? 'copied ✓' : 'copy failed', ok);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => done(true), () => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, done) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    done(ok);
+  } catch (e) {
+    done(false);
+  }
+}
+function flashBtn(btn, msg, ok) {
+  const orig = btn.dataset.label || btn.textContent;
+  btn.dataset.label = orig;
+  btn.textContent = msg;
+  btn.classList.toggle('ok', !!ok);
+  btn.classList.toggle('err', !ok);
+  setTimeout(() => {
+    btn.textContent = btn.dataset.label;
+    btn.classList.remove('ok', 'err');
+  }, 1400);
+}
+
 // ---------- boot ----------
 function startPolling() {
   if (pollTimer) clearInterval(pollTimer);
@@ -522,4 +554,6 @@ $('poll-int').addEventListener('change', (e) => {
   pollMs = parseInt(e.target.value, 10) || 1000;
   startPolling();
 });
+const copyBtn = $('copy-json');
+if (copyBtn) copyBtn.addEventListener('click', copyState);
 startPolling();

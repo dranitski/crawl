@@ -10,6 +10,8 @@
   <header id="topbar">
     <span class="brand">⚔ Crawl Copilot Dashboard</span>
     <span id="conn" class="conn">connecting…</span>
+    <button id="copy-json" class="copy-json" type="button"
+            title="Copy the full state.json (pretty-printed) — paste into Claude for a bug report">⧉ Copy JSON</button>
     <label class="poll">poll
       <select id="poll-int">
         <option value="500">0.5s</option>
@@ -19,13 +21,6 @@
       </select>
     </label>
   </header>
-
-  <!-- RECOMMENDED ACTION (FEATURE-10) — the synthesis layer, pinned full-width at top -->
-  <section id="advice" class="advice" hidden>
-    <div class="advice-tag">▶ Recommended action</div>
-    <div id="advice-headline" class="advice-headline">—</div>
-    <ol id="advice-steps" class="advice-steps"></ol>
-  </section>
 
   <main id="grid">
     <!-- PANEL 1 — handoff + state -->
@@ -40,8 +35,8 @@
       </div>
       <div id="status-chips" class="chips"></div>
       <div id="threats" class="threats"></div>
-      <h3>latest.txt (decision dump)</h3>
-      <pre id="latest-txt" class="latest">—</pre>
+      <h3>current decision</h3>
+      <div id="decision" class="decision">—</div>
     </section>
 
     <!-- PANEL 2 — escape kit / consumables (FEATURE-9) -->

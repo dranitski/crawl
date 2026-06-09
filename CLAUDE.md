@@ -112,33 +112,26 @@ used). Tune by hand against live play, not the frozen suite.
   charges: WAND_DIGGING/WAND_WARPING via `_is_escape_wand`)}, buff:{haste,might,berserk},
   other_wands:[{name,charges,escape}], unidentified:{potions,scrolls}, summary:{escape_options(=
   teleport+blink+fog+fear+escape-wand charges), heal_options(=heal_wounds+curing), has_teleport,
-  has_emergency(=escape_options>0||heal_options>0)}}` · **`advice`** (FEATURE-10, DONE — the
-  SYNTHESIS layer / capstone) — a per-handoff recommended-action advisory built by `_ap_advice_json()`
-  in the SAME dump pass, READING the same data the other keys serialize (the trigger(s) in
-  `resume.still_blocking` + the handoff `reason`, the top monster `monsters[0]` + its fight-model
-  verdict, the `kit` counts) so it can never contradict them: `{headline(one imperative sentence),
-  severity("info"/"warn"/"danger"), steps:[ordered terse suggestions]}`. Deterministic heuristic (NO
-  RNG), TAILORED so a step only names a consumable the player actually holds (no hallucinated items —
-  if `kit.escape`=0 it suggests stairs, never teleport). Branches per trigger: low-HP→heal/escape/
-  retreat by what's held; status (confused→curing/wait · mesmerised→kill-or-wait · poison→curing/wait
-  · paralysed/petrify→can't-act-wait); unique→name it + verdict + flags, escape-and-leave if
-  lose/risky else buff-and-engage; tough-pack/nasty→funnel/retreat + read fog/fear (gated on kit) +
-  read escape when incoming is near-lethal vs HP; stuck→manual-nav. severity=danger for likely-loss/
-  low-HP/can't-act, warn for risky/tough-pack, info otherwise. A final "Desperation: K unid scrolls /
-  J unid potions — one may be an escape" only when danger + NO known heal/escape + unid items held.
-  Empty handoff → headline ""/info/no steps (panel hidden). Shared `_ap_collect_monsters()` (→
-  `vector<mon_proj>`) and `_ap_collect_kit()` (→ `ap_kit`) feed BOTH the `monsters`/`kit` serializers
-  AND the advisory, one scan each · **`raw`**
-  (config knobs, nav summary, current decision) · **`latest_txt`** (the latest.txt dump
-  verbatim, as a string).
+  has_emergency(=escape_options>0||heal_options>0)}}` · **`decision`** (FEATURE-7) — the copilot's
+  current/last decision as STRUCTURED fields (replaces the old verbatim `latest_txt` the dashboard
+  used to parse): `{valid, policy(the policy that fired), why(`g_ap_why`, may be ""), command(the
+  resolved command name — synthetic dispatch values labelled truthfully), turn}`, serialized straight
+  from `g_ap_last`. Panel 1 reads this instead of scraping text. (Shared `_ap_collect_monsters()` →
+  `vector<mon_proj>` and `_ap_collect_kit()` → `ap_kit` still feed the `monsters`/`kit` serializers,
+  one scan each.) · **`raw`**
+  (config knobs + nav summary only — the decision moved to the top-level `decision` key).
+  **FEATURE-7: the `advice` key + `latest_txt` key are GONE** — the recommended-action synthesis was
+  removed (the player reads the data panels and decides), and the dashboard no longer ingests
+  `latest.txt`; `latest.txt` the FILE still exists for terminal / Ctrl-V debugging.
 - **Serving:** small Node static server under `util/ap_tests/dashboard/` (`bunx http-server` or a
-  tiny express script); the static HTML+JS page polls `state.json`. **No web server embedded in
-  C++** (keeps the ~4s incremental `autopilot.cc` build).
-- **v1 panels** (independent, each reads its own `state.json` key, grow over time): (0) **Recommended
-  action** (DONE — FEATURE-10: the synthesis panel, pinned full-width at the TOP above panel 1; reads
-  the `advice` key — a big severity-colored headline (RED danger / YELLOW warn / BLUE info) + numbered
-  steps; `hidden` when the copilot is running or there is no handoff); (1) **handoff
-  reason + state** (trigger, HP/status/threats, the `latest.txt` decision dump; **FEATURE-8: while
+  tiny express script); the static HTML+JS page polls `state.json`. The header has a **⧉ Copy JSON**
+  button (FEATURE-7) that copies the entire current `state.json` pretty-printed to the clipboard
+  (`navigator.clipboard` + textarea fallback) — for pasting into Claude on a bug report. **No web
+  server embedded in C++** (keeps the ~4s incremental `autopilot.cc` build).
+- **v1 panels** (independent, each reads its own `state.json` key — all read STRUCTURED keys, no text
+  parsing anywhere): (1) **handoff
+  reason + state** (trigger, HP/status/threats, the structured `decision` (policy/command/turn/why);
+  **FEATURE-8: while
   paused, a GREEN "✓ SAFE TO RESUME — press Ctrl-A" / RED "⚠ STILL BLOCKING: <reasons>" sub-banner
   under the PAUSED banner, from the `resume` key; hidden while the copilot is running**); (2) **escape
   kit** (DONE — FEATURE-9: reads the `kit` key; a readiness line GREEN if `has_emergency` else RED
