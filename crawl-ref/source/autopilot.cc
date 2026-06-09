@@ -821,30 +821,26 @@ static bool _legacy_tactic_on(const char *name)
 // control loop has a single named call site.
 static void _ap_write_handoff_state(const string &reason);
 
-// The central danger gate. Returns true + sets *reason when any enabled trigger
-// fires; the control loop then performs the handoff. Covers the unique / low-HP /
-// status / tough-pack / nasty-foe triggers. The stuck/no-progress trigger
-// (AP_HANDOFF_STUCK) is wired separately into _decide()'s watchdog (it owns the
-// per-level no-progress state) but routes through the SAME handoff path.
-static bool _ap_danger(string *reason)
+// FEATURE-8: collect ALL currently-active danger triggers (read-only -- NO handoff,
+// NO state mutation). The single-reason gate _ap_danger() is implemented on top of
+// this (returns the first), so the per-trigger logic + thresholds live in ONE place
+// and the "safe to resume?" indicator and the gate can never disagree. Used by
+// _ap_write_handoff_state to emit state.json's "resume" key on every dump. The
+// stuck/no-progress trigger (AP_HANDOFF_STUCK) lives in _decide()'s watchdog (it owns
+// per-level no-progress state) and is NOT re-evaluated here -- it cannot be checked
+// without that state, and clears the moment the player makes progress.
+static void _ap_danger_all(vector<string> &reasons)
 {
     // 1. Hostile UNIQUE anywhere in LOS (monster_near_iterator => already LOS-bound).
     if (_handoff_on("AP_HANDOFF_UNIQUE") && _hostile_unique_near(LOS_RADIUS))
-    {
-        if (reason) *reason = "hostile unique in view";
-        return true;
-    }
+        reasons.push_back("hostile unique in view");
 
     // 2. Low HP: HP <= AP_HANDOFF_HP_PCT% of max (default 40; 0 disables).
     {
         const char *e = getenv("AP_HANDOFF_HP_PCT");
         const int pct = e ? atoi(e) : 40;
         if (pct > 0 && you.hp_max > 0 && you.hp * 100 <= you.hp_max * pct)
-        {
-            if (reason)
-                *reason = make_stringf("HP %d/%d <= %d%%", you.hp, you.hp_max, pct);
-            return true;
-        }
+            reasons.push_back(make_stringf("HP %d/%d <= %d%%", you.hp, you.hp_max, pct));
     }
 
     // 3. Status affliction: mesmerised / confused / paralysed / petrifying /
@@ -859,10 +855,7 @@ static bool _ap_danger(string *reason)
         else if (get_player_poisoning() > 0
                  && poison_survival() <= you.hp_max / 3)    st = "heavy poison";
         if (st)
-        {
-            if (reason) *reason = st;
-            return true;
-        }
+            reasons.push_back(st);
     }
 
     // The fight-model triggers only matter with a real (non-harmless) hostile near.
@@ -880,24 +873,31 @@ static bool _ap_danger(string *reason)
             const double cutoff = e ? atof(e) : (you.hp_max * 0.5);
             const bool enabled = !e || cutoff > 0.0;
             if (enabled && (!fe.winnable || fe.incoming >= cutoff))
-            {
-                if (reason)
-                    *reason = make_stringf("tough pack (%d foes, incoming %.0f/round)",
-                                           fe.pack, fe.incoming);
-                return true;
-            }
+                reasons.push_back(make_stringf("tough pack (%d foes, incoming %.0f/round)",
+                                               fe.pack, fe.incoming));
         }
 
         // 5. Nasty / out-of-depth SINGLE foe the fight model rates a likely loss.
         if (_handoff_on("AP_HANDOFF_NASTY") && fe.pack <= 1 && !fe.winnable)
-        {
-            if (reason)
-                *reason = make_stringf("nasty foe: %s",
-                                       nm->name(DESC_PLAIN).c_str());
-            return true;
-        }
+            reasons.push_back(make_stringf("nasty foe: %s",
+                                           nm->name(DESC_PLAIN).c_str()));
     }
-    return false;
+}
+
+// The central danger gate. Returns true + sets *reason (the FIRST active trigger) when
+// any enabled trigger fires; the control loop then performs the handoff. Covers the
+// unique / low-HP / status / tough-pack / nasty-foe triggers. The stuck/no-progress
+// trigger (AP_HANDOFF_STUCK) is wired separately into _decide()'s watchdog (it owns the
+// per-level no-progress state) but routes through the SAME handoff path. Thin wrapper
+// over _ap_danger_all so the gate and the FEATURE-8 "safe to resume?" read agree.
+static bool _ap_danger(string *reason)
+{
+    vector<string> reasons;
+    _ap_danger_all(reasons);
+    if (reasons.empty())
+        return false;
+    if (reason) *reason = reasons.front();
+    return true;
 }
 
 // ===========================================================================
@@ -7504,6 +7504,27 @@ static void _ap_write_handoff_state(const string &reason)
     j += "\"nearest_list\":" + d.list;   // d.list is already a JSON array of strings
     j += "}";
     j += "},";
+
+    // -- resume (FEATURE-8): a fresh "safe to resume?" read on EVERY dump (handoff AND
+    // Ctrl-D). Re-evaluates every enabled AP_HANDOFF_* trigger read-only via
+    // _ap_danger_all -- safe==true iff no trigger is currently active. At a handoff
+    // moment safe is false and still_blocking contains the trigger that fired; after the
+    // player clears the threat and presses Ctrl-D, a clean re-eval yields safe==true. --
+    {
+        vector<string> blocking;
+        _ap_danger_all(blocking);
+        j += "\"resume\":{";
+        j += make_stringf("\"safe\":%s,", blocking.empty() ? "true" : "false");
+        j += "\"still_blocking\":[";
+        for (size_t i = 0; i < blocking.size(); ++i)
+        {
+            if (i) j += ",";
+            j += _json_str(blocking[i]);
+        }
+        j += "],";
+        j += make_stringf("\"evaluated_at_turn\":%d", you.num_turns);
+        j += "},";
+    }
 
     // -- projection (structured benefit-projection tables, same numbers as the text dump) --
     j += "\"projection\":[";

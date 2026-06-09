@@ -63,6 +63,27 @@ function renderHandoff(d) {
     banner.textContent = '⏸ PAUSED: ' + (h.reason || 'unknown') + trig;
   }
 
+  // FEATURE-8 sub-banner: while paused, show whether _ap_danger would re-fire on
+  // resume — GREEN safe / RED still-blocking. Hidden while the copilot is running.
+  const rb = $('resume-banner');
+  if (rb) {
+    const r = d.resume;
+    if (h.active || !r) {
+      rb.hidden = true;
+    } else {
+      rb.hidden = false;
+      const at = r.evaluated_at_turn != null ? ' (re-eval @ turn ' + r.evaluated_at_turn + ')' : '';
+      if (r.safe) {
+        rb.className = 'resume-banner safe';
+        rb.textContent = '✓ SAFE TO RESUME — press Ctrl-A' + at;
+      } else {
+        rb.className = 'resume-banner blocking';
+        const list = (r.still_blocking || []).join('; ') || 'unknown';
+        rb.textContent = '⚠ STILL BLOCKING: ' + list + at;
+      }
+    }
+  }
+
   $('meta').innerHTML = [
     field('place', m.place), field('turn', m.turn),
     field('seed', m.seed), field('ts', m.ts),

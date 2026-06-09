@@ -55,7 +55,13 @@ used). Tune by hand against live play, not the frozen suite.
   state.json call site → covers Ctrl-D for free; handoff routes through it via the
   `s_pending_handoff_reason` global). Top-level keys, one per panel: **`meta`** (ts/place/turn/seed/
   hp/mhp/hp_pct) · **`handoff`** (active, reason, trigger=which `AP_HANDOFF_*` fired, status_flags
-  obj, threats_summary) · **`projection`** (array of the 10 benefit-projection domains, each
+  obj, threats_summary) · **`resume`** (FEATURE-8, DONE) — a fresh "safe to resume?" read on EVERY
+  dump (handoff AND Ctrl-D): `{safe(bool), still_blocking([reason strings]), evaluated_at_turn}`,
+  computed read-only by `_ap_danger_all()` (re-evaluates every enabled `AP_HANDOFF_*` trigger with NO
+  side effects; the single-reason gate `_ap_danger` is a thin wrapper over it so they never disagree).
+  `safe==false` + `still_blocking` lists every trigger still firing (at a handoff it contains the
+  trigger that fired); after the player clears the threat and presses Ctrl-D a clean re-eval yields
+  `safe==true,still_blocking==[]`. Drives the dashboard panel-1 GREEN/RED sub-banner · **`projection`** (array of the 10 benefit-projection domains, each
   {domain,kind,yardstick,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
   match) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags}` · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
@@ -71,7 +77,9 @@ used). Tune by hand against live play, not the frozen suite.
   tiny express script); the static HTML+JS page polls `state.json`. **No web server embedded in
   C++** (keeps the ~4s incremental `autopilot.cc` build).
 - **v1 panels** (independent, each reads its own `state.json` key, grow over time): (1) **handoff
-  reason + state** (trigger, HP/status/threats, the `latest.txt` decision dump); (2) **gear/skill
+  reason + state** (trigger, HP/status/threats, the `latest.txt` decision dump; **FEATURE-8: while
+  paused, a GREEN "✓ SAFE TO RESUME — press Ctrl-A" / RED "⚠ STILL BLOCKING: <reasons>" sub-banner
+  under the PAUSED banner, from the `resume` key; hidden while the copilot is running**); (2) **gear/skill
   projection tables**; (3) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
   / verdict per hostile in LOS); (4) **branch spawn table** (DONE — spawnable monsters at this
   `branch:depth` + normalized engine weight bar + band + HD, from DCSS `mon-pick` population
@@ -137,7 +145,9 @@ keys (in-game):
   returns control); press again after handling a situation to resume.
 - **Ctrl-D** — **force-recompute every projection** (`autopilot_recompute_projections(true)`) then
   re-dump + rewrite `state.json`, without taking a turn — the **"refresh after I played some turns
-  by hand"** key (tables/dashboard reflect NOW, not the last cached recompute).
+  by hand"** key (tables/dashboard reflect NOW, not the last cached recompute); **also reports whether
+  it is safe to resume** (re-evaluates the `resume` key, so after clearing a threat by hand the
+  dashboard sub-banner flips GREEN when no `AP_HANDOFF_*` trigger is active — FEATURE-8).
 - **Ctrl-V** — step the copilot one decision (debug); auto-dumps policy + why + threat + nav-memory to `latest.txt`.
 - **Ctrl-T** — snapshot the exact situation to `util/ap_tests/.snapshots/seed<seed>_<place>_t<turn>/` (immutable).
 

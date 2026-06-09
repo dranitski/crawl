@@ -76,6 +76,15 @@ body {
 .banner.running { background: rgba(63,185,80,.15); color: var(--green); border: 1px solid var(--green); }
 .banner.paused  { background: rgba(248,81,73,.15);  color: var(--red);   border: 1px solid var(--red); }
 
+/* FEATURE-8 — "safe to resume?" sub-banner (under the PAUSED banner). */
+.resume-banner {
+  font-size: 14px; font-weight: 700; text-align: center;
+  padding: 8px; border-radius: 6px; margin-bottom: 10px; margin-top: -4px;
+}
+.resume-banner[hidden] { display: none; }
+.resume-banner.safe     { background: rgba(63,185,80,.18); color: var(--green); border: 1px solid var(--green); }
+.resume-banner.blocking { background: rgba(248,81,73,.18); color: var(--red);   border: 1px solid var(--red); }
+
 .meta-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .kv { display: inline-flex; gap: 5px; background: var(--panel2); border-radius: 4px; padding: 2px 7px; }
 .kv .k { color: var(--muted); }
