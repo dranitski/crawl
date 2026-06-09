@@ -37,9 +37,12 @@ void autopilot_idle_after_handoff();
 // default 50). Set to 0 for maximum speed.
 void autopilot_pace();
 
-// Non-blocking check for the toggle key (Ctrl-A) while autopilot is running.
-// Returns true if a key was consumed; flips autopilot off on Ctrl-A.
-void autopilot_poll_input();
+// Non-blocking drain of buffered keys while the autopilot is driving. FEATURE-2:
+// Ctrl-A or ESC => manual stop (disengage + write state.json, trigger="manual_stop");
+// '+'/'=' / '-'/'_' retune the live pacing delay; any other key is ignored. Returns
+// true iff the copilot was disengaged (so the caller can abort a multi-turn run). Also
+// called from travel() so a deliberate stop halts an in-flight explore/travel/rest run.
+bool autopilot_poll_input();
 
 // DEBUG HARNESS (interactive tune-by-hand): dump the autopilot's most recent
 // decision (policy + reason + chosen command) and live state to a human-readable

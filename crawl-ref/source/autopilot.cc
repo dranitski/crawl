@@ -133,6 +133,11 @@ static long s_decide_calls = 0;
 static long s_path_calls = 0;
 static inline double _cpu() { return (double) clock() / CLOCKS_PER_SEC; }
 
+// FEATURE-2: defined far below (needs autopilot_dump_state + the pending-handoff globals).
+// Disengages on a manual stop (Ctrl-A toggle-off / ESC) and writes state.json with
+// trigger="manual_stop" -- NOT a danger handoff (no history push, no suicide).
+static void _ap_manual_stop(const char *how);
+
 bool autopilot_active() { return s_active; }
 
 void autopilot_set_active(bool on)
@@ -147,9 +152,16 @@ void autopilot_set_active(bool on)
 
 void autopilot_toggle()
 {
-    s_active = !s_active;
+    // FEATURE-2: a true toggle. While the copilot is driving, Ctrl-A again STOPS it
+    // (manual stop -> dashboard state.json trigger="manual_stop"); otherwise it engages.
+    if (s_active)
+    {
+        _ap_manual_stop("Ctrl-A");
+        return;
+    }
+    s_active = true;
     if (crawl_state.io_inited)
-        mprf(MSGCH_PLAIN, "Autopilot %s.", s_active ? "engaged" : "disengaged");
+        mprf(MSGCH_PLAIN, "Autopilot engaged.");
 }
 
 // Optional progress log for automated testing, gated by an env var. Appends a
@@ -178,17 +190,21 @@ static void _log_progress()
 // Pacing and input
 // ----------------------------------------------------------------------------
 
+// FEATURE-2: the per-decision pacing delay (ms) is a MUTABLE global, lazily seeded from
+// CRAWL_AUTOPILOT_DELAY but adjustable live in-game (+/- keys) without a restart. -1 = not
+// yet initialized. autopilot_pace() / the engine travel delay re-read it every decision.
+static int s_delay_ms = -1;
+
 static int _delay_ms()
 {
-    static int cached = -1;
-    if (cached < 0)
+    if (s_delay_ms < 0)
     {
         const char *v = getenv("CRAWL_AUTOPILOT_DELAY");
-        cached = v ? atoi(v) : 50;
-        if (cached < 0)
-            cached = 0;
+        s_delay_ms = v ? atoi(v) : 50;
+        if (s_delay_ms < 0)
+            s_delay_ms = 0;
     }
-    return cached;
+    return s_delay_ms;
 }
 
 void autopilot_pace()
@@ -196,6 +212,30 @@ void autopilot_pace()
     const int ms = _delay_ms();
     if (ms > 0)
         delay(ms);
+}
+
+// FEATURE-2: retune the live pacing delay in-game (clamped >= 0). Also syncs the engine's
+// own travel/explore/rest step delay so multi-turn moves repace too, and prints the new
+// value. AP_DELAY_STEP (default 25 ms) is the per-keypress increment.
+static void _autopilot_adjust_delay(int delta)
+{
+    static int step = -1;
+    if (step < 0)
+    {
+        const char *v = getenv("AP_DELAY_STEP");
+        step = v ? atoi(v) : 25;
+        if (step <= 0)
+            step = 25;
+    }
+    int v = _delay_ms() + delta * step;
+    if (v < 0)
+        v = 0;
+    s_delay_ms = v;
+    Options.travel_delay  = v;
+    Options.explore_delay = v;
+    Options.rest_delay    = v;
+    if (crawl_state.io_inited)
+        mprf(MSGCH_PLAIN, "Autopilot delay: %d ms", v);
 }
 
 // Tunable engagement parameters, read once from the environment so a parameter
@@ -251,18 +291,34 @@ static const engage_cfg &cfg()
     return c;
 }
 
-void autopilot_poll_input()
+bool autopilot_poll_input()
 {
-    // Drain any buffered keys; Ctrl-A toggles autopilot off, others are ignored
-    // (so the autopilot keeps driving rather than stalling on stray input).
+    // Drain buffered keys while the copilot is driving (the top-level command prompt AND,
+    // via travel(), an in-flight explore/travel/rest run -- so a deliberate stop halts a
+    // multi-turn run too; menu/targeting ESC is never seen here). FEATURE-2:
+    //   - Ctrl-A or ESC -> manual stop: disengage cleanly, hand the keyboard back, and
+    //     write state.json (trigger="manual_stop"). Not a danger; no suicide.
+    //   - '+'/'=' slower, '-'/'_' faster: retune the per-decision delay live.
+    //   - any other key is ignored so a stray press doesn't stall/abort the bot.
     while (kbhit())
     {
-        if (getch_ck() == CONTROL('A'))
+        const keycode_type k = getch_ck();
+        if (k == CONTROL('A'))
         {
-            autopilot_toggle();
-            return;
+            _ap_manual_stop("Ctrl-A");
+            return true;
         }
+        if (k == ESCAPE)
+        {
+            _ap_manual_stop("ESC");
+            return true;
+        }
+        if (k == '+' || k == '=')
+            _autopilot_adjust_delay(+1);
+        else if (k == '-' || k == '_')
+            _autopilot_adjust_delay(-1);
     }
+    return false;
 }
 
 // ----------------------------------------------------------------------------
@@ -8024,7 +8080,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
             "AP_HANDOFF_NASTY", "AP_HANDOFF_STATUS", "AP_HANDOFF_STUCK",
             "AP_W_SURVIVE", "AP_W_KILL", "AP_W_RESIST",
             "AP_NO_ARMOR_PROJ", "AP_NO_AUTO_SKILLS", "AP_DUMP_EVERY",
-            "CRAWL_AP_DEBUG_DIR",
+            "CRAWL_AP_DEBUG_DIR", "CRAWL_AUTOPILOT_DELAY",
         };
         bool first = true;
         for (const char *k : KNOBS)
@@ -8035,6 +8091,9 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
             j += _json_str(k) + ":" + (v ? _json_str(v) : "null");
         }
     }
+    // FEATURE-2: the LIVE per-decision delay (ms) -- adjustable at runtime with +/-, so
+    // this reflects NOW, not just the CRAWL_AUTOPILOT_DELAY env source above.
+    j += make_stringf(",\"delay_ms\":%d", _delay_ms());
     j += "},";
     j += "\"nav\":{";
     j += make_stringf("\"cleared_count\":%d,", (int) s_cleared_levels.size());
@@ -8205,6 +8264,22 @@ static void _ap_handoff(const string &reason, const string &trigger)
                 you.hp, you.hp_max, _json_str(reason).c_str());
         fflush(f);   // persist immediately: nothing else writes until manual resume
     }
+}
+
+// FEATURE-2: manual stop -- the player halted the copilot mid-run (Ctrl-A toggle-off or
+// ESC). Disengage and refresh the dashboard the SAME way a handoff does (latest.txt +
+// state.json in one pass, here with trigger="manual_stop") so the paused banner shows.
+// Deliberately NOT a danger handoff: no history push, no telemetry "handoff" line, no
+// suicide -- just hand the keyboard back. The resume re-eval still runs in the dump, so
+// if nothing is actually dangerous the dashboard reads SAFE TO RESUME immediately.
+static void _ap_manual_stop(const char *how)
+{
+    s_active = false;
+    if (crawl_state.io_inited)
+        mprf(MSGCH_PLAIN, "⏸ Copilot stopped (%s)", how);
+    s_pending_handoff_reason  = make_stringf("manual stop (%s)", how);
+    s_pending_handoff_trigger = "manual_stop";
+    autopilot_dump_state();
 }
 
 command_type autopilot_next_command()

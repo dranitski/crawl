@@ -19,6 +19,7 @@
 #include <set>
 #include <sstream>
 
+#include "autopilot.h"
 #include "branch.h"
 #include "cloud.h"
 #include "clua.h"
@@ -1063,6 +1064,16 @@ command_type travel()
     // (and the hand-stepping workflow) issues multi-turn run commands; a stray key — or
     // the human pressing Ctrl-V to queue the next step — used to abort the run mid-way.
     // The genuine safety stops below (travel-excluded area, etc.) are kept.
+    //
+    // FEATURE-2 exception: while the copilot is driving, a DELIBERATE stop key
+    // (Ctrl-A / ESC) must halt even an in-flight multi-turn run immediately. Drain
+    // buffered keys here every run step; autopilot_poll_input ignores stray keys but
+    // disengages on a stop key, so we end the run and hand the keyboard back.
+    if (autopilot_active() && autopilot_poll_input())
+    {
+        stop_running();
+        return CMD_NO_CMD;
+    }
 
     // Excluded squares are only safe if marking stairs, i.e. another level.
     if (is_excluded(you.pos()) && !is_stair_exclusion(you.pos()))
