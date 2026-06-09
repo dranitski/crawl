@@ -39,7 +39,7 @@ void autopilot_pace();
 
 // Non-blocking drain of buffered keys while the autopilot is driving. FEATURE-2:
 // Ctrl-A or ESC => manual stop (disengage + write state.json, trigger="manual_stop");
-// '+'/'=' / '-'/'_' retune the live pacing delay; any other key is ignored. Returns
+// any other key is ignored (the delay is set only via ./ap --delay / CRAWL_AUTOPILOT_DELAY). Returns
 // true iff the copilot was disengaged (so the caller can abort a multi-turn run). Also
 // called from travel() so a deliberate stop halts an in-flight explore/travel/rest run.
 bool autopilot_poll_input();

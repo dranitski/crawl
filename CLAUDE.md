@@ -198,11 +198,6 @@ keys (in-game):
 - **ESC** — **FEATURE-2: stop the copilot** while it is driving (same manual-stop path as Ctrl-A,
   `trigger="manual_stop"`, reason `manual stop (ESC)`). Only intercepted while the copilot is driving
   at the top-level prompt — menu/targeting ESC when the copilot is NOT driving behaves normally.
-- **`+`/`=` and `-`/`_`** — **FEATURE-2: retune the per-decision delay live** (no restart): `+`/`=`
-  slower (`+AP_DELAY_STEP` ms, default 25), `-`/`_` faster (clamped ≥0); prints `Autopilot delay: N ms`
-  and also re-syncs the engine travel/explore/rest step delay. Only active while the copilot is driving
-  (so these keys pass through normally otherwise). Current value is surfaced in `state.json`
-  `raw.config.delay_ms`.
 - **Ctrl-D** — **force-recompute every projection** (`autopilot_recompute_projections(true)`) then
   re-dump + rewrite `state.json`, without taking a turn — the **"refresh after I played some turns
   by hand"** key (tables/dashboard reflect NOW, not the last cached recompute); **also reports whether
@@ -363,10 +358,9 @@ cleanly, never suicides) → **`stair_first`**
 
 ## Env knobs
 - **Debug/run:** `CRAWL_AP_DEBUG_DIR` (dump dir, default `../../util/ap_tests/.debug/`),
-  `CRAWL_AP_SNAP_DIR` (snapshots), `CRAWL_AUTOPILOT_DELAY=<ms>` (pace; **FEATURE-2: this only SEEDS
-  the initial value — the delay is now a mutable runtime global, adjustable live with `+`/`-` and
-  surfaced as `state.json` `raw.config.delay_ms`**), `AP_DELAY_STEP` (**FEATURE-2**: ms per `+`/`-`
-  keypress, default 25), `CRAWL_AUTOPILOT_FAST=1`
+  `CRAWL_AP_SNAP_DIR` (snapshots), `CRAWL_AUTOPILOT_DELAY=<ms>` (pace; the ONLY way to set the
+  per-decision delay alongside the `./ap --delay` wrapper flag — there is no in-game adjust key;
+  surfaced as `state.json` `raw.config.delay_ms`), `CRAWL_AUTOPILOT_FAST=1`
   (no rendering), `CRAWL_AUTOPILOT_TELEMETRY=<path>` (JSONL telemetry; keep ON consistently — not
   RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog),
   `CRAWL_AP_CHECKPOINT_TURNS` (auto-snapshot cadence, default 200; 0 disables — set 0 for

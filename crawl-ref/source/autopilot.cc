@@ -190,9 +190,11 @@ static void _log_progress()
 // Pacing and input
 // ----------------------------------------------------------------------------
 
-// FEATURE-2: the per-decision pacing delay (ms) is a MUTABLE global, lazily seeded from
-// CRAWL_AUTOPILOT_DELAY but adjustable live in-game (+/- keys) without a restart. -1 = not
-// yet initialized. autopilot_pace() / the engine travel delay re-read it every decision.
+// The per-decision pacing delay (ms), lazily seeded from CRAWL_AUTOPILOT_DELAY. Configurable
+// ONLY at the harness level (./ap --delay) and via CRAWL_AUTOPILOT_DELAY env -- there is no
+// in-game adjust key. Kept as a mutable global (vs a const) so it can be seeded once and is
+// surfaced in state.json raw.config.delay_ms. -1 = not yet initialized. autopilot_pace() /
+// the engine travel delay re-read it every decision.
 static int s_delay_ms = -1;
 
 static int _delay_ms()
@@ -212,30 +214,6 @@ void autopilot_pace()
     const int ms = _delay_ms();
     if (ms > 0)
         delay(ms);
-}
-
-// FEATURE-2: retune the live pacing delay in-game (clamped >= 0). Also syncs the engine's
-// own travel/explore/rest step delay so multi-turn moves repace too, and prints the new
-// value. AP_DELAY_STEP (default 25 ms) is the per-keypress increment.
-static void _autopilot_adjust_delay(int delta)
-{
-    static int step = -1;
-    if (step < 0)
-    {
-        const char *v = getenv("AP_DELAY_STEP");
-        step = v ? atoi(v) : 25;
-        if (step <= 0)
-            step = 25;
-    }
-    int v = _delay_ms() + delta * step;
-    if (v < 0)
-        v = 0;
-    s_delay_ms = v;
-    Options.travel_delay  = v;
-    Options.explore_delay = v;
-    Options.rest_delay    = v;
-    if (crawl_state.io_inited)
-        mprf(MSGCH_PLAIN, "Autopilot delay: %d ms", v);
 }
 
 // Tunable engagement parameters, read once from the environment so a parameter
@@ -298,8 +276,9 @@ bool autopilot_poll_input()
     // multi-turn run too; menu/targeting ESC is never seen here). FEATURE-2:
     //   - Ctrl-A or ESC -> manual stop: disengage cleanly, hand the keyboard back, and
     //     write state.json (trigger="manual_stop"). Not a danger; no suicide.
-    //   - '+'/'=' slower, '-'/'_' faster: retune the per-decision delay live.
     //   - any other key is ignored so a stray press doesn't stall/abort the bot.
+    // (The delay is configured ONLY via ./ap --delay / CRAWL_AUTOPILOT_DELAY -- no in-game
+    //  adjust key, by user request.)
     while (kbhit())
     {
         const keycode_type k = getch_ck();
@@ -313,10 +292,6 @@ bool autopilot_poll_input()
             _ap_manual_stop("ESC");
             return true;
         }
-        if (k == '+' || k == '=')
-            _autopilot_adjust_delay(+1);
-        else if (k == '-' || k == '_')
-            _autopilot_adjust_delay(-1);
     }
     return false;
 }
