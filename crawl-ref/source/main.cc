@@ -2769,6 +2769,12 @@ static command_type _get_next_cmd()
         }
     }
 
+    // QA-2: an unattended (-autopilot) run that has handed off has no human to press
+    // Ctrl-A; without this the loop below would spin forever on EOF emitting "Unknown
+    // command" with the turn counter frozen. Bound that idle loop and exit cleanly.
+    // No-op in an interactive session (only the CLI flag marks the run unattended).
+    autopilot_idle_after_handoff();
+
     keycode_type keyin = _get_next_keycode();
 
     handle_real_time();

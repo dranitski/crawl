@@ -21,7 +21,23 @@ const path = require('path');
 
 const HERE = __dirname;
 const args = process.argv.slice(2);
-const PORT = parseInt(args[0] || process.env.PORT || '8080', 10);
+
+// QA-4: validate the port is a finite integer in [1, 65535]. The old parseInt() let a
+// non-numeric arg become NaN -> listen(NaN) silently binds a random OS port (the printed
+// URL then lies). A CLI arg takes precedence over $PORT over the 8080 default; whichever
+// source we use, an out-of-range / non-numeric value is a hard error (don't guess a port).
+function parsePort(raw) {
+  const n = Number(raw);
+  return (Number.isInteger(n) && n >= 1 && n <= 65535) ? n : null;
+}
+const rawPort = args[0] !== undefined ? args[0]
+              : (process.env.PORT !== undefined ? process.env.PORT : '8080');
+const PORT = parsePort(rawPort);
+if (PORT === null) {
+  console.error('dashboard: invalid port "' + rawPort + '" (expected an integer 1-65535)');
+  process.exit(1);
+}
+
 const STATE_FILE = path.resolve(
   args[1] || process.env.AP_DASHBOARD_STATE || path.join(HERE, '..', '.debug', 'state.json')
 );
@@ -47,6 +63,14 @@ function sendFile(res, file) {
 }
 
 const server = http.createServer((req, res) => {
+  // QA-11: this is a read-only static viewer; gate to GET/HEAD, reject everything else
+  // with 405 (the old handler served 200 for POST/PUT/etc.).
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'text/plain', 'Allow': 'GET, HEAD' });
+    res.end('Method Not Allowed');
+    return;
+  }
+
   const url = req.url.split('?')[0];
 
   if (url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
@@ -77,6 +101,13 @@ const server = http.createServer((req, res) => {
     return;
   }
   sendFile(res, file);
+});
+
+// QA-3: without an 'error' handler Node throws on a failed bind (EACCES on a privileged
+// port, EADDRINUSE on a taken one) and crashes with a raw stack trace. Report it cleanly.
+server.on('error', (e) => {
+  console.error('dashboard: cannot listen on port ' + PORT + ': ' + (e.code || e.message));
+  process.exit(1);
 });
 
 server.listen(PORT, () => {

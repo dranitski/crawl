@@ -53,12 +53,19 @@ used). Tune by hand against live play, not the frozen suite.
   `CRAWL_AP_DEBUG_DIR` **on each handoff** and **on `Ctrl-D`** (NOT per-turn) — written ATOMICALLY
   (tmp+rename) by `_ap_write_handoff_state()`, driven from `autopilot_dump_state()` (the single
   state.json call site → covers Ctrl-D for free; handoff routes through it via the
-  `s_pending_handoff_reason` global). Top-level keys, one per panel: **`meta`** (ts/place/turn/seed/
-  hp/mhp/hp_pct) · **`handoff`** (active, reason, trigger=which `AP_HANDOFF_*` fired, status_flags
+  `s_pending_handoff_reason` + `s_pending_handoff_trigger` globals). Top-level keys, one per panel:
+  **`meta`** (place/turn/seed/hp/mhp/hp_pct) · **`handoff`** (active, reason, trigger=which
+  `AP_HANDOFF_*` fired — carried as a STRUCTURED code from the trigger site (`ap_danger::code` /
+  `s_pending_handoff_trigger`), NOT re-parsed from the prose (QA-7); `_handoff_trigger()` string-match
+  is a fallback only, status_flags
   obj, threats_summary) · **`resume`** (FEATURE-8, DONE) — a fresh "safe to resume?" read on EVERY
   dump (handoff AND Ctrl-D): `{safe(bool), still_blocking([reason strings]), evaluated_at_turn}`,
   computed read-only by `_ap_danger_all()` (re-evaluates every enabled `AP_HANDOFF_*` trigger with NO
   side effects; the single-reason gate `_ap_danger` is a thin wrapper over it so they never disagree).
+  **STUCK exception (QA-1):** the `AP_HANDOFF_STUCK` trigger lives in `_decide()`'s watchdog, not in
+  `_ap_danger_all` (it needs per-level no-progress state), so at a stuck handoff it is INJECTED into
+  `still_blocking` from the carried trigger code → `safe=false` at the pause (a later clean Ctrl-D
+  re-eval, carrying no trigger, flips it green once the player has made progress).
   `safe==false` + `still_blocking` lists every trigger still firing (at a handoff it contains the
   trigger that fired); after the player clears the threat and presses Ctrl-D a clean re-eval yields
   `safe==true,still_blocking==[]`. Drives the dashboard panel-1 GREEN/RED sub-banner · **`projection`** (array of the 10 benefit-projection domains, each
@@ -148,7 +155,9 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
 - **`util/ap_tests/play_snapshot.sh`** — replay a snapshot by hand (copies it to a throwaway dir,
   launches crawl WITHOUT `-autopilot`).
 - **`util/ap_tests/.debug/`** (gitignored) — live dump: `latest.txt` (current decision, atomic) +
-  `decisions.jsonl` (history) + **`state.json`** (the dashboard document, written on handoff/Ctrl-D).
+  `decisions.jsonl` (ONE line appended per STATE-DUMP — i.e. per handoff / Ctrl-D / Ctrl-V /
+  `AP_DUMP_EVERY` tick — NOT per autopilot decision; under normal copilot play you get one line per
+  handoff) + **`state.json`** (the dashboard document, written on handoff/Ctrl-D).
   **`util/ap_tests/.snapshots/`** (gitignored) — immutable snapshot saves.
 - **`util/ap_tests/dashboard/`** — the static browser dashboard (HTML+JS) + its Node static server;
   reads `state.json`.
@@ -337,10 +346,16 @@ cleanly, never suicides) → **`stair_first`**
   (no rendering), `CRAWL_AUTOPILOT_TELEMETRY=<path>` (JSONL telemetry; keep ON consistently — not
   RNG-pure), `CRAWL_AP_MAX_TURNS` (hard cap), `AP_STUCK_TURNS` (watchdog),
   `CRAWL_AP_CHECKPOINT_TURNS` (auto-snapshot cadence, default 200; 0 disables — set 0 for
-  unattended sweeps so `.snapshots` isn't filled), `CRAWL_AP_RUNLOG=<path>` (human-readable
-  per-turn event log: `<turn> [SYSTEM] text`; systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL/FEATURE
-  (FEATURE = newly-known portals/branches/Temple/altars from map memory) + an end-state dump
-  (INVENTORY/WORN/TABLES) on death AND on watchdog/terminate, prefixed DEATH/TERMINATE; off when unset).
+  unattended sweeps so `.snapshots` isn't filled), `CRAWL_AP_IDLE_CAP` (QA-2; default 200 — on an
+  UNATTENDED `-autopilot` run, the number of idle main-loop iterations after a handoff with no human
+  to resume before the run terminates CLEANLY through the TERMINATE end-state dump instead of spinning
+  forever on EOF; 0 disables the guard; inert in interactive Ctrl-A play),
+  `CRAWL_AP_RUNLOG=<path>` (human-readable
+  per-turn event log: `<turn> [SYSTEM] text`; systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL/FEATURE/
+  NIBBLE/CLEAR (FEATURE = newly-known portals/branches/Temple/altars from map memory; NIBBLE =
+  per-entrance stair-nibble routine; CLEAR = level marked cleared) + an end-state dump
+  (INVENTORY/WORN/TABLES + NAV census) on death AND on watchdog/terminate (incl. the QA-2 headless
+  handoff-idle self-exit), prefixed DEATH/TERMINATE; off when unset).
 - **Benefit projection (shared):** `AP_W_SURVIVE` / `AP_W_KILL` / `AP_W_RESIST` (unified score weights,
   default 1 / 20 / 0.5; old `AP_SKW_SURVIVE`/`AP_SKW_KILL`/`AP_ARM_RESIST` honoured as aliases),
   `AP_ARM_RECONSIDER_TURNS` (200; recompute cadence for ALL domains), `AP_SKILL_PROJECT_XP` (override the

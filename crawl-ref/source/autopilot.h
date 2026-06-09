@@ -25,6 +25,13 @@ void autopilot_toggle();
 // return CMD_NEXT_CMD to indicate the turn is already handled.
 command_type autopilot_next_command();
 
+// QA-2: called from the main input loop each iteration when the autopilot is NOT
+// driving. On an UNATTENDED (-autopilot) run that has handed off, there is no human to
+// resume; reading input spins forever on EOF. This counts consecutive idle iterations
+// and, past a cap, terminates the run cleanly (with the TERMINATE end-state dump).
+// Inert during interactive play (the run was engaged via Ctrl-A, not the CLI flag).
+void autopilot_idle_after_handoff();
+
 // Sleep for the configured per-action delay so console rendering stays
 // watchable. Controlled by the CRAWL_AUTOPILOT_DELAY env var (milliseconds,
 // default 50). Set to 0 for maximum speed.

@@ -88,6 +88,16 @@
 
 static bool s_active = false;
 
+// QA-2: true when the run was launched UNATTENDED via the -autopilot CLI flag (vs an
+// interactive human session that engages with Ctrl-A). Only the CLI path calls
+// autopilot_set_active(); Ctrl-A goes through autopilot_toggle(). Used to bound the
+// post-handoff idle spin (a headless run has no human to press Ctrl-A to resume).
+static bool s_unattended = false;
+// QA-2: consecutive main-loop iterations spent idle after a handoff with the copilot
+// disengaged (incremented by autopilot_idle_after_handoff). A headless run never resumes,
+// so once this passes a cap we terminate cleanly instead of spinning forever on EOF.
+static int  s_idle_after_handoff = 0;
+
 // DEBUG HARNESS: the human-readable reason the policy that fires this turn chose
 // what it did. Reset at the top of every _decide(); a policy sets it at its
 // decision point via _ap_why("..."). Captured into the decision record for
@@ -128,6 +138,11 @@ bool autopilot_active() { return s_active; }
 void autopilot_set_active(bool on)
 {
     s_active = on;
+    // QA-2: the -autopilot CLI flag is the ONLY caller of this (initfile.cc); an
+    // interactive human engages via Ctrl-A -> autopilot_toggle(). So a set_active(true)
+    // marks the run as unattended -- there is no human to resume after a handoff.
+    if (on)
+        s_unattended = true;
 }
 
 void autopilot_toggle()
@@ -819,7 +834,13 @@ static bool _legacy_tactic_on(const char *name)
 // on every handoff and on Ctrl-D (via autopilot_dump_state). Defined below, after the
 // dump/projection/danger helpers it depends on; forward-declared here so the handoff
 // control loop has a single named call site.
-static void _ap_write_handoff_state(const string &reason);
+static void _ap_write_handoff_state(const string &reason, const string &trigger);
+
+// QA-7: a danger trigger carries BOTH its structured tag (the AP_HANDOFF_* code, the
+// stable machine identity) and the human-readable prose reason. The code is set at the
+// trigger site (no fragile substring re-parsing of the prose downstream); handoff.trigger
+// and the FEATURE-10 advisory read .code, the dashboard shows .text.
+struct ap_danger { string code; string text; };
 
 // FEATURE-8: collect ALL currently-active danger triggers (read-only -- NO handoff,
 // NO state mutation). The single-reason gate _ap_danger() is implemented on top of
@@ -829,18 +850,19 @@ static void _ap_write_handoff_state(const string &reason);
 // stuck/no-progress trigger (AP_HANDOFF_STUCK) lives in _decide()'s watchdog (it owns
 // per-level no-progress state) and is NOT re-evaluated here -- it cannot be checked
 // without that state, and clears the moment the player makes progress.
-static void _ap_danger_all(vector<string> &reasons)
+static void _ap_danger_all(vector<ap_danger> &reasons)
 {
     // 1. Hostile UNIQUE anywhere in LOS (monster_near_iterator => already LOS-bound).
     if (_handoff_on("AP_HANDOFF_UNIQUE") && _hostile_unique_near(LOS_RADIUS))
-        reasons.push_back("hostile unique in view");
+        reasons.push_back({"AP_HANDOFF_UNIQUE", "hostile unique in view"});
 
     // 2. Low HP: HP <= AP_HANDOFF_HP_PCT% of max (default 40; 0 disables).
     {
         const char *e = getenv("AP_HANDOFF_HP_PCT");
         const int pct = e ? atoi(e) : 40;
         if (pct > 0 && you.hp_max > 0 && you.hp * 100 <= you.hp_max * pct)
-            reasons.push_back(make_stringf("HP %d/%d <= %d%%", you.hp, you.hp_max, pct));
+            reasons.push_back({"AP_HANDOFF_HP_PCT",
+                make_stringf("HP %d/%d <= %d%%", you.hp, you.hp_max, pct)});
     }
 
     // 3. Status affliction: mesmerised / confused / paralysed / petrifying /
@@ -855,7 +877,7 @@ static void _ap_danger_all(vector<string> &reasons)
         else if (get_player_poisoning() > 0
                  && poison_survival() <= you.hp_max / 3)    st = "heavy poison";
         if (st)
-            reasons.push_back(st);
+            reasons.push_back({"AP_HANDOFF_STATUS", st});
     }
 
     // The fight-model triggers only matter with a real (non-harmless) hostile near.
@@ -873,14 +895,15 @@ static void _ap_danger_all(vector<string> &reasons)
             const double cutoff = e ? atof(e) : (you.hp_max * 0.5);
             const bool enabled = !e || cutoff > 0.0;
             if (enabled && (!fe.winnable || fe.incoming >= cutoff))
-                reasons.push_back(make_stringf("tough pack (%d foes, incoming %.0f/round)",
-                                               fe.pack, fe.incoming));
+                reasons.push_back({"AP_HANDOFF_THREAT",
+                    make_stringf("tough pack (%d foes, incoming %.0f/round)",
+                                 fe.pack, fe.incoming)});
         }
 
         // 5. Nasty / out-of-depth SINGLE foe the fight model rates a likely loss.
         if (_handoff_on("AP_HANDOFF_NASTY") && fe.pack <= 1 && !fe.winnable)
-            reasons.push_back(make_stringf("nasty foe: %s",
-                                           nm->name(DESC_PLAIN).c_str()));
+            reasons.push_back({"AP_HANDOFF_NASTY",
+                make_stringf("nasty foe: %s", nm->name(DESC_PLAIN).c_str())});
     }
 }
 
@@ -890,13 +913,15 @@ static void _ap_danger_all(vector<string> &reasons)
 // trigger (AP_HANDOFF_STUCK) is wired separately into _decide()'s watchdog (it owns the
 // per-level no-progress state) but routes through the SAME handoff path. Thin wrapper
 // over _ap_danger_all so the gate and the FEATURE-8 "safe to resume?" read agree.
-static bool _ap_danger(string *reason)
+// QA-7: optionally also reports the structured trigger code of the first reason.
+static bool _ap_danger(string *reason, string *code = nullptr)
 {
-    vector<string> reasons;
+    vector<ap_danger> reasons;
     _ap_danger_all(reasons);
     if (reasons.empty())
         return false;
-    if (reason) *reason = reasons.front();
+    if (reason) *reason = reasons.front().text;
+    if (code)   *code   = reasons.front().code;
     return true;
 }
 
@@ -1643,6 +1668,10 @@ static dom_json     s_dom_json[AP_NDOM];
 // for a plain Ctrl-D/Ctrl-V refresh, which is not a handoff).
 static string       s_last_dump_body;
 static string       s_pending_handoff_reason;
+// QA-7: the structured trigger code (AP_HANDOFF_*) of the pending handoff, carried
+// alongside s_pending_handoff_reason so handoff.trigger / advice / resume read the
+// stable code instead of re-parsing the prose. Empty for a plain Ctrl-D/Ctrl-V refresh.
+static string       s_pending_handoff_trigger;
 
 // FEATURE-7: session handoff-history. One record appended at EACH handoff (in
 // _ap_handoff), serialized into state.json's "history" key (newest-first) and mirrored
@@ -7383,8 +7412,9 @@ void autopilot_dump_state()
     // (_ap_handoff sets s_pending_handoff_reason then calls dump_state). NOT per-turn:
     // dump_state runs only on handoff / Ctrl-D / Ctrl-V / AP_DUMP_EVERY.
     s_last_dump_body = body;
-    _ap_write_handoff_state(s_pending_handoff_reason);
+    _ap_write_handoff_state(s_pending_handoff_reason, s_pending_handoff_trigger);
     s_pending_handoff_reason.clear();   // consumed; a later plain refresh is not a handoff
+    s_pending_handoff_trigger.clear();
 
     const string log = dir + "decisions.jsonl";
     if (FILE *f = fopen(log.c_str(), "a"))
@@ -7404,9 +7434,11 @@ void autopilot_dump_state()
     //  The file update is silent; watch it in another pane.)
 }
 
-// FEATURE-2: map a handoff reason string to the AP_HANDOFF_* trigger that produced it
-// (the trigger toggles all live in _ap_danger / the stuck watchdog and the reason text
-// is the only thing carried out, so we classify by its content).
+// FEATURE-2 / QA-7: map a handoff reason string to the AP_HANDOFF_* trigger. This is now
+// a FALLBACK only -- the structured trigger code is carried from the trigger site
+// (s_pending_handoff_trigger / ap_danger::code / handoff_record::trigger) and preferred
+// wherever available. Used for restored-from-save history records (which carry their own
+// code) and as a defensive last resort if a code was somehow not set.
 static string _handoff_trigger(const string &reason)
 {
     if (reason.empty())
@@ -7546,29 +7578,33 @@ static string _ap_monsters_json(const vector<mon_proj> &mons)
 // disagree with them. Emits { headline, severity ("info"/"warn"/"danger"), steps[] }.
 // Empty handoff (nothing blocking) -> headline "" / severity "info" / no steps (the
 // dashboard hides the panel).
-static string _ap_advice_json(const string &reason,
-                              const vector<string> &blocking,
+static string _ap_advice_json(const string &trigger,
+                              const vector<ap_danger> &blocking,
                               const vector<mon_proj> &mons,
                               const ap_kit &kit)
 {
-    // A trigger is "active" if it shows in resume.still_blocking OR in the handoff reason
-    // (the stuck trigger is wired separately into the watchdog, not into _ap_danger_all,
-    // so it reaches us only via `reason`).
-    auto active = [&](const char *needle) {
-        for (const string &b : blocking)
-            if (b.find(needle) != string::npos) return true;
-        return !reason.empty() && reason.find(needle) != string::npos;
+    // QA-7: a trigger is "active" if its STRUCTURED code (no prose substring matching)
+    // shows in resume.still_blocking OR is the carried handoff trigger code (the stuck
+    // trigger is wired separately into the watchdog, so it reaches us only via `trigger`).
+    auto active = [&](const char *code) {
+        for (const ap_danger &b : blocking)
+            if (b.code == code) return true;
+        return trigger == code;
     };
-    const bool low_hp     = active("HP ") && active("<=");
-    const bool mesmerised = active("mesmerised");
-    const bool confused   = active("confused");
-    const bool paralysed  = active("paralysed");
-    const bool petrify    = active("petrifying") || active("petrified");
-    const bool poison     = active("poison");
-    const bool uniq       = active("unique");
-    const bool pack       = active("tough pack");
-    const bool nasty      = active("nasty foe");
-    const bool stuck      = active("stuck");
+    const bool low_hp     = active("AP_HANDOFF_HP_PCT");
+    const bool uniq       = active("AP_HANDOFF_UNIQUE");
+    const bool pack       = active("AP_HANDOFF_THREAT");
+    const bool nasty      = active("AP_HANDOFF_NASTY");
+    const bool stuck      = active("AP_HANDOFF_STUCK");
+    // Status SUBTYPE (confused/mesmerised/poison/paralysed/petrify) is finer than the
+    // single AP_HANDOFF_STATUS code, so read live player state directly -- robust and
+    // exact, no prose parsing. Gated on the STATUS trigger being what blocks us.
+    const bool status     = active("AP_HANDOFF_STATUS");
+    const bool mesmerised = status && you.beheld();
+    const bool confused   = status && you.confused();
+    const bool paralysed  = status && you.paralysed();
+    const bool petrify    = status && (you.petrifying() || you.petrified());
+    const bool poison     = status && get_player_poisoning() > 0;
 
     const mon_proj *top = mons.empty() ? nullptr : &mons[0];
     const bool lose_top  = top && !strcmp(top->verdict, "lose");
@@ -7810,7 +7846,7 @@ static string _ap_spawns_json(bool *truncated, int *total)
 // projection table (s_dom_json, filled by _render_domain) prints. Hand-rolled JSON
 // (no deps); every string runs through _json_str. Written only on handoff / Ctrl-D /
 // Ctrl-V / AP_DUMP_EVERY -- never per turn -- so its cost is irrelevant to pacing.
-static void _ap_write_handoff_state(const string &reason)
+static void _ap_write_handoff_state(const string &reason, const string &trigger)
 {
     const char *dbg_env = getenv("CRAWL_AP_DEBUG_DIR");
     string dir = dbg_env ? dbg_env : "../../util/ap_tests/.debug";
@@ -7830,14 +7866,33 @@ static void _ap_write_handoff_state(const string &reason)
     // set of triggers still blocking resume. No second scan / no drift between panels.
     const vector<mon_proj> mons     = _ap_collect_monsters();
     const ap_kit           kit      = _ap_collect_kit();
-    vector<string>         blocking;
+    vector<ap_danger>      blocking;
     _ap_danger_all(blocking);
+    // QA-7: the trigger code of THIS handoff -- prefer the structured code carried from
+    // the trigger site; fall back to classifying the prose only if none was set.
+    const string trig = !trigger.empty() ? trigger : _handoff_trigger(reason);
+    // QA-1: the stuck/no-progress trigger (AP_HANDOFF_STUCK) lives in _decide()'s watchdog,
+    // NOT in _ap_danger_all (it needs per-level no-progress state the read-only re-eval
+    // can't reconstruct). So at a STUCK handoff `blocking` is empty -> resume would falsely
+    // read safe=true. Inject it here so resume.safe=false + still_blocking=[the stuck
+    // reason] at the handoff moment (matching FEATURE-8: "at a handoff still_blocking
+    // contains the trigger that fired"). A later clean Ctrl-D refresh carries no trigger,
+    // so resume correctly flips green once the player has made progress.
+    if (trig == "AP_HANDOFF_STUCK")
+    {
+        bool present = false;
+        for (const ap_danger &b : blocking)
+            if (b.code == "AP_HANDOFF_STUCK") { present = true; break; }
+        if (!present)
+            blocking.push_back({"AP_HANDOFF_STUCK",
+                reason.empty() ? string("stuck: no progress") : reason});
+    }
 
     string j = "{";
 
-    // -- meta --
+    // -- meta -- (QA-6: `ts` dropped -- it was just you.num_turns again, not a wall-clock
+    // timestamp, and was shown twice on the dashboard. `turn` is the single source.)
     j += "\"meta\":{";
-    j += make_stringf("\"ts\":%d,", you.num_turns);
     j += "\"place\":" + _json_str(here.describe()) + ",";
     j += make_stringf("\"turn\":%d,", you.num_turns);
     j += make_stringf("\"seed\":%llu,", (unsigned long long) crawl_state.seed);
@@ -7848,7 +7903,7 @@ static void _ap_write_handoff_state(const string &reason)
     j += "\"handoff\":{";
     j += make_stringf("\"active\":%s,", s_active ? "true" : "false");
     j += "\"reason\":" + _json_str(reason) + ",";
-    j += "\"trigger\":" + _json_str(_handoff_trigger(reason)) + ",";
+    j += "\"trigger\":" + _json_str(trig) + ",";
     j += "\"status_flags\":{";
     j += make_stringf("\"mesmerised\":%s,", you.beheld() ? "true" : "false");
     j += make_stringf("\"confused\":%s,",   you.confused() ? "true" : "false");
@@ -7879,18 +7934,19 @@ static void _ap_write_handoff_state(const string &reason)
         for (size_t i = 0; i < blocking.size(); ++i)
         {
             if (i) j += ",";
-            j += _json_str(blocking[i]);
+            j += _json_str(blocking[i].text);
         }
         j += "],";
         j += make_stringf("\"evaluated_at_turn\":%d", you.num_turns);
         j += "},";
     }
 
-    // -- advice (FEATURE-10): the recommended-action synthesis. Built from the trigger(s)
-    // in `blocking` (+ the handoff `reason` for the stuck trigger), the top monster
-    // (mons[0]) + its verdict, and the escape-kit counts -- the SAME data the resume /
-    // monsters[] / kit{} keys serialize, so it can never contradict them. --
-    j += "\"advice\":" + _ap_advice_json(reason, blocking, mons, kit) + ",";
+    // -- advice (FEATURE-10): the recommended-action synthesis. Built from the structured
+    // trigger code(s) in `blocking` (+ the carried handoff `trig` for the stuck trigger,
+    // which is injected into `blocking` above), the top monster (mons[0]) + its verdict,
+    // and the escape-kit counts -- the SAME data the resume / monsters[] / kit{} keys
+    // serialize, so it can never contradict them. QA-7: reads structured codes, not prose.
+    j += "\"advice\":" + _ap_advice_json(trig, blocking, mons, kit) + ",";
 
     // -- projection (structured benefit-projection tables, same numbers as the text dump) --
     j += "\"projection\":[";
@@ -8103,13 +8159,15 @@ static string _ap_top_threat()
 // FEATURE-7: append one record to the session handoff-history at each handoff, then
 // persist (the per-turn _persist_ap_state stops once s_active=false, so mirror NOW so
 // the timeline rides into the save). Capped to the last AP_HISTORY_CAP records.
-static void _ap_history_push(const string &reason)
+static void _ap_history_push(const string &reason, const string &trigger)
 {
     handoff_record r;
     r.turn       = you.num_turns;
     r.place      = level_id::current().describe();
     r.reason     = reason;
-    r.trigger    = _handoff_trigger(reason);
+    // QA-7: prefer the structured trigger code carried from the trigger site; fall back
+    // to classifying the prose only if none was provided.
+    r.trigger    = !trigger.empty() ? trigger : _handoff_trigger(reason);
     r.hp         = you.hp;
     r.mhp        = you.hp_max;
     r.hp_pct     = you.hp_max > 0 ? (you.hp * 100) / you.hp_max : 0;
@@ -8123,18 +8181,20 @@ static void _ap_history_push(const string &reason)
 
 // COPILOT HANDOFF (FEATURE-1): disengage, tell the player why, and leave a hook for
 // the dashboard state.json. Resume is manual only (Ctrl-A => autopilot_toggle).
-static void _ap_handoff(const string &reason)
+static void _ap_handoff(const string &reason, const string &trigger)
 {
     s_active = false;
     // FEATURE-7: record this handoff in the session timeline before the state.json write.
-    _ap_history_push(reason);
+    _ap_history_push(reason, trigger);
     if (crawl_state.io_inited)
         mprf(MSGCH_PLAIN, "⏸ Copilot paused: %s", reason.c_str());
-    // FEATURE-2: carry the handoff reason into the next dump, then refresh latest.txt AND
-    // state.json in one pass. autopilot_dump_state() consumes s_pending_handoff_reason
-    // when it writes state.json (and clears it), so a later plain Ctrl-D refresh records
-    // reason="". (dump_state never calls back into _ap_handoff -- no recursion.)
-    s_pending_handoff_reason = reason;
+    // FEATURE-2 / QA-7: carry the handoff reason AND its structured trigger code into the
+    // next dump, then refresh latest.txt AND state.json in one pass. autopilot_dump_state()
+    // consumes s_pending_handoff_reason/_trigger when it writes state.json (and clears
+    // them), so a later plain Ctrl-D refresh records reason/trigger="". (dump_state never
+    // calls back into _ap_handoff -- no recursion.)
+    s_pending_handoff_reason  = reason;
+    s_pending_handoff_trigger = trigger;
     autopilot_dump_state();
     // Headless evidence: record the handoff to the telemetry stream.
     if (FILE *f = _telem_file())
@@ -8155,6 +8215,37 @@ command_type autopilot_next_command()
     const command_type r = _decide();
     s_decide_cpu += _cpu() - t0;
     return r;
+}
+
+// QA-2: bound the post-handoff idle spin on an UNATTENDED (-autopilot) run. After a
+// handoff the copilot is disengaged (s_active=false) and there is no human to press
+// Ctrl-A, so the main loop reads input that never comes -- on EOF it re-issues an
+// invalid command forever, emitting "Unknown command" each iteration WITHOUT advancing
+// you.num_turns (so CRAWL_AP_MAX_TURNS, which checks num_turns, never trips). That floods
+// the runlog (MBs of identical spam) and never self-terminates. Called from main.cc's
+// _get_next_cmd() each loop iteration; counts consecutive idle iterations and, past a
+// cap (CRAWL_AP_IDLE_CAP, default 200), terminates CLEANLY through _autopilot_terminate
+// (which emits the SAME TERMINATE end-state runlog dump -- so QA-10 is fixed too). Inert
+// in an interactive session: s_unattended is set only by the -autopilot CLI flag, never
+// by the Ctrl-A toggle, so a real human's pause is never force-quit.
+void autopilot_idle_after_handoff()
+{
+    if (!s_unattended || s_active)
+    {
+        s_idle_after_handoff = 0;   // reset while engaged (defensive; not reached when active)
+        return;
+    }
+    _runlog_install_tee();          // ensure the tee is live so TERMINATE lands in the runlog
+    const char *e = getenv("CRAWL_AP_IDLE_CAP");
+    const int cap = e ? atoi(e) : 200;
+    if (cap > 0 && ++s_idle_after_handoff >= cap)
+    {
+        _autopilot_terminate("handoff-idle (no human to resume)");
+        // _autopilot_terminate only calls game_ended() in headless mode; for an
+        // unattended run that is NOT headless, force the same clean exit so the process
+        // can never spin on EOF. (In headless mode the call above already never returns.)
+        game_ended(game_exit::leave, "autopilot handoff-idle: no human to resume");
+    }
 }
 
 static command_type _decide()
@@ -8486,14 +8577,14 @@ static command_type _decide()
     command_type result;
     command_type c;
     const char *pol;
-    string dreason;
+    string dreason, dcode;
     // COPILOT DANGER GATE (FEATURE-1): pre-empts the WHOLE policy chain. A hostile
     // unique / low HP / status affliction / tough pack / nasty foe hands the keyboard
     // back to the player instead of acting autonomously. Runs above survival so we
     // pause (player resolves) rather than auto-quaff/teleport into a dangerous spot.
-    if (s_active && _ap_danger(&dreason))
+    if (s_active && _ap_danger(&dreason, &dcode))
     {
-        _ap_handoff(dreason);
+        _ap_handoff(dreason, dcode);   // QA-7: carry the structured trigger code
         result = CMD_NO_CMD, pol = "handoff";
     }
     else if ((c = _policy_survival()) != CMD_NO_CMD)
@@ -8509,7 +8600,8 @@ static command_type _decide()
         {
             _ap_handoff(doomed ? (bezotted() ? "stuck: bezotted"
                                              : "stuck: no progress (level-cap)")
-                               : "stuck: no progress");
+                               : "stuck: no progress",
+                        "AP_HANDOFF_STUCK");   // QA-7: structured trigger code
             result = CMD_NO_CMD, pol = "handoff";
         }
         else

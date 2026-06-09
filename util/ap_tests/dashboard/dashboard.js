@@ -28,10 +28,17 @@ async function tick() {
     const h = data.handoff || {};
     const k = data.kit && data.kit.summary || {};
     const adv = data.advice || {};
+    const res = data.resume || {};
+    // QA-5: fold the live-data panels (monsters/projection/spawns/resume) into the
+    // change-detect signature so a same-turn Ctrl-D refresh that moves only those
+    // (turn/reason unchanged) still repaints instead of showing stale panels.
     const sig = [m.turn, m.seed, h.active, h.reason,
                  (data.history || []).length, (data.latest_txt || '').length,
                  k.escape_options, k.heal_options,
-                 adv.headline, (adv.steps || []).length].join('|');
+                 adv.headline, (adv.steps || []).length,
+                 (data.monsters || []).length, (data.projection || []).length,
+                 (data.spawns || []).length, res.safe,
+                 (res.still_blocking || []).length].join('|');
     if (sig !== lastSig) {
       lastSig = sig;
       render(data);
@@ -115,9 +122,11 @@ function renderHandoff(d) {
     }
   }
 
+  // QA-6: `ts` dropped -- it was just num_turns again (not a wall-clock timestamp) and
+  // duplicated `turn`. The live clock is shown in the connection status line.
   $('meta').innerHTML = [
     field('place', m.place), field('turn', m.turn),
-    field('seed', m.seed), field('ts', m.ts),
+    field('seed', m.seed),
   ].join('');
 
   // HP bar, color-coded by pct.
