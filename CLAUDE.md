@@ -95,9 +95,10 @@ used). Tune by hand against live play, not the frozen suite.
   `safe==false` + `still_blocking` lists every trigger still firing (at a handoff it contains the
   trigger that fired); after the player clears the threat and presses Ctrl-D a clean re-eval yields
   `safe==true,still_blocking==[]`. Drives the dashboard panel-1 GREEN/RED sub-banner · **`projection`** (array of the 10 benefit-projection domains, each
-  {domain,kind,yardstick,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
+  {domain,kind,metric,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
-  match) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags}` · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
+  match. **FEATURE-6: `metric` (was `yardstick`) = `"spawn-weighted vs <branch:depth> (N spawns)"`** — the
+  dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr}` (dieR `"inf"` when nothing can hurt us); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
   **`history`** (FEATURE-7, DONE) — session handoff-history: an in-memory `vector<handoff_record>`
   (cap 200) appended once per handoff in `_ap_handoff` (`_ap_history_push`), serialized NEWEST-FIRST
   as `[{turn,place,reason,trigger,hp,mhp,hp_pct,top_threat}]` (`top_threat` = most-dangerous LOS
@@ -143,8 +144,10 @@ used). Tune by hand against live play, not the frozen suite.
   kit** (DONE — FEATURE-9: reads the `kit` key; a readiness line GREEN if `has_emergency` else RED
   ("N escape options · M heal · teleport: yes/no"), then grouped Heal / Escape / Buff / Wands /
   Unidentified count rows; escape wands flagged); (3) **gear/skill
-  projection tables**; (4) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
-  / verdict per hostile in LOS); (5) **branch spawn table** (DONE — spawnable monsters at this
+  projection tables** (FEATURE-6: header shows the spawn-weighted metric `spawn-weighted vs <branch:depth>`,
+  no more "yardstick"); (4) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
+  / verdict per hostile in LOS, with a FEATURE-6 LOS-AGGREGATE header from `monsters_meta`: clear-all
+  rounds · die-in rounds vs combined incoming · total incoming/our DPR); (5) **branch spawn table** (DONE — spawnable monsters at this
   `branch:depth` + normalized engine weight bar + band + HD, from DCSS `mon-pick` population
   tables via `spawn_weights_at`); (6) **handoff history** (DONE — FEATURE-7: reverse-chronological
   timeline of every pause this session: # / turn / place / reason / color-coded trigger chip / HP /
@@ -325,12 +328,26 @@ cleanly, never suicides) → **`stair_first`**
   an orthogonal step. `peel_herd` also picks only a `_nearest_reachable_feat` stair (one engine
   `fill_travel_point_distance` flood) so it never steps toward a walled-off stair.
 
-- **Monotonic-depth archetype (`_depth_archetype`):** the gear/skill yardstick is keyed to the DEEPEST
-  level reached in the branch, not the momentary one — stairdancing/nibbling across a depth band (D:7
-  WOLF↔D:8 TROLL) no longer flips the projected-best gear each crossing (was 8× ring + plate/scale-mail
-  swaps on D:8). **Skill switcher has hysteresis** (`AP_SKILL_MARGIN`, default 1.5): keep the current
-  focus until another skill beats it by the margin, so XP concentrates to a breakpoint instead of
-  thrashing Axes/Fighting/Dodging (the split-XP low-accuracy death — missed a 16-HP iguana at D:3).
+- **Spawn-weighted whole-level metric (FEATURE-6, `_spawn_population`):** the gear/skill metric is no
+  longer scored vs ONE curated archetype monster — dieR/killR are EXPECTED VALUES over the level's
+  SPAWN POPULATION. For every monster that can spawn at the current `branch:depth` (the engine
+  `mon-pick spawn_weights_at()` table, reused from FEATURE-5) we compute our per-monster dieR_m /
+  killR_m with the same RNG-free fight model, multiply by its normalized spawn probability p_m, and
+  SUM: `killR = Σ p_m·killR_m`, `dieR = Σ p_m·dieR_m` ("how do I stand vs this whole level"). This
+  drives `_proj_score` for ALL domains. **Keying is still MONOTONIC-DEEPEST** (the population is built
+  at the deepest depth reached in the branch, cached per `(branch,depth)`), so stairdancing across a
+  depth band does not flip the tables — exactly as the old archetype. **PERF CAP:** keep the smallest
+  prefix covering ≥95% of the spawn weight (table is sorted most-likely-first) with a hard `SPAWN_MAX=24`
+  backstop; the dropped rare tail is renormalized away (`SPAWN_COVER`/`SPAWN_MAX` in `_spawn_population`).
+  Per-monster `dieR_m`/`killR_m` are capped MONOTONICALLY via `min(999, …)` (NOT the old
+  `inc>eps ? hp/inc : 999` branch, which is discontinuous and, averaged over a population, let a
+  near-harmless borderline monster's cliff-crossing inject a phantom identical metric jump that tied
+  unrelated skills). **Skill switcher has hysteresis** (`AP_SKILL_MARGIN`, default 1.5): keep the
+  current focus until another skill beats it by the margin, so XP concentrates to a breakpoint instead
+  of thrashing Axes/Fighting/Dodging (the split-XP low-accuracy death — missed a 16-HP iguana at D:3).
+  NB: vs a whole-level expectation a well-developed MiFi that already one-shots most spawns (tiny killR)
+  correctly values marginal SURVIVAL — so the favoured skill can shift offense→defence relative to the
+  old single-archetype metric; this is the intended new behaviour, not churn (acting stays stable).
 
 - **Explore = the engine's own `CMD_EXPLORE` only** (greedy: visits + grabs item piles, routes
   natively). A level is marked **`cleared`** when autoexplore reports "Done exploring." (a zero-turn
@@ -347,8 +364,10 @@ cleanly, never suicides) → **`stair_first`**
   **enumerate → project → score → render → act** (`AP_DOMAINS[]`, `_enumerate_domain`/`_project_cand`/
   `_render_domain`/`_recompute_all_domains`). Shared stat vector `proj_stats` + one scorer `_proj_score`
   = `w_surv·ΔdieR + w_kill·ΔkillR + w_res·net-new-resist` (weights `AP_W_SURVIVE`/`AP_W_KILL`/`AP_W_RESIST`
-  = 1/20/0.5; the old `AP_SKW_*`/`AP_ARM_*` names still work as aliases). dieR = HP/archetype-incoming-DPR
-  at our defences; killR = archetype-HP/our-DPR; both vs a curated depth archetype.
+  = 1/20/0.5; the old `AP_SKW_*`/`AP_ARM_*` names still work as aliases). **dieR/killR are SPAWN-WEIGHTED
+  whole-level expectations (FEATURE-6):** dieR = `Σ p_m·(HP/incoming-DPR_m)`, killR = `Σ p_m·(HP_m/our-DPR_m)`
+  summed over the level's spawnable monsters at our defences (see `_spawn_population` above) — NOT a single
+  curated archetype.
   - **Projection mechanism per domain:** skills inject +N skill-points (`_project_skill`); armour +
     weapon **content-swap** the worn/wielded `item_def` in place, read the engine getters, restore
     (exact, RNG-free; analytic AC/EV/SH for empty armour slots). A **two-hander** drops the offhand, so
@@ -367,8 +386,8 @@ cleanly, never suicides) → **`stair_first`**
     spare per base type (pack = equipped gear only; re-materialise on demand). Skills "act" by setting
     100% training to the winner. Caches refresh after each act. `AP_NO_ARMOR_PROJ` keeps the tables but
     stops the acting; `AP_NO_AUTO_SKILLS` reverts skills to engine training.
-  - **Table:** one shared `-- BENEFIT PROJECTION (yardstick …; w_surv/kill/res = …) [known: N id + M unid] --`
-    header, then one aligned, headered block per domain. The **currently-worn/wielded piece(s) are listed
+  - **Table:** one shared `-- BENEFIT PROJECTION (spawn-weighted vs <branch:depth>, N spawns; w_surv/kill/res = …) [known: N id + M unid] --`
+    header (FEATURE-6 — the old single-archetype "yardstick" wording is gone), then one aligned, headered block per domain. The **currently-worn/wielded piece(s) are listed
     as `[worn]` rows** (added in `_enumerate_domain`, excluded from winner selection) — NOT named in the
     title — so the baseline is a row alongside the alternatives. The acted winner is marked `<- would train`
     / `would wear` / `would wield`. **Jewel tables** show `AC EV dieR killR score`, each col the ring's

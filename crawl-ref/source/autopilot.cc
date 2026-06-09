@@ -1103,38 +1103,9 @@ static double _our_dpr_vs_adj(int ac, int ev, int dstr, int ddex, int dslay)
     return swings * hit * _post_ac(_perhit_damage_adj(dstr, ddex, dslay), ac);
 }
 
-// CURATED depth -> representative NON-UNIQUE MELEE archetype (the yardstick we score
-// defensive skills against; melee-only is principled -- AC/EV/SH don't help vs the
-// AC/EV-ignoring caster output). Tunable here.
-static monster_type _depth_archetype()
-{
-    const level_id here = level_id::current();
-    if (here.branch == BRANCH_LAIR)
-        return MONS_DEATH_YAK;
-    // COMMON, MELEE, MODERATE per-hit threats that escalate with depth (deliberately
-    // NOT the rare/huge-hit ogres/giants -- a single lucky big tick over-weights
-    // defence). Each gives killR headroom (HP) + non-trivial incoming so both the
-    // survive and kill terms stay meaningful. The dump's yardstick line shows them.
-    //
-    // MONOTONIC DEPTH: gear/skill projection is a forward investment for pushing DEEPER,
-    // so value it against the DEEPEST level reached in this branch -- NOT whatever level we
-    // momentarily stand on. Without this, stairdancing/nibbling across a depth-band boundary
-    // (D:7 WOLF <-> D:8 TROLL) flips the projected-best gear every crossing, so the equip
-    // policy ping-pongs rings/body-armour back and forth (observed: 8x +4-protection<->+6-
-    // strength ring swaps + plate<->scale-mail churn on D:8 while nibbling D:7-D:9). The
-    // per-recompute swap-gain is antisymmetric ONLY for a fixed archetype; a changing
-    // archetype made both swap directions read positive. A high-water depth never downgrades
-    // on ascent, so the winner re-tunes only on genuine progress -- the churn cannot recur.
-    static int high[NUM_BRANCHES] = {0};
-    if (here.depth > high[here.branch]) high[here.branch] = here.depth;
-    const int d = high[here.branch];     // deepest reached in this branch (D:n for the Dungeon)
-    if (d <= 2)  return MONS_GNOLL;          // 13 HP, d6
-    if (d <= 4)  return MONS_ORC_WARRIOR;    // 28 HP, d12
-    if (d <= 7)  return MONS_WOLF;           // 22 HP, d12, fast
-    if (d <= 10) return MONS_TROLL;          // 38 HP, 3 x ~17
-    return MONS_DEEP_TROLL;                  // 55 HP, 3 x ~22
-}
-
+// FEATURE-6: a per-monster combat profile (the building block of the spawn-weighted
+// whole-level metric -- see _spawn_population below). One spawnable monster's class-data
+// stats; the metric sums these over the level's spawn population weighted by spawn chance.
 struct archetype_info
 {
     monster_type mt = MONS_PROGRAM_BUG;
@@ -1144,7 +1115,7 @@ struct archetype_info
 // Expected AC from the BODY ARMOUR a monster actually spawns wearing (mon-gear.cc
 // make_mons_armour). The class-data AC (me->AC) is 0 for armour-deriving humanoids
 // -- e.g. orc warrior, AC 0 in mon-data but it always spawns in chain mail/plate --
-// so without this bump the yardstick is unrealistically soft: monster::armour_bonus
+// so without this bump the metric is unrealistically soft: monster::armour_bonus
 // adds property(armour, PARM_AC)+plus to AC, and with target AC~=0 the _post_ac term
 // gives big-base-damage weapons no advantage, over-rating fast/accurate low-damage
 // weapons (a +N hand axe out-scoring a war axe). Only types that DO spawn armoured
@@ -1165,17 +1136,17 @@ static int _archetype_worn_ac(monster_type mt)
     }
 }
 
-static archetype_info _archetype()
+static archetype_info _mon_profile(monster_type mt)
 {
     archetype_info a;
-    a.mt = _depth_archetype();
-    const monsterentry *me = get_monster_data(a.mt);
-    a.hp     = max(1, mons_avg_hp(a.mt));
-    a.ac     = (me ? me->AC : 0) + _archetype_worn_ac(a.mt);
+    a.mt = mt;
+    const monsterentry *me = get_monster_data(mt);
+    a.hp     = max(1, mons_avg_hp(mt));
+    a.ac     = (me ? me->AC : 0) + _archetype_worn_ac(mt);
     a.ev     = me ? me->ev : 0;
     a.speed  = (me && me->speed > 0) ? me->speed : 10;
-    a.to_hit = mon_to_hit_base(mons_class_hit_dice(a.mt),
-                               mons_class_flag(a.mt, M_FIGHTER));
+    a.to_hit = mon_to_hit_base(mons_class_hit_dice(mt),
+                               mons_class_flag(mt, M_FIGHTER));
     return a;
 }
 
@@ -1214,14 +1185,127 @@ static double _archetype_incoming_dpr_def(const archetype_info &a, int my_ac,
     const double cadence = a.speed / 10.0;
     return cadence * hit * (1.0 - block) * per_round;
 }
-static double _archetype_incoming_dpr(const archetype_info &a)
+// =====================  FEATURE-6: SPAWN-WEIGHTED METRIC  ==================
+// killR/dieR are EXPECTED VALUES over the level's spawn population, not a single curated
+// archetype: for every monster that can spawn at the current branch:depth (the engine
+// mon-pick spawn_weights_at table) we compute our per-monster killR_m / dieR_m with the
+// same RNG-free fight model, multiply by its normalized spawn probability p_m, and SUM:
+//     killR = Σ p_m * killR_m      dieR = Σ p_m * dieR_m
+// "how do I stand against this whole level". This drives _proj_score for ALL domains
+// (skills / armour / weapon / jewellery). MONOTONIC DEPTH is preserved (the population is
+// keyed to the DEEPEST level reached in the branch, not the momentary one) so stairdancing
+// across a depth band does not flip the projected-best gear -- exactly as the old archetype.
+struct spawn_pop
 {
-    return _archetype_incoming_dpr_def(a, you.armour_class_scaled(100) / 100,
-                                       you.evasion_scaled(100),
-                                       player_shield_class(1, false));
+    branch_type branch = NUM_BRANCHES;
+    int    depth = 0;
+    string place;                      // "D:8" etc -- the table header label
+    vector<archetype_info> mons;       // each spawnable monster's combat profile
+    vector<double>         p;          // normalized spawn probability, parallel to mons (Σ=1)
+    bool   valid = false;
+};
+
+// PERF CAP: the spawn table has a long rare tail that barely moves an expectation but adds
+// a per-candidate inner-loop iteration. Keep the smallest prefix (the table is sorted most-
+// likely-first) covering >= SPAWN_COVER of the total weight, with a hard SPAWN_MAX backstop;
+// the dropped tail's mass is redistributed proportionally by renormalizing the kept prefix.
+static const double SPAWN_COVER = 0.95;
+static const size_t SPAWN_MAX   = 24;
+
+// The cached spawn population at the branch's deepest-reached depth. Rebuilt only when the
+// (branch, deepest-depth) key changes -- the per-monster class-data stat blocks are constant
+// per level, so we cache them and only our-side offense/defence varies per candidate.
+static const spawn_pop &_spawn_population()
+{
+    static spawn_pop cache;
+    static int high[NUM_BRANCHES] = {0};
+    const level_id here = level_id::current();
+    if (here.branch >= 0 && here.branch < NUM_BRANCHES && here.depth > high[here.branch])
+        high[here.branch] = here.depth;
+    const int d = (here.branch >= 0 && here.branch < NUM_BRANCHES)
+                ? high[here.branch] : here.depth;
+
+    if (cache.valid && cache.branch == here.branch && cache.depth == d)
+        return cache;
+
+    cache = spawn_pop();
+    cache.branch = here.branch;
+    cache.depth  = d;
+    level_id key = here; key.depth = d;
+    cache.place  = key.describe();
+
+    const vector<spawn_weight_entry> sp = spawn_weights_at(key);   // sorted most-likely-first
+    long total_w = 0;
+    for (const spawn_weight_entry &s : sp) total_w += s.weight;
+    if (sp.empty() || total_w <= 0)
+    {
+        // No population data (e.g. a portal/vault with no core spawn list) -- fall back to a
+        // single baseline monster so the metric never divides by an empty set.
+        cache.mons.push_back(_mon_profile(MONS_GNOLL));
+        cache.p.push_back(1.0);
+        cache.valid = true;
+        return cache;
+    }
+    const long cover_w = (long) (SPAWN_COVER * total_w);
+    long kept_w = 0;
+    for (size_t i = 0; i < sp.size() && cache.mons.size() < SPAWN_MAX; ++i)
+    {
+        cache.mons.push_back(_mon_profile(sp[i].mons));
+        cache.p.push_back((double) sp[i].weight);    // un-normalized; renormalized below
+        kept_w += sp[i].weight;
+        if (kept_w >= cover_w)
+            break;
+    }
+    for (double &pv : cache.p) pv /= (double) kept_w;   // renormalize kept prefix so Σp == 1
+    cache.valid = true;
+    return cache;
 }
 
-// One projected skill's before/after stats (raw + survivability vs the archetype).
+// Spawn-weighted dieR: Σ p_m * (hp / incoming_dpr_m at our defences). Per-monster dieR_m is
+// capped at 999 (a foe that effectively cannot hurt us). The cap is applied MONOTONICALLY via
+// min() -- NOT the old `inc>eps ? hp/inc : 999` branch, which is discontinuous (just above the
+// threshold hp/inc is ~1700, just below it snaps DOWN to 999). With one substantial archetype
+// that cliff was never near; averaged over a whole spawn population it isn't: a near-harmless
+// monster hovering at the threshold made an EV/AC gain flip it across the cliff -> a phantom
+// identical dieR jump that tied unrelated skills. min() keeps dieR_m non-decreasing in our
+// defences, so capped-harmless monsters are a constant offset (zero delta) and only the foes
+// that can actually hurt us drive the score.
+static double _pop_dieR(const spawn_pop &P, int hp, int my_ac, int my_ev_scaled, int raw_sh)
+{
+    double dieR = 0.0;
+    for (size_t i = 0; i < P.mons.size(); ++i)
+    {
+        const double inc = _archetype_incoming_dpr_def(P.mons[i], my_ac, my_ev_scaled, raw_sh);
+        dieR += P.p[i] * (inc > 0.01 ? min(999.0, (double) hp / inc) : 999.0);
+    }
+    return dieR;
+}
+// Spawn-weighted killR via our EXACT engine offense (skills / weapon / armour paths):
+// Σ p_m * (hp_m / our_dpr_vs(ac_m, ev_m)). Reads live you state, varying only target AC/EV.
+static double _pop_killR(const spawn_pop &P)
+{
+    double killR = 0.0;
+    for (size_t i = 0; i < P.mons.size(); ++i)
+    {
+        const double od = _our_dpr_vs(P.mons[i].ac, P.mons[i].ev);
+        killR += P.p[i] * (od > 0.01 ? min(999.0, (double) P.mons[i].hp / od) : 999.0);
+    }
+    return killR;
+}
+// As _pop_killR, with hypothetical stat/slaying deltas (the jewellery projection path, which
+// mirrors the old _our_dpr_vs_adj usage: str/dex come through a base_stats bump, slaying here).
+static double _pop_killR_adj(const spawn_pop &P, int dstr, int ddex, int dslay)
+{
+    double killR = 0.0;
+    for (size_t i = 0; i < P.mons.size(); ++i)
+    {
+        const double od = _our_dpr_vs_adj(P.mons[i].ac, P.mons[i].ev, dstr, ddex, dslay);
+        killR += P.p[i] * (od > 0.01 ? min(999.0, (double) P.mons[i].hp / od) : 999.0);
+    }
+    return killR;
+}
+
+// One projected skill's before/after stats (raw + survivability vs the spawn population).
 struct skill_benefit
 {
     skill_type sk = SK_NONE;
@@ -1242,7 +1326,7 @@ struct proj_stats
     int    hp = 0, ac = 0, ev = 0, sh = 0;
     double dieR = 0, killR = 0;
 };
-static proj_stats _read_stats(const archetype_info &a)
+static proj_stats _read_stats(const spawn_pop &P)
 {
     proj_stats s;
     s.dpr = _our_raw_dpr();
@@ -1251,10 +1335,9 @@ static proj_stats _read_stats(const archetype_info &a)
     s.ac  = you.armour_class_scaled(100) / 100;
     s.ev  = you.evasion_scaled(100) / 100;
     s.sh  = player_displayed_shield_class();
-    const double inc = _archetype_incoming_dpr(a);     // incoming at our LIVE defences
-    const double od  = _our_dpr_vs(a.ac, a.ev);
-    s.dieR  = inc > 0.01 ? s.hp / inc : 999.0;
-    s.killR = od  > 0.01 ? a.hp / od  : 999.0;
+    s.dieR  = _pop_dieR(P, s.hp, s.ac, you.evasion_scaled(100),
+                        player_shield_class(1, false));   // spawn-weighted, LIVE defences
+    s.killR = _pop_killR(P);
     return s;
 }
 
@@ -1265,7 +1348,7 @@ static proj_stats _read_stats(const archetype_info &a)
 // raises melee damage; dexterity raises EV and dex-weapon damage. Flat AC/EV (rings of
 // protection/evasion -- not stats) and slaying (+dam & +to-hit) are added as deltas. The
 // base-stat bump is restored before returning. RNG-free (evasion_scaled(100) is exact).
-static proj_stats _stats_with_jewel(const archetype_info &a,
+static proj_stats _stats_with_jewel(const spawn_pop &P,
         int dstr, int ddex, int dac, int dev, int dslay)
 {
     const int8_t s0 = you.base_stats[STAT_STR];
@@ -1284,10 +1367,8 @@ static proj_stats _stats_with_jewel(const archetype_info &a,
     s.ev  = ev_scaled / 100;            // integer EV for display
     s.sh  = player_displayed_shield_class();
     const int sh_raw = player_shield_class(1, false);
-    const double inc = _archetype_incoming_dpr_def(a, s.ac, ev_scaled, sh_raw);
-    const double od  = _our_dpr_vs_adj(a.ac, a.ev, 0, 0, dslay);   // str/dex via base_stats
-    s.dieR  = inc > 0.01 ? s.hp / inc : 999.0;
-    s.killR = od  > 0.01 ? a.hp / od  : 999.0;
+    s.dieR  = _pop_dieR(P, s.hp, s.ac, ev_scaled, sh_raw);
+    s.killR = _pop_killR_adj(P, 0, 0, dslay);   // str/dex via the base_stats bump above
 
     you.base_stats[STAT_STR] = s0;
     you.base_stats[STAT_DEX] = d0;
@@ -1350,14 +1431,14 @@ static unsigned int _project_xp_n()
 
 // Project +N skill-points into ONE skill: recompute every stat via real engine
 // getters, then RESTORE skill_points + cached level. Read-only net effect.
-static skill_benefit _project_skill(skill_type sk, const archetype_info &a,
+static skill_benefit _project_skill(skill_type sk, const spawn_pop &P,
                                     unsigned int N)
 {
     skill_benefit b;
     b.sk = sk;
     b.cur_level = you.skill(sk, 10, true) / 10.0;
     {
-        const proj_stats sc = _read_stats(a);
+        const proj_stats sc = _read_stats(P);
         b.dpr_cur=sc.dpr; b.acc_cur=sc.acc; b.hp_cur=sc.hp; b.ac_cur=sc.ac;
         b.ev_cur=sc.ev; b.sh_cur=sc.sh; b.die_cur=sc.dieR; b.kill_cur=sc.killR;
     }
@@ -1369,7 +1450,7 @@ static skill_benefit _project_skill(skill_type sk, const archetype_info &a,
 
     b.proj_level = you.skill(sk, 10, true) / 10.0;
     {
-        const proj_stats sp = _read_stats(a);
+        const proj_stats sp = _read_stats(P);
         b.dpr_proj=sp.dpr; b.acc_proj=sp.acc; b.hp_proj=sp.hp; b.ac_proj=sp.ac;
         b.ev_proj=sp.ev; b.sh_proj=sp.sh; b.die_proj=sp.dieR; b.kill_proj=sp.killR;
     }
@@ -1437,14 +1518,14 @@ static void _maybe_switch_skill()
 {
     if (getenv("AP_NO_AUTO_SKILLS") || !you.on_current_level)
         return;
-    const archetype_info a = _archetype();
+    const spawn_pop &P = _spawn_population();
     const unsigned int N = _project_xp_n();
     static skill_type s_last_focus = SK_NONE;
     skill_type best = SK_NONE;
     double bestscore = -1e18, cur_score = -1e18;
     for (skill_type s : _allowed_skills())
     {
-        const double sc = _skill_score(_project_skill(s, a, N));
+        const double sc = _skill_score(_project_skill(s, P, N));
         if (sc > bestscore) { bestscore = sc; best = s; }
         if (s == s_last_focus) cur_score = sc;
     }
@@ -1484,7 +1565,7 @@ static void _maybe_switch_skill()
 // ===========================================================================
 // ARMOR-BENEFIT PROJECTION + AUTO-FETCH/EQUIP
 // (spec: docs/superpowers/specs/2026-06-04-armor-benefit-projection-design.md)
-// Same yardstick + dieR survivability translation as the skill projection. For
+// Same spawn-weighted metric + dieR survivability translation as the skill projection. For
 // every armour slot, enumerate the realistic candidate pieces we KNOW exist
 // anywhere in the dungeon (stash tracker, minus shop stock + inventory), project
 // equipping each (AC/EV/SH via the engine getters), pick a per-slot winner, render
@@ -1556,17 +1637,18 @@ struct arm_proj
     double score = 0;
 };
 static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
-                                const archetype_info &a, item_def *worn)
+                                const spawn_pop &P, item_def *worn)
 {
     arm_proj p;
     const int hp = get_real_hp(true, false);
-    const double inc_cur = _archetype_incoming_dpr(a);     // live = current defences
     p.ac_cur = you.armour_class_scaled(100) / 100;
     p.ev_cur = you.evasion_scaled(100) / 100;
     p.sh_cur = player_displayed_shield_class();
+    // spawn-weighted dieR at our LIVE defences (the current loadout's whole-level survival)
+    p.dieR_cur = _pop_dieR(P, hp, p.ac_cur, you.evasion_scaled(100),
+                           player_shield_class(1, false));
     const arm_res rw = worn ? _arm_res(*worn) : arm_res();
 
-    double inc_proj;
     if (worn)
     {
         // Borrow the worn slot: overwrite its contents with the candidate, keeping
@@ -1581,7 +1663,8 @@ static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
         p.ac = you.armour_class_scaled(100) / 100;
         p.ev = you.evasion_scaled(100) / 100;
         p.sh = player_displayed_shield_class();
-        inc_proj = _archetype_incoming_dpr(a);
+        p.dieR_proj = _pop_dieR(P, hp, p.ac, you.evasion_scaled(100),
+                                player_shield_class(1, false));   // swapped item is live
         *worn = saved;
     }
     else
@@ -1600,10 +1683,8 @@ static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
         p.ac = ac_plain;
         p.ev = ev_scaled / 100;
         p.sh = raw_sh / 2;                                 // displayed SH
-        inc_proj = _archetype_incoming_dpr_def(a, ac_plain, ev_scaled, raw_sh);
+        p.dieR_proj = _pop_dieR(P, hp, ac_plain, ev_scaled, raw_sh);
     }
-    p.dieR_cur  = inc_cur  > 0.01 ? hp / inc_cur  : 999.0;
-    p.dieR_proj = inc_proj > 0.01 ? hp / inc_proj : 999.0;
 
     const arm_res rc = _arm_res(cand);
     p.rnew.rf = max(0, rc.rf - rw.rf); p.rnew.rc = max(0, rc.rc - rw.rc);
@@ -1619,7 +1700,7 @@ static arm_proj _project_armour(const item_def &cand, equipment_slot slot,
 // Project wielding `cand` (a melee weapon): content-swap the wielded item, read our
 // offense via the live getters, restore. A TWO-HANDER drops the offhand, so when a shield
 // is worn we analytically zero its SH and add back its EV penalty before computing dieR.
-static proj_stats _project_weapon_stats(const item_def &cand, const archetype_info &a,
+static proj_stats _project_weapon_stats(const item_def &cand, const spawn_pop &P,
                                         item_def *wielded)
 {
     proj_stats s;
@@ -1637,8 +1718,7 @@ static proj_stats _project_weapon_stats(const item_def &cand, const archetype_in
         *wielded = tmp;
         s.dpr = _our_raw_dpr();
         s.acc = _our_to_hit_pool();
-        const double od = _our_dpr_vs(a.ac, a.ev);
-        s.killR = od > 0.01 ? a.hp / od : 999.0;
+        s.killR = _pop_killR(P);          // spawn-weighted, with the candidate weapon live
         *wielded = saved;
     }
     else
@@ -1646,8 +1726,7 @@ static proj_stats _project_weapon_stats(const item_def &cand, const archetype_in
         // Currently unarmed: no item_def to swap. Leave DPR/killR at current (no exact
         // projection) -- rare for our MiFi; the act-policy will still wield via fallback.
         s.dpr = _our_raw_dpr();
-        const double od = _our_dpr_vs(a.ac, a.ev);
-        s.killR = od > 0.01 ? a.hp / od : 999.0;
+        s.killR = _pop_killR(P);
     }
 
     // Defences: unchanged unless we drop a shield for a 2-hander.
@@ -1661,8 +1740,7 @@ static proj_stats _project_weapon_stats(const item_def &cand, const archetype_in
         raw_sh = max(0, raw_sh); ev_scaled = max(0, ev_scaled);
     }
     s.ac = ac; s.ev = ev_scaled/100; s.sh = raw_sh/2;
-    const double inc = _archetype_incoming_dpr_def(a, ac, ev_scaled, raw_sh);
-    s.dieR = inc > 0.01 ? s.hp/inc : 999.0;
+    s.dieR = _pop_dieR(P, s.hp, ac, ev_scaled, raw_sh);
     return s;
 }
 
@@ -1937,11 +2015,11 @@ static bool _same_piece(const item_def &x, const item_def &w);          // defin
 // +N skill-points; PK_ARMOUR uses the content-swap/analytic _project_armour. PK_WEAPON
 // uses the content-swap _project_weapon_stats; PK_JEWEL uses the _jewellery_score heuristic.
 static void _project_cand(const proj_domain &dom, proj_cand &c,
-                          const archetype_info &a, unsigned int N, item_def *worn)
+                          const spawn_pop &P, unsigned int N, item_def *worn)
 {
     if (c.kind == PK_SKILL)
     {
-        const skill_benefit b = _project_skill(c.sk, a, N);
+        const skill_benefit b = _project_skill(c.sk, P, N);
         c.cur_level = b.cur_level; c.proj_level = b.proj_level;
         c.cur.dpr=b.dpr_cur; c.cur.acc=b.acc_cur; c.cur.hp=b.hp_cur; c.cur.ac=b.ac_cur;
         c.cur.ev=b.ev_cur; c.cur.sh=b.sh_cur; c.cur.dieR=b.die_cur; c.cur.killR=b.kill_cur;
@@ -1958,7 +2036,7 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
         // the table can show their real SURVIVAL value (dieR) alongside str/other rings
         // (which correctly show no dieR change). Marginal model: this ring's AC/EV added on
         // top of current defences (worn rows skipped -- already included in cur).
-        c.cur  = _read_stats(a);   // live state (with everything currently worn)
+        c.cur  = _read_stats(P);   // live state (with everything currently worn)
         c.proj = c.cur;
         int dstr=0, ddex=0, dac=0, dev=0, dslay=0;
         const bool combat = _jewel_combat_deltas(c.real, dstr, ddex, dac, dev, dslay);
@@ -1971,8 +2049,8 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
             // strength's EV-penalty effect (-> dieR) AND damage (-> killR) are both exact.
             const int mWo = c.worn ? -1 : 0;
             const int mWi = c.worn ?  0 : 1;
-            c.cur  = _stats_with_jewel(a, mWo*dstr, mWo*ddex, mWo*dac, mWo*dev, mWo*dslay);
-            c.proj = _stats_with_jewel(a, mWi*dstr, mWi*ddex, mWi*dac, mWi*dev, mWi*dslay);
+            c.cur  = _stats_with_jewel(P, mWo*dstr, mWo*ddex, mWo*dac, mWo*dev, mWo*dslay);
+            c.proj = _stats_with_jewel(P, mWi*dstr, mWi*ddex, mWi*dac, mWi*dev, mWi*dslay);
         }
         c.heur = _jewellery_score(c.real);
         // HYBRID score: combat rings by the real projection (same dieR+killR units as the
@@ -1983,14 +2061,14 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
     }
     if (c.kind == PK_WEAPON)
     {
-        c.cur  = _read_stats(a);
-        c.proj = _project_weapon_stats(c.disp, a, worn /* = you.weapon() */);
+        c.cur  = _read_stats(P);
+        c.proj = _project_weapon_stats(c.disp, P, worn /* = you.weapon() */);
         c.score = _proj_score(c.cur, c.proj, 0);
         return;
     }
     // PK_ARMOUR: content-swap projection (exact occupied-slot swap; analytic if empty).
-    c.cur = _read_stats(a);
-    const arm_proj p = _project_armour(c.disp, dom.slot, a, worn);
+    c.cur = _read_stats(P);
+    const arm_proj p = _project_armour(c.disp, dom.slot, P, worn);
     c.proj = c.cur;
     c.proj.ac = p.ac; c.proj.ev = p.ev; c.proj.sh = p.sh; c.proj.dieR = p.dieR_proj;
     c.cur.ac = p.ac_cur; c.cur.ev = p.ev_cur; c.cur.sh = p.sh_cur; c.cur.dieR = p.dieR_cur;
@@ -2001,12 +2079,12 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
 
 // Render ONE domain block: a slot/weapon header line, a column header, one row per
 // candidate, the winner marked. Fills `winner` (identified, beats baseline). The shared
-// yardstick line is emitted ONCE by the dump driver, not here.
+// metric line is emitted ONCE by the dump driver, not here.
 static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
-                             const archetype_info &a, bool &have_winner, proj_winner &winner,
+                             const spawn_pop &P, bool &have_winner, proj_winner &winner,
                              dom_json *jout = nullptr)
 {
-    (void) a;
+    (void) P;
     have_winner = false;
     // FEATURE-2: reset the structured mirror; rows pushed alongside each text row below
     // so the JSON carries the SAME numbers/marks the table prints.
@@ -2228,7 +2306,7 @@ static void _recompute_all_domains()
 {
     if (!you.on_current_level)
         return;
-    const archetype_info a = _archetype();
+    const spawn_pop &P = _spawn_population();
     const unsigned int N = _project_xp_n();
     vector<known_item> known; _all_known_items(known);
     for (int di=0; di<AP_NDOM; ++di)
@@ -2240,9 +2318,9 @@ static void _recompute_all_domains()
                        : you.equipment.get_first_slot_item(dom.slot);
         for (proj_cand &c : cands)
             if (c.kind==PK_SKILL || c.ided)
-                _project_cand(dom, c, a, N, worn);
+                _project_cand(dom, c, P, N, worn);
         proj_winner w; bool hw=false;
-        s_dom_table[di] = _render_domain(dom, cands, a, hw, w, &s_dom_json[di]);
+        s_dom_table[di] = _render_domain(dom, cands, P, hw, w, &s_dom_json[di]);
         s_dom_has_winner[di] = hw; if (hw) s_dom_winner[di] = w;
     }
 }
@@ -4458,8 +4536,8 @@ static double _jewel_value(const item_def &it)
     int ds, dd, da, de, dl;
     if (!_jewel_combat_deltas(it, ds, dd, da, de, dl))
         return _jewellery_score(it);
-    const archetype_info a = _archetype();
-    return _proj_score(_read_stats(a), _stats_with_jewel(a, ds, dd, da, de, dl), 0);
+    const spawn_pop &P = _spawn_population();
+    return _proj_score(_read_stats(P), _stats_with_jewel(P, ds, dd, da, de, dl), 0);
 }
 
 // Marginal value of a CURRENTLY-WORN combat jewel = the score we'd LOSE by removing it
@@ -4476,8 +4554,8 @@ static double _jewel_worn_value(const item_def &it)
     int ds, dd, da, de, dl;
     if (!_jewel_combat_deltas(it, ds, dd, da, de, dl))
         return _jewellery_score(it);
-    const archetype_info a = _archetype();
-    return _proj_score(_stats_with_jewel(a, -ds, -dd, -da, -de, -dl), _read_stats(a), 0);
+    const spawn_pop &P = _spawn_population();
+    return _proj_score(_stats_with_jewel(P, -ds, -dd, -da, -de, -dl), _read_stats(P), 0);
 }
 
 // True if `x` is the same equippable piece as the known `w` (identity, not instance).
@@ -4595,9 +4673,9 @@ static double _jewel_swap_gain(const item_def &cand, equipment_slot slot)
     const bool weak_combat = _jewel_combat_deltas(*weak, ws,wd,wa,we,wl);
     if (cand_combat && weak_combat)
     {
-        const archetype_info a = _archetype();
-        return _proj_score(_read_stats(a),           // current -> (current - weak + cand)
-                           _stats_with_jewel(a, cs-ws, cd-wd, ca-wa, ce-we, cl-wl), 0);
+        const spawn_pop &P = _spawn_population();
+        return _proj_score(_read_stats(P),           // current -> (current - weak + cand)
+                           _stats_with_jewel(P, cs-ws, cd-wd, ca-wa, ce-we, cl-wl), 0);
     }
     // Mixed kinds (one is a resist/utility ring on the fixed heuristic scale): fall back to the
     // add-vs-remove comparison -- both terms are baseline-independent enough not to ping-pong.
@@ -6869,15 +6947,15 @@ static void _runlog_endstate()
     _runlog("WORN", "%s", worn.empty() ? "(nothing equipped)" : worn.c_str());
 
     autopilot_recompute_projections(true);
-    const archetype_info a = _archetype();
+    const spawn_pop &P = _spawn_population();
     int kid = 0, kun = 0; vector<known_item> kn; _all_known_items(kn);
     for (const known_item &k : kn)
         if (k.it.base_type == OBJ_ARMOUR || k.it.base_type == OBJ_WEAPONS
             || k.it.base_type == OBJ_JEWELLERY)
             (k.it.is_identified() ? kid : kun)++;
-    _runlog("TABLES", "yardstick %s [HP%d AC%d EV%d]  w_surv/kill/res=%.2g/%.2g/%.2g  "
-            "[known %d id + %d unid]", mons_type_name(a.mt, DESC_PLAIN).c_str(),
-            a.hp, a.ac, a.ev,
+    _runlog("TABLES", "metric spawn-weighted vs %s (%d spawns)  "
+            "w_surv/kill/res=%.2g/%.2g/%.2g  [known %d id + %d unid]",
+            P.place.c_str(), (int) P.mons.size(),
             _w("AP_W_SURVIVE", "AP_SKW_SURVIVE", 1.0),
             _w("AP_W_KILL", "AP_SKW_KILL", 20.0),
             _w("AP_W_RESIST", "AP_ARM_RESIST", 0.5), kid, kun);
@@ -7661,15 +7739,15 @@ void autopilot_dump_state()
                 s_standoff ? 1 : 0, s_lure_fled ? 1 : 0);
 
     {
-        const archetype_info a = _archetype();
+        const spawn_pop &P = _spawn_population();
         int kid=0, kun=0; vector<known_item> kn; _all_known_items(kn);
         for (const known_item &k : kn)
             if (k.it.base_type==OBJ_ARMOUR||k.it.base_type==OBJ_WEAPONS||k.it.base_type==OBJ_JEWELLERY)
                 (k.it.is_identified()?kid:kun)++;
         body += make_stringf(
-            "\n-- BENEFIT PROJECTION (yardstick: %s [HP%d AC%d EV%d]; "
+            "\n-- BENEFIT PROJECTION (spawn-weighted vs %s, %d spawns; "
             "w_surv/kill/res = %.2g/%.2g/%.2g) [known: %d id + %d unid] --\n",
-            mons_type_name(a.mt,DESC_PLAIN).c_str(), a.hp, a.ac, a.ev,
+            P.place.c_str(), (int) P.mons.size(),
             _w("AP_W_SURVIVE","AP_SKW_SURVIVE",1.0), _w("AP_W_KILL","AP_SKW_KILL",20.0),
             _w("AP_W_RESIST","AP_ARM_RESIST",0.5), kid, kun);
         for (int di=0; di<AP_NDOM; ++di)
@@ -8179,9 +8257,11 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     const level_id here = level_id::current();
     const int hp_pct = you.hp_max > 0 ? (you.hp * 100) / you.hp_max : 0;
     const danger_info d = _danger_summary();
-    const archetype_info a = _archetype();
-    const string yard = make_stringf("%s [HP%d AC%d EV%d]",
-                            mons_type_name(a.mt, DESC_PLAIN).c_str(), a.hp, a.ac, a.ev);
+    // FEATURE-6: the metric label for the projection section (was the single-archetype
+    // "yardstick"; now the spawn-weighted whole-level metric at the deepest depth reached).
+    const spawn_pop &P = _spawn_population();
+    const string metric = make_stringf("spawn-weighted vs %s (%d spawns)",
+                                       P.place.c_str(), (int) P.mons.size());
     auto jnum = [](double v){ return make_stringf("%.4g", v); };
 
     // Collect the live signals ONCE so every key (and the FEATURE-10 advisory) reads the
@@ -8287,7 +8367,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
         j += "{";
         j += "\"domain\":" + _json_str(dj.domain) + ",";
         j += "\"kind\":" + _json_str(dj.kind) + ",";
-        j += "\"yardstick\":" + _json_str(yard) + ",";
+        j += "\"metric\":" + _json_str(metric) + ",";
         j += "\"columns\":[\"name\",\"loc\",\"dieR\",\"killR\",\"score\",\"mark\",\"worn\",\"ided\"],";
         j += "\"rows\":[";
         for (size_t i = 0; i < dj.rows.size(); ++i)
@@ -8311,6 +8391,29 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
 
     // -- monsters (FEATURE-4): per-hostile fight projection, most-dangerous-first --
     j += "\"monsters\":" + _ap_monsters_json(mons) + ",";
+    // -- monsters_meta (FEATURE-6): the LOS-AGGREGATE counters -- "how do I stand vs what is
+    // in front of me NOW", alongside the per-monster rows. killR = total turns-to-clear-ALL
+    // (Σ per-monster clear_rounds -- we fight them down one cleave-cluster at a time, so the
+    // honest aggregate is the sum); dieR = turns-to-die vs the COMBINED incoming DPR (they
+    // all hit us at once, so Σ incoming_dpr is the honest denominator). incoming_dpr/our_dpr
+    // are the summed totals the two derive from. Empty LOS -> count 0, killR 0, dieR "inf". --
+    {
+        double agg_clear = 0.0, agg_inc = 0.0, agg_our = 0.0;
+        for (const mon_proj &m : mons)
+        {
+            agg_clear += m.clear_rounds;
+            agg_inc   += m.incoming_dpr;
+            agg_our   += m.our_dpr;
+        }
+        j += "\"monsters_meta\":{";
+        j += make_stringf("\"count\":%d,", (int) mons.size());
+        j += "\"killR\":" + jnum(agg_clear) + ",";
+        if (agg_inc > 0.01) j += "\"dieR\":" + jnum(you.hp / agg_inc) + ",";
+        else                j += "\"dieR\":\"inf\",";
+        j += "\"total_incoming_dpr\":" + jnum(agg_inc) + ",";
+        j += "\"total_our_dpr\":" + jnum(agg_our);
+        j += "},";
+    }
     // -- spawns (FEATURE-5): branch spawn table from the engine population tables --
     bool spawns_trunc = false; int spawns_total = 0;
     j += "\"spawns\":" + _ap_spawns_json(&spawns_trunc, &spawns_total) + ",";

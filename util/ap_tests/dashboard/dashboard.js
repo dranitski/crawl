@@ -55,7 +55,7 @@ function render(d) {
   renderHandoff(d);
   renderKit(d.kit || null);
   renderProjection(d.projection || []);
-  renderMonsters(d.monsters || []);
+  renderMonsters(d.monsters || [], d.monsters_meta || null);
   renderSpawns(d.spawns || [], d.spawns_meta || null);
   renderHistory(d.history || []);
   renderRaw(d.raw || {});
@@ -231,7 +231,7 @@ function renderProjection(proj) {
     const cap = document.createElement('div');
     cap.className = 'dom-cap';
     cap.innerHTML = '<span class="dom-name">' + esc(dom.domain) + '</span>' +
-      '<span class="dom-yard">yardstick: ' + esc(dom.yardstick || '—') + '</span>';
+      '<span class="dom-yard">metric: ' + esc(dom.metric || '—') + '</span>';
     wrap.appendChild(cap);
 
     if (!dom.rows || !dom.rows.length) {
@@ -282,12 +282,26 @@ function markLabel(mark, worn) {
 // One row per hostile in LOS, already ordered most-dangerous-first by the autopilot
 // fight model. Verdict cell is color-coded (green win / yellow risky / red lose);
 // the unique row is bolded. Empty -> the FEATURE-4 placeholder.
-function renderMonsters(arr) {
+function renderMonsters(arr, meta) {
   const root = $('monsters');
   root.innerHTML = '';
   if (!arr || !arr.length) {
     root.innerHTML = '<div class="muted">no data (FEATURE-4 placeholder)</div>';
     return;
+  }
+  // FEATURE-6: LOS-aggregate header -- "vs what is in front of me NOW": total turns to
+  // clear ALL hostiles vs turns to die against their combined incoming DPR.
+  if (meta) {
+    const hdr = document.createElement('div');
+    hdr.className = 'mons-agg';
+    const die = (meta.dieR === 'inf') ? '∞' : num(meta.dieR);
+    hdr.innerHTML =
+      '<span class="agg-lbl">LOS aggregate (' + esc(String(meta.count)) + '):</span> ' +
+      'clear-all <b>' + num(meta.killR) + '</b> rounds · ' +
+      'die in <b>' + die + '</b> rounds · ' +
+      'incoming <b>' + num(meta.total_incoming_dpr) + '</b> DPR · ' +
+      'our <b>' + num(meta.total_our_dpr) + '</b> DPR';
+    root.appendChild(hdr);
   }
   const tbl = document.createElement('table');
   tbl.className = 'proj mons';

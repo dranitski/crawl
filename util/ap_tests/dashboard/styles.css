@@ -151,6 +151,12 @@ body {
 .dom-yard { font-size: 11px; color: var(--muted); }
 .dom-empty { font-size: 11px; padding: 2px 0 6px; }
 
+/* FEATURE-6: LOS-aggregate header above the per-monster fight table */
+.mons-agg { font-size: 12px; padding: 4px 6px; margin-bottom: 6px; border-radius: 4px;
+            background: rgba(255,255,255,0.04); color: var(--fg); }
+.mons-agg .agg-lbl { color: var(--muted); font-weight: 700; }
+.mons-agg b { color: var(--accent); }
+
 table.proj { width: 100%; border-collapse: collapse; font-size: 12px; }
 table.proj th, table.proj td {
   text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--border); white-space: nowrap;
