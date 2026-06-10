@@ -40,7 +40,13 @@ used). Tune by hand against live play, not the frozen suite.
     handoff `dangerous caster: <name>`. The unique members are ALSO caught by `AP_HANDOFF_UNIQUE`;
     kept here so the trigger still fires when that knob is off. Read-only in `_ap_danger_all`.
   - **HP ≤ 40%** of max (`AP_HANDOFF_HP_PCT`, default 40)
-  - **tough pack** — aggregate incoming-threat score ≥ cutoff (`AP_HANDOFF_THREAT`)
+  - **tough pack** — aggregate incoming-threat score ≥ cutoff (`AP_HANDOFF_THREAT`). **FEATURE-13
+    XL-SCALED CUTOFF (qw finding 10, monsters.lua high_threat_level):** the cutoff is the
+    `AP_HANDOFF_THREAT` base (default `hp_max·0.5` DPR) × an XL multiplier `clamp(1.0..2.0, (10−min(5,
+    2·(10−XL)))/5)` = **1.0 while XL≤7** (early caution = the old flat cutoff, byte-identical) **rising
+    to 2.0 by XL≥10** (a developed char tolerates ~2× the incoming before a winnable-but-heavy pack
+    false-hands-off). The `!winnable` clause is unchanged, so an unwinnable pack still hands off at any
+    XL. Reason annotated `… cutoff N`.
   - **nasty / out-of-depth** single foe the fight model rates a likely loss (`AP_HANDOFF_NASTY`).
     **SCARY AMPLIFICATION (FEATURE-9):** a curated scary-monster table (qw `scary_monsters`, ported to
     engine types: ice beast, fire crab, wolf spider, ice statue, freezing wraith, skeletal warrior,
@@ -312,7 +318,13 @@ aggregate is comfortably safe (turns-to-die vs combined incoming > 2× cleave-aw
 funnel as before — never step away merely for being outnumbered when cleaving. Decision why `cleave-hold
 (pack weak)`; off-switch `AP_NO_CLEAVE_HOLD`. `vs_summoner` is NOT gated (a replenishing flood still
 funnels); `break_los` is NOT gated (ranged foes aren't cleave targets)) → `buff` (**escalates to handoff under FEATURE-3** —
-Berserk/Finesse/Heroism; **Might/Haste CONSERVED —
+Berserk/Finesse/Heroism; **FEATURE-13 BERSERK GATE (qw finding 13 / check_berserkable_enemies):**
+autonomous Trog Berserk fires only when it MATERIALLY helps AND a foe will meet us in melee —
+`_berserk_reachable_foe()` requires a hostile adjacent now or a mobile non-kiter that will close (NEVER
+rage at a kiter/stationary/ranged-only/fleeing foe we can't reach — Berserk gives no ranged answer and
+leaves us exhausted), and the material check requires a non-comfortable verdict / TOUGH+ threat / bleed
+(don't burn rage on a comfortable surround we cleave anyway). Applied at BOTH the survival-surround gate
+and the combat gate; **Might/Haste CONSERVED —
 spent only on NASTY/high-threat/not-a-comfortable-win**; the **aggressive Might/Haste-on-a-unique spend
 is DEMOTED (FEATURE-6)** — the one-Might-reserved-for-a-unique, the unique-only buff trigger, the
 zero-reserve spend and the 40%-HP gate vs a unique fire ONLY with a legacy unique tactic re-enabled
@@ -331,7 +343,14 @@ level while it's alive; ~400-turn budget) → `equip_gear` (jewel swaps compare 
 no A↔B ping-pong) → `shop`/`god`/**`rest`** (recover before exploring/descending; issues the engine's
 **multi-turn long-rest `CMD_REST`** — the `'5'` rest-until-HP/MP-full run — NOT turn-by-turn waits, so one
 rest decision heals many turns; only with no hostile in view + `can_rest_here` + observe-no-op cloud guard;
-honours `AP_REST_PCT`) → **`read_id`**
+honours `AP_REST_PCT`. **FEATURE-13 REST-OFF-STATUS (qw finding 9, plans-rest.lua reason_to_rest; knob
+`AP_REST_STATUS`, default ON):** when SAFE the rest policy ALSO waits off a pure-downside, self-DECAYING
+debuff before exploring/descending — `marked` / temporary `corrosion` (DUR_CORROSION only, so ambient
+slime/Dis corrosion never spin-waits) / `fragile` (vitrified) / `weak-willed` / `weakened` / `frozen` /
+`barbed` / `attractive` / `silenced` (DUR_SLOW/DUR_EXHAUSTED already covered by post-berserk recovery).
+Long-rest when hurt (heals + ticks the debuff) else `CMD_WAIT` ticks it out in place (always elapses a
+turn → never spins), reusing the FEATURE-4 confused-rest plumbing. Decision why `rest: clearing <status>`;
+surfaced in `state.json` `status_flags.clearing_debuff`) → **`read_id`**
 (FEATURE-5, qw-style EAGER identification — runs as soon as safe (no hostile in LOS, can read, no cloud),
 just above explore so a freshly-picked-up consumable is IDed before exploration resumes. TWO steps in qw
 priority order: **(1) spend a scroll of identify** on the best unknown when one is held — **unid POTIONS
@@ -511,7 +530,8 @@ cleanly, never suicides) → **`stair_first`**
   unique in LOS), `AP_HANDOFF_CASTER` (FEATURE-9 — hostile in LOS whose type ∈ qw's curated
   `hand_monsters` caster/smite/torment/drain/hex/banish set → handoff `dangerous caster: <name>`;
   catches the spell-killers the melee DPR model can't see), `AP_HANDOFF_HP_PCT` (HP% gate, default 40),
-  `AP_HANDOFF_THREAT` (tough-pack aggregate-threat cutoff), `AP_HANDOFF_NASTY` (nasty/out-of-depth
+  `AP_HANDOFF_THREAT` (tough-pack aggregate-threat cutoff BASE; FEATURE-13 XL-scales it ×1.0 (XL≤7) →
+  ×2.0 (XL≥10) per qw high_threat_level — early caution kept, late false handoffs cut), `AP_HANDOFF_NASTY` (nasty/out-of-depth
   single foe; FEATURE-9 SCARY AMPLIFICATION folds into this — a curated `scary_monsters` foe below its
   XL threshold and under-resisted shrinks the effective die margin, flipping a borderline raw-win to a
   handoff annotated `(rF gap)`/`(out-of-depth)`; there is NO separate scary off-knob, it rides
@@ -532,6 +552,10 @@ cleanly, never suicides) → **`stair_first`**
   confused with NO hostile in LOS ⇒ don't hand off, long-rest/wait the confusion out in place and
   resume; confused with a hostile in LOS, or any other affliction, still hands off. Set 0 to restore
   the old confused→handoff).
+  **`AP_REST_STATUS`** (FEATURE-13, default ON — when SAFE the `rest` policy waits off pure-downside,
+  self-decaying debuffs (marked / temp corrosion / fragile / weak-willed / weakened / frozen / barbed /
+  attractive / silenced) before exploring/descending, why `rest: clearing <status>`; set 0 to skip
+  straight to explore while debuffed).
 - **Headless dump:** `AP_DUMP_EVERY=N` writes the full state dump (incl. the unified benefit-projection
   table) to `latest.txt` every N autopilot decisions (the Ctrl-V/D keys never fire under `-autopilot`).
 - **Demoted win-at-all-costs tactics (FEATURE-6; all DEFAULT OFF — the inverse of `AP_HANDOFF_*`: set

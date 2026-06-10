@@ -1169,12 +1169,24 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
         if (fe.pack >= 2)
         {
             const char *e = getenv("AP_HANDOFF_THREAT");
-            const double cutoff = e ? atof(e) : (you.hp_max * 0.5);
-            const bool enabled = !e || cutoff > 0.0;
+            const double base = e ? atof(e) : (you.hp_max * 0.5);
+            const bool enabled = !e || base > 0.0;
+            // FEATURE-13 (qw finding 10, monsters.lua l.18 high_threat_level): XL-scale the
+            // tough-pack cutoff. A pack lethal at XL3 is trivial at XL12, so a FLAT cutoff
+            // both over-handoffs late and under-handoffs early. qw scales its threat tiers
+            // by 10-min(5,2*(10-XL)) (range 5..10); we normalise that to a multiplier on the
+            // base DPR cutoff: 1.0 while XL<=7 (KEEP the current early caution -- the cutoff
+            // stays the base, and an unwinnable pack still hands off via !fe.winnable), then
+            // RISING to 2.0 by XL>=10 so a developed character tolerates ~twice the incoming
+            // before a handoff (kills the late false handoffs). AP_HANDOFF_THREAT is the base.
+            const int xl = you.experience_level;
+            double scale = (10.0 - min(5, 2 * (10 - xl))) / 5.0;
+            scale = max(1.0, min(2.0, scale));   // clamp: 1.0 (XL<=7) .. 2.0 (XL>=10)
+            const double cutoff = base * scale;
             if (enabled && (!fe.winnable || fe.incoming >= cutoff))
                 reasons.push_back({"AP_HANDOFF_THREAT",
-                    make_stringf("tough pack (%d foes, incoming %.0f/round)",
-                                 fe.pack, fe.incoming)});
+                    make_stringf("tough pack (%d foes, incoming %.0f/round, cutoff %.0f)",
+                                 fe.pack, fe.incoming, cutoff)});
         }
 
         // 5. Nasty / out-of-depth SINGLE foe the fight model rates a likely loss.
@@ -3074,6 +3086,7 @@ static command_type _policy_god()
 //      death is otherwise certain -- it may be heal/might/haste/berserk/curing).
 // Prior to this the autopilot died with a full emergency kit unused in ~96% of
 // runs; this is the single biggest lever found in the death telemetry.
+static bool _berserk_reachable_foe();   // FEATURE-13: defined below (after _is_kiter)
 static command_type _policy_survival()
 {
     // Cure CONFUSION immediately if we can (curing removes it): being confused in a
@@ -3147,10 +3160,20 @@ static command_type _policy_survival()
     // (+50% max HP, +damage, haste) is exactly what ends the fight before it ends us.
     // Fire it when >=2 are adjacent (or a tough one is) and it's ready + we're not
     // exhausted -- it rescued surrounded gnoll/gnoll-bouda/Jeremiah deaths in tests.
-    if (!you.berserk() && !you.duration[DUR_EXHAUSTED])
+    // FEATURE-13 (qw finding 13): only berserk when a foe will actually meet us in melee
+    // (_berserk_reachable_foe) AND the buff materially helps -- i.e. it is NOT already a
+    // comfortable win. Two adjacent kobolds we one-shot don't warrant the rage (and its
+    // exhaustion cooldown); a genuinely tough/non-comfortable surround does. qw "does this
+    // buff change the fight" test, replacing the bare adjacent-count trigger.
+    if (!you.berserk() && !you.duration[DUR_EXHAUSTED] && _berserk_reachable_foe())
     {
         const threat_survey ss = _survey();
-        if (ss.adjacent >= 2 || (ss.adjacent >= 1 && ss.max_threat >= MTHRT_TOUGH))
+        monster *bp = _nearest_hostile();
+        const fight_eval fe = bp ? _eval_fight(bp) : fight_eval{};
+        const bool material = !fe.winnable || ss.max_threat >= MTHRT_TOUGH
+                           || fe.die_rounds < fe.clear_rounds * 2.0;
+        if (material
+            && (ss.adjacent >= 2 || (ss.adjacent >= 1 && ss.max_threat >= MTHRT_TOUGH)))
             if (_can_invoke(ABIL_TROG_BERSERK))
             {
                 const command_type r = _invoke_or_handoff(ABIL_TROG_BERSERK,
@@ -3419,6 +3442,31 @@ static bool _is_kiter(const monster *m)
     return m && (m->type == MONS_BLINK_FROG
               || m->type == MONS_SWAMP_DRAGON
               || m->type == MONS_SPRIGGAN_DRUID);
+}
+
+// FEATURE-13 (qw finding 13 / plans-emergency check_berserkable_enemies): Trog's Berserk
+// is a MELEE buff (+HP/+damage/+speed, no ranged answer, and it forbids stopping mid-rage).
+// Burning it -- then sitting EXHAUSTED -- against foes we cannot actually meet in melee is
+// strictly wasteful: a kiter out-paces us, a stationary/ranged-only foe never closes, and a
+// fleeing foe is leaving. So gate autonomous berserk on "a foe will actually trade blows":
+// a hostile adjacent NOW, or a mobile non-kiter that will close. Read-only, RNG-free.
+static bool _berserk_reachable_foe()
+{
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || _ap_harmless(m))
+        {
+            continue;
+        }
+        if (grid_distance(you.pos(), m->pos()) <= 1)
+            return true;                       // already in melee -> berserk meets it
+        if (mons_is_fleeing(*m) || _is_kiter(m) || mons_class_is_stationary(m->type))
+            continue;                          // can't / won't be met in melee
+        return true;                           // a mobile foe that will close on us
+    }
+    return false;
 }
 
 // Should explore / clear / descend HOLD because of a hostile? Only for one the combat
@@ -4630,6 +4678,11 @@ static command_type _policy_buff()
         do_berserk = s.max_threat >= MTHRT_TOUGH
                   || bleeding
                   || fe.die_rounds < fe.clear_rounds * 2.0;
+        // FEATURE-13 (qw check_berserkable_enemies): never rage at a foe we cannot meet in
+        // melee -- a kiter/ranged-only/fleeing foe leaves us raging at empty air, then
+        // exhausted. Trog's Hand was already raised above for any nearby hostile, so
+        // gating the whole berserk block here only suppresses the wasted rage.
+        do_berserk = do_berserk && _berserk_reachable_foe();
     }
     if (do_berserk)
     {
@@ -5047,6 +5100,29 @@ static command_type _policy_combat()
     return CMD_NO_CMD;
 }
 
+// FEATURE-13 (qw finding 9, plans-rest.lua reason_to_rest l.55-92): pure-downside, self-
+// DECAYING debuffs that are strictly better waited out while SAFE (no hostile in LOS) than
+// carried into the next fight -- same logic as the FEATURE-4 confused rest. DUR_SLOW /
+// DUR_EXHAUSTED are handled by the post-berserk recovery in _policy_rest. We use the
+// DURATION flags (temporary corrosion = DUR_CORROSION, NOT corrosion_amount()), so ambient
+// slime/Dis corrosion -- which resting cannot clear -- never triggers a wait-spin. Returns
+// the display name of the first active clearable debuff, or nullptr. Knob AP_REST_STATUS.
+static const char *_clearable_debuff_name()
+{
+    if (!_handoff_on("AP_REST_STATUS"))   // default-ON parser (same as confused-rest)
+        return nullptr;
+    if (you.duration[DUR_SENTINEL_MARK]) return "marked";
+    if (you.duration[DUR_CORROSION])     return "corrosion";
+    if (you.duration[DUR_VITRIFIED])     return "fragile";
+    if (you.duration[DUR_LOWERED_WL])    return "weak-willed";
+    if (you.duration[DUR_WEAK])          return "weakened";
+    if (you.duration[DUR_FROZEN])        return "frozen";
+    if (you.duration[DUR_BARBS])         return "barbed";
+    if (you.duration[DUR_ATTRACTIVE])    return "attractive";
+    if (you.duration[DUR_SILENCE])       return "silenced";
+    return nullptr;
+}
+
 // Recover HP between fights and before descending. Only rests when no hostile
 // is in view (the engine would refuse/interrupt otherwise), so this runs after
 // the combat policy has already declined.
@@ -5081,6 +5157,18 @@ static command_type _policy_rest()
         if (you.hp < you.hp_max && restable)
             return rest();
         return CMD_WAIT;             // wait out exhaustion/slow (always elapses a turn)
+    }
+    // FEATURE-13: wait off a pure-downside, self-decaying debuff before exploring/descending
+    // (no hostile in view is guaranteed above; the observe-no-op guard covers a damaging
+    // cloud). Long-rest when hurt (heals AND ticks the debuff); else WAIT it out in place
+    // (always elapses a turn, so the duration decreases and this never spins). Mirrors the
+    // FEATURE-4 confused-rest. Decision why: "rest: clearing <status>".
+    if (const char *st = _clearable_debuff_name())
+    {
+        _ap_why(make_stringf("rest: clearing %s", st));
+        if (you.hp < you.hp_max && restable)
+            return rest();
+        return CMD_WAIT;
     }
     // REST TO FULL after every fight before doing anything else (user rule: "rest to
     // 100% HP after each fight; never explore unhealthy or un-recovered from berserk
@@ -8770,6 +8858,12 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     j += make_stringf("\"poison_survival\":%d,", poison_survival());
     j += make_stringf("\"poison_margin\":%d,", _ap_poison_margin());
     j += make_stringf("\"corrosion\":%d,", you.corrosion_amount());
+    // FEATURE-13: the pure-downside debuff the rest policy would wait off when safe (or ""
+    // / null when none or AP_REST_STATUS is off) -- mirrors the "rest: clearing <status>" why.
+    {
+        const char *cd = _clearable_debuff_name();
+        j += "\"clearing_debuff\":" + _json_str(cd ? cd : "") + ",";
+    }
     j += "\"code\":" + _json_str(_status_flags());
     j += "},";
     j += "\"threats_summary\":{";
