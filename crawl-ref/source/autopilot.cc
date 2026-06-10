@@ -3472,6 +3472,229 @@ static bool _only_trivial_near()
     return n > 0;
 }
 
+static bool _is_do_not_melee(const monster *m);   // fwd (defined below, ~_mode_avoid_hydra)
+
+// ===========================================================================
+// FEATURE-12: principled fight-positioning (qw findings 5, 6, 7).
+//  (qw move-retreat.lua attacking_monster_count_at l.110-129; player.lua
+//   want_to_be_surrounded l.610-630; move-tactics.lua cleave guard l.180;
+//   monster-class.lua los_danger l.276-290.)
+// ===========================================================================
+
+// (A) RNG-free, read-only: how many LOS hostiles could SIMULTANEOUSLY melee tile `c`.
+// qw's attacking_monster_count_at assigns each enemy ONE distinct "attack slot" (a tile
+// within its reach of c that it can stand on and reach) -- body-blocking is modelled by
+// the distinct-slot constraint, so a 1-wide corridor caps the count at ~2 while an open
+// tile admits up to 8. We greedily assign the nearest standable in-reach slot to each
+// hostile (closest hostiles claim first), counting distinct occupied slots. This is the
+// principled version of the _open_neighbors corridor heuristic the positioning policies
+// used, and the number the dashboard shows to justify a reposition.
+static int _max_attackers_at(const coord_def &c)
+{
+    vector<monster *> hs;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE && !_ap_harmless(m))
+            hs.push_back(m);
+    }
+    if (hs.empty())
+        return 0;
+    // Closest-first so the nearest foes take the prime adjacent slots (deterministic).
+    sort(hs.begin(), hs.end(), [&c](const monster *a, const monster *b)
+         { return grid_distance(a->pos(), c) < grid_distance(b->pos(), c); });
+
+    set<coord_def> claimed;
+    int count = 0;
+    for (monster *m : hs)
+    {
+        const int reach = max(1, m->reach_range());
+        coord_def pick;
+        bool got = false;
+        int bestd = 9999;
+        for (int dy = -reach; dy <= reach; ++dy)
+            for (int dx = -reach; dx <= reach; ++dx)
+            {
+                if (!dx && !dy)
+                    continue;
+                const coord_def s = c + coord_def(dx, dy);
+                if (!in_bounds(s) || grid_distance(s, c) > reach || claimed.count(s))
+                    continue;
+                // Standable for THIS monster: its own tile, or an empty passable cell
+                // (a real monster on it body-blocks; ram-through a harmless one is fine).
+                if (s != m->pos())
+                {
+                    if (cell_is_solid(s) || !m->can_pass_through(s))
+                        continue;
+                    if (monster *o = monster_at(s))
+                        if (o != m && !_ap_harmless(o))
+                            continue;
+                }
+                // A reach-2 (reaching-weapon) slot needs a clear line: the intermediate
+                // cell must not be a wall (a reach attack cannot pass through solid).
+                if (grid_distance(s, c) == 2)
+                {
+                    const coord_def mid(c.x + (dx > 0 ? 1 : dx < 0 ? -1 : 0),
+                                        c.y + (dy > 0 ? 1 : dy < 0 ? -1 : 0));
+                    if (in_bounds(mid) && cell_is_solid(mid))
+                        continue;
+                }
+                const int d = grid_distance(m->pos(), s);
+                if (d < bestd) { bestd = d; pick = s; got = true; }
+            }
+        if (got) { claimed.insert(pick); ++count; }
+    }
+    return count;
+}
+
+// The reachable step (incl. staying put) that MINIMIZES simultaneous attackers; returns
+// that minimum and (optionally) the step direction toward it. Used for the dashboard
+// "best nearby" intel and to score the funnel policies' candidate tiles.
+static int _best_attackers_nearby(coord_def *dir_out)
+{
+    int best = _max_attackers_at(you.pos());
+    coord_def bestdir(0, 0);
+    for (adjacent_iterator ai(you.pos()); ai; ++ai)
+    {
+        const coord_def p = *ai;
+        if (!in_bounds(p))
+            continue;
+        const dungeon_feature_type f = env.grid(p);
+        if (!you.can_pass_through_feat(f) || !you.is_habitable_feat(f)
+            || is_feat_dangerous(f) || feat_is_trap(f) || monster_at(p))
+        {
+            continue;
+        }
+        const int a = _max_attackers_at(p);
+        if (a < best) { best = a; bestdir = p - you.pos(); }
+    }
+    if (dir_out)
+        *dir_out = bestdir;
+    return best;
+}
+
+// Compass label for a unit step vector (DCSS: -y is north), "here" if no move. Used
+// only for dashboard intel (the direction of the lowest-attacker tile nearby).
+static const char *_dir_label(const coord_def &d)
+{
+    if (!d.x && !d.y)
+        return "here";
+    static char buf[4];
+    const char *ns = d.y < 0 ? "N" : d.y > 0 ? "S" : "";
+    const char *ew = d.x < 0 ? "W" : d.x > 0 ? "E" : "";
+    snprintf(buf, sizeof buf, "%s%s", ns, ew);
+    return buf;
+}
+
+// True if we wield a CLEAVING weapon (any Axe): cleave hits the whole arc, so being
+// surrounded by individually-weak foes is an ADVANTAGE, not a reason to peel.
+static bool _has_cleave_weapon()
+{
+    const item_def *w = you.weapon();
+    return w && w->base_type == OBJ_WEAPONS && item_attack_skill(*w) == SK_AXES;
+}
+
+// (B) CLEAVE-HOLD (qw finding 6: want_to_be_surrounded + the move-tactics cleave guard
+// "never step away merely for being outnumbered when cleaving"). _should_funnel() returns
+// FALSE -- "stand and cleave, positioning policies stand down" -- only when ALL of:
+//   * we wield an Axe (cleave),
+//   * a real pack is present (>=2 LOS hostiles within ~6),
+//   * EVERY pack foe is an individual comfortable 'win' AND none is ranged/caster/kiter/
+//     unique/do-not-melee (those want cover/handoff, not a cleave brawl),
+//   * the LOS-aggregate is comfortably safe (turns-to-die vs the COMBINED incoming clears
+//     the cleave-aware turns-to-clear by >2x -- well beyond _eval_fight's 1.5 margin).
+// Otherwise it returns TRUE (funnel/peel as before). Read-only; cached per turn (several
+// positioning policies consult it each tick). Decision why: "cleave-hold (pack weak)".
+static bool _should_funnel_compute()
+{
+    if (getenv("AP_NO_CLEAVE_HOLD"))
+        return true;                       // A/B: always funnel/peel (legacy behaviour)
+    if (!_has_cleave_weapon())
+        return true;
+    vector<monster *> hs;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE && !_ap_harmless(m)
+            && grid_distance(you.pos(), m->pos()) <= 6)
+        {
+            hs.push_back(m);
+        }
+    }
+    if (hs.size() < 2)
+        return true;                       // not a pack -> normal handling
+    double agg_inc = 0.0;
+    for (monster *m : hs)
+    {
+        // A foe better met behind cover / handed off -> funnel, never cleave-brawl it.
+        if (_ranged_threat(m) || _is_kiter(m) || mons_is_unique(m->type)
+            || _is_hand_caster(m->type) || _is_do_not_melee(m))
+        {
+            return true;
+        }
+        // Single-target verdict, the SAME primitives _ap_collect_monsters/_eval_fight use.
+        const double our_dpr = _our_swings_per_round()
+            * _post_ac(_our_swing_damage(), m->armour_class()) * _our_hit_chance(m);
+        const incoming_magic mag = _incoming_magic_dpr(m);
+        const double inc = _incoming_melee_dpr(m) + mag.unavoidable + mag.avoidable;
+        const double cr = our_dpr > 0.01 ? m->hit_points / our_dpr : 999.0;
+        const double dr = inc > 0.01 ? you.hp / inc : 999.0;
+        if (!(cr * 1.5 < dr))              // not an individual comfortable win
+            return true;
+        agg_inc += inc;
+    }
+    const double dieR = agg_inc > 0.01 ? you.hp / agg_inc : 999.0;
+    const fight_eval e = _eval_fight(_nearest_hostile());   // cleave-aware clear estimate
+    if (!e.winnable)
+        return true;
+    if (dieR < 2.0 * max(1.0, e.clear_rounds))
+        return true;                       // not comfortably safe -> funnel
+    return false;                          // cleave-hold
+}
+static bool _should_funnel()
+{
+    static int  s_turn   = -1;
+    static bool s_cached = true;
+    if (you.num_turns != s_turn)
+    {
+        s_cached = _should_funnel_compute();
+        s_turn   = you.num_turns;
+    }
+    return s_cached;
+}
+
+// (C) qw monster-class.lua los_danger (l.276-290): LOS-effect foes (slow/torpor/howl/
+// confuse/petrify auras) a melee build should kill FIRST. Ported to engine types present
+// in 0.34 (doom hound has no 0.34 type, so omitted). Drives the combat target comparator
+// and a monsters[] flag.
+static bool _is_los_danger(monster_type t)
+{
+    switch (t)
+    {
+    case MONS_DREAM_SHEEP:       case MONS_GLASS_EYE:
+    case MONS_GUARDIAN_SERPENT:  case MONS_HELLION:
+    case MONS_MOTH_OF_WRATH:     case MONS_TORPOR_SNAIL:
+    case MONS_DRACONIAN_SHIFTER: case MONS_ENTROPY_WEAVER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// qw is_orc_priest_wizard: the orc band's SMITER / buffer, bumped over plain orcs in the
+// melee target order (kill the force-multiplier before the rank-and-file).
+static bool _is_orc_caster(monster_type t)
+{
+    switch (t)
+    {
+    case MONS_ORC_PRIEST:     case MONS_ORC_HIGH_PRIEST:
+    case MONS_ORC_WIZARD:     case MONS_ORC_SORCERER:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Reach a choke against a herd we can't out-trade in the open. In open Lair terrain
 // a fast herd (wolves) closes before `position`'s within-2 trigger reacts, so the bot
 // gets enveloped and worn down (open-terrain attrition killed seed 30 at Lair:2 even
@@ -3751,6 +3974,8 @@ static command_type _mode_reach_choke()
         return CMD_NO_CMD;                  // can't choke teleporters; fight in place
     if (you.hp * 100 < you.hp_max * 40)
         return CMD_NO_CMD;                  // too hurt; survival/retreat own it
+    if (!_should_funnel())
+        return CMD_NO_CMD;                  // FEATURE-12 cleave-hold: weak pack -> cleave
     if (_open_neighbors(you.pos()) <= 3)
         return CMD_NO_CMD;                  // already in a choke; hold and fight
 
@@ -3779,7 +4004,10 @@ static command_type _mode_reach_choke()
 
     const coord_def cen(sum.x / cnt, sum.y / cnt);
     const int here_cen = grid_distance(you.pos(), cen);
-    int best_exp = _open_neighbors(you.pos());
+    // FEATURE-12: pick the reachable tile MINIMIZING simultaneous attackers (qw's
+    // principled metric), tie-break the more enclosed tile (fewer open neighbours).
+    int best_att = _max_attackers_at(you.pos());
+    int best_open = _open_neighbors(you.pos());
     coord_def best;
     bool found = false;
     for (adjacent_iterator ai(you.pos()); ai; ++ai)
@@ -3795,8 +4023,12 @@ static command_type _mode_reach_choke()
         }
         if (grid_distance(p, cen) < here_cen)
             continue;                       // never step toward the pack
-        const int e = _open_neighbors(p);
-        if (e < best_exp) { best_exp = e; best = p; found = true; }
+        const int a = _max_attackers_at(p);
+        const int o = _open_neighbors(p);
+        if (a < best_att || (a == best_att && o < best_open))
+        {
+            best_att = a; best_open = o; best = p; found = true;
+        }
     }
     if (found)
     {
@@ -3815,6 +4047,8 @@ static command_type _policy_position()
 {
     if (you.hp * 100 < you.hp_max * 40)
         return CMD_NO_CMD; // too hurt to maneuver; survival/retreat own this
+    if (!_should_funnel())
+        return CMD_NO_CMD; // FEATURE-12 cleave-hold: weak pack -> stand and cleave
 
     int within2 = 0, adj = 0, cnt = 0;
     coord_def sum;
@@ -3840,7 +4074,9 @@ static command_type _policy_position()
 
     const coord_def cen(sum.x / cnt, sum.y / cnt);
     const int here_cen = grid_distance(you.pos(), cen);
-    int best_exp = here_exp;
+    // FEATURE-12: minimize simultaneous attackers (qw metric), tie-break more enclosed.
+    int best_att = _max_attackers_at(you.pos());
+    int best_open = here_exp;
     coord_def best;
     bool found = false;
     for (adjacent_iterator ai(you.pos()); ai; ++ai)
@@ -3856,8 +4092,12 @@ static command_type _policy_position()
         }
         if (grid_distance(p, cen) < here_cen)
             continue; // never step toward the pack
-        const int e = _open_neighbors(p);
-        if (e < best_exp) { best_exp = e; best = p; found = true; }
+        const int a = _max_attackers_at(p);
+        const int o = _open_neighbors(p);
+        if (a < best_att || (a == best_att && o < best_open))
+        {
+            best_att = a; best_open = o; best = p; found = true;
+        }
     }
     if (found)
     {
@@ -4012,6 +4252,8 @@ static command_type _mode_stair_lure()
     const threat_survey s = _survey();
     if (you.hp * 100 < you.hp_max * 40)
         return CMD_NO_CMD;                       // hurt -> survival/retreat handle it
+    if (!_should_funnel())
+        return CMD_NO_CMD;                       // FEATURE-12 cleave-hold: weak pack -> cleave
     if (!_safe_to_ascend())
         return CMD_NO_CMD;                       // no cleared level above to bail to
 
@@ -4125,6 +4367,8 @@ static command_type _mode_peel_herd()
         return CMD_NO_CMD;
     if (you.hp * 100 < you.hp_max * 35)
         return CMD_NO_CMD;                 // too hurt to maneuver; survival owns it
+    if (!_should_funnel())
+        return CMD_NO_CMD;                 // FEATURE-12 cleave-hold: weak pack -> cleave
     if (_open_neighbors(you.pos()) <= 3)
         return CMD_NO_CMD;                 // already in a choke: stand and fight
 
@@ -4201,6 +4445,8 @@ static command_type _policy_stairdance()
         return CMD_NO_CMD;
     if (you.hp * 100 < you.hp_max * 35)
         return CMD_NO_CMD; // too hurt to reach the stair; survival/retreat own it
+    if (!_should_funnel())
+        return CMD_NO_CMD; // FEATURE-12 cleave-hold: weak pack -> stand and cleave
     if (!_safe_to_ascend())
         return CMD_NO_CMD; // no CLEARED level above to peel onto (else packs merge)
     if (_blinker_swarm())
@@ -4660,6 +4906,19 @@ static command_type _policy_combat()
         {
             if (any_summoned && a->is_summoned() != b->is_summoned())
                 return !a->is_summoned(); // the summoner / real monster first
+            // FEATURE-12 layered melee priority (qw attack.lua make_melee_attack order):
+            // (1) los_danger foes (slow/torpor/howl/confuse auras) killed FIRST, then
+            // (2) a STAB opportunity (sleeping/distracted/incapacitated -- a free huge-
+            // multiplier kill a war axe should always take), then (3) orc priest/wizard
+            // (the smiter/buffer) over plain orcs. These sit ABOVE the existing focus-
+            // ranged / kill-weakest order; the summoner-first rule above stays on top.
+            const bool al = _is_los_danger(a->type), bl = _is_los_danger(b->type);
+            if (al != bl) return al;
+            const bool as = find_player_stab_type(*a) != STAB_NO_STAB;
+            const bool bs = find_player_stab_type(*b) != STAB_NO_STAB;
+            if (as != bs) return as;
+            const bool ao = _is_orc_caster(a->type), bo = _is_orc_caster(b->type);
+            if (ao != bo) return ao;
             if (focus && _ranged_threat(a) != _ranged_threat(b))
                 return _ranged_threat(a); // ranged threats first
             // Then KILL THE WEAKEST first: fewest HP -> dies soonest -> removes an
@@ -4743,9 +5002,18 @@ static command_type _policy_combat()
         const command_type c = _combat_step(m);
         if (c != CMD_NO_CMD)
         {
-            _ap_why(make_stringf("combat: target %s @%d [%s%s%s] of %d hostile(s)",
+            // FEATURE-12: surface the layered-priority reason this target won on, and the
+            // cleave-hold stance (positioning policies stood down: a weak pack we cleave).
+            const char *prio =
+                  _is_los_danger(m->type)                       ? "los-danger;"
+                : find_player_stab_type(*m) != STAB_NO_STAB     ? "stab;"
+                : _is_orc_caster(m->type)                       ? "orc-caster;"
+                : "";
+            _ap_why(make_stringf("combat: target %s @%d [%s%s%s%s%s] of %d hostile(s)",
                     m->name(DESC_PLAIN, true).c_str(), md,
+                    !_should_funnel() ? "cleave-hold (pack weak);" : "",
                     any_summoned && !m->is_summoned() ? "summoner-first;" : "",
+                    prio,
                     focus && _ranged_threat(m) ? "ranged-first;" : "",
                     "kill-weakest", (int) hostiles.size()));
             return c;
@@ -8312,6 +8580,8 @@ static vector<mon_proj> _ap_collect_monsters()
         if (m->is_actual_spellcaster() || m->has_spells()) p.flags += "caster ";
         if (m->is_priest())                                p.flags += "priest ";
         if (_is_hand_caster(m->type))                      p.flags += "hand_caster ";
+        if (_is_los_danger(m->type))                       p.flags += "los_danger ";  // FEATURE-12
+        if (find_player_stab_type(*m) != STAB_NO_STAB)     p.flags += "stab ";         // FEATURE-12
         if (_is_kiter(m))                                  p.flags += "kiter ";
         if (mons_is_fleeing(*m))                           p.flags += "fleeing ";
         if (m->asleep())                                   p.flags += "asleep ";
@@ -8340,6 +8610,7 @@ static vector<mon_proj> _ap_collect_monsters()
                            : !strcmp(p.verdict, "risky") ? 1000.0 : 0.0;
         p.threat = vrank + (p.unique ? 5000.0 : 0.0)
                    + (_is_hand_caster(m->type) ? 1500.0 : 0.0)   // FEATURE-9
+                   + (_is_los_danger(m->type) ? 600.0 : 0.0)     // FEATURE-12 (kill-first)
                    + (!p.scary_reason.empty() ? 800.0 : 0.0)     // FEATURE-9
                    + p.incoming_dpr + (10 - min(10, p.dist));
         mons.push_back(p);
@@ -8615,6 +8886,17 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
         else                j += "\"dieR\":\"inf\",";
         j += "\"total_incoming_dpr\":" + jnum(agg_inc) + ",";
         j += "\"total_our_dpr\":" + jnum(agg_our) + ",";
+        // FEATURE-12: simultaneous-attacker geometry -- how many LOS hostiles can melee us
+        // HERE vs at the best reachable adjacent tile (and which direction it lies in). The
+        // number the dashboard shows to justify a reposition / handoff.
+        {
+            coord_def bestdir(0, 0);
+            const int att_here = mons.empty() ? 0 : _max_attackers_at(you.pos());
+            const int att_best = mons.empty() ? 0 : _best_attackers_nearby(&bestdir);
+            j += make_stringf("\"attackers_here\":%d,", att_here);
+            j += make_stringf("\"attackers_best_nearby\":%d,", att_best);
+            j += "\"attackers_best_dir\":" + _json_str(_dir_label(bestdir)) + ",";
+        }
         j += "\"resist_gaps\":[";
         for (size_t i = 0; i < gaps.size(); ++i)
         {

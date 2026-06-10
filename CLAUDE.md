@@ -124,7 +124,7 @@ used). Tune by hand against live play, not the frozen suite.
   {domain,kind,metric,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
   match. **FEATURE-6: `metric` (was `yardstick`) = `"spawn-weighted vs <branch:depth> (N spawns)"`** — the
-  dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags(FEATURE-9: includes `hand_caster` when the type ∈ the caster set),scary_reason(FEATURE-9: `"rF gap"`/`"out-of-depth"`/… when the foe is an out-of-depth/under-resisted `scary_monsters` member, else `""`),resist_gap(FEATURE-10: under-resisted element kind `"fire"`/`"cold"`/`"elec"`/`"pois"`/`"acid"` when the foe ∈ qw's per-element `*_resistance_monsters` lists, we under-resist at qw's `want_resistance` thresholds (rF<3/rC<3/rElec<1/rPois<1/rCorr none) AND it can reach/hit us; intel only — NO autonomous resistance quaff, FEATURE-3 stands; else `""`)}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr, resist_gaps(FEATURE-10: de-duped list of under-resisted elements across LOS → panel-4 "⚠ unresisted <elem> in LOS" header)}` (dieR `"inf"` when nothing can hurt us); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
+  dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags(FEATURE-9: includes `hand_caster` when the type ∈ the caster set),scary_reason(FEATURE-9: `"rF gap"`/`"out-of-depth"`/… when the foe is an out-of-depth/under-resisted `scary_monsters` member, else `""`),resist_gap(FEATURE-10: under-resisted element kind `"fire"`/`"cold"`/`"elec"`/`"pois"`/`"acid"` when the foe ∈ qw's per-element `*_resistance_monsters` lists, we under-resist at qw's `want_resistance` thresholds (rF<3/rC<3/rElec<1/rPois<1/rCorr none) AND it can reach/hit us; intel only — NO autonomous resistance quaff, FEATURE-3 stands; else `""`)}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr, resist_gaps(FEATURE-10: de-duped list of under-resisted elements across LOS → panel-4 "⚠ unresisted <elem> in LOS" header), attackers_here/attackers_best_nearby/attackers_best_dir(FEATURE-12: `_max_attackers_at(you.pos())` vs the min over reachable adjacent tiles + its compass dir — simultaneous-attacker geometry, "attackers here N · best nearby M" panel-4 header)}` (dieR `"inf"` when nothing can hurt us; `monsters[].flags` also carries FEATURE-12 `los_danger`/`stab`); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
   **`history`** (FEATURE-7, DONE) — session handoff-history: an in-memory `vector<handoff_record>`
   (cap 200) appended once per handoff in `_ap_handoff` (`_ap_history_push`), serialized NEWEST-FIRST
   as `[{turn,place,reason,trigger,hp,mhp,hp_pct,top_threat}]` (`top_threat` = most-dangerous LOS
@@ -300,13 +300,30 @@ WITHOUT it following → heal to full above → descend back and fight it fresh 
 from any pack; one reset per unique) → `stair_lure` →
 `stairdance` (peel a pack 1-2 at a time up an up-stair) → **`break_los`** (vs a far ranged/caster: step
 behind a wall that breaks its LOS, then wait for it to approach into melee) → `vs_summoner`/`reach_choke`/
-`position` (funnel to a corridor/corner) → `buff` (**escalates to handoff under FEATURE-3** —
+`position` (funnel to a corridor/corner; **FEATURE-12: `reach_choke`/`position` now pick the candidate
+tile MINIMIZING `_max_attackers_at` — qw's principled simultaneous-attacker count (move-retreat.lua
+`attacking_monster_count_at`): flood each LOS hostile's reach set, greedy-assign one distinct slot each,
+body-blocking modelled — tie-break the more enclosed tile, replacing the raw `_open_neighbors` heuristic.
+**CLEAVE-HOLD (FEATURE-12, qw finding 6 `want_to_be_surrounded` + the move-tactics cleave guard):** with a
+cleaving Axe, `_should_funnel()` returns false — `stairdance`/`stair_lure`/`peel_herd`/`reach_choke`/
+`position` STAND DOWN and combat holds & cleaves in the open — when a real pack (≥2 within 6) is present,
+EVERY foe is an individual comfortable `win` (none ranged/caster/kiter/unique/do-not-melee), AND the LOS-
+aggregate is comfortably safe (turns-to-die vs combined incoming > 2× cleave-aware turns-to-clear). Else
+funnel as before — never step away merely for being outnumbered when cleaving. Decision why `cleave-hold
+(pack weak)`; off-switch `AP_NO_CLEAVE_HOLD`. `vs_summoner` is NOT gated (a replenishing flood still
+funnels); `break_los` is NOT gated (ranged foes aren't cleave targets)) → `buff` (**escalates to handoff under FEATURE-3** —
 Berserk/Finesse/Heroism; **Might/Haste CONSERVED —
 spent only on NASTY/high-threat/not-a-comfortable-win**; the **aggressive Might/Haste-on-a-unique spend
 is DEMOTED (FEATURE-6)** — the one-Might-reserved-for-a-unique, the unique-only buff trigger, the
 zero-reserve spend and the 40%-HP gate vs a unique fire ONLY with a legacy unique tactic re-enabled
-(`AP_HUNT`/`AP_UNIQUE_RESET`); by default a unique hands off, so no autonomous unique buff) → `combat` (summoner-first,
-ranged, then kill-weakest; **rams THROUGH harmless butterflies** to reach the summoner; **waits for a
+(`AP_HUNT`/`AP_UNIQUE_RESET`); by default a unique hands off, so no autonomous unique buff) → `combat`
+(**FEATURE-12 LAYERED TARGET PRIORITY (qw attack.lua `make_melee_attack` order):** summoner-first → (1)
+`_is_los_danger` foes FIRST (qw monster-class.lua `los_danger`: dream sheep, glass eye, guardian serpent,
+hellion, moth of wrath, torpor snail, draconian shifter, entropy weaver — kill the slow/torpor/howl/confuse
+auras before plain foes) → (2) STAB opportunity (`find_player_stab_type != STAB_NO_STAB`: sleeping/
+distracted/incapacitated = free huge-multiplier kill) → (3) orc priest/wizard/high-priest/sorcerer bumped
+over plain orcs (`_is_orc_caster`, the smiter/buffer) → then the existing focus-ranged / kill-weakest
+order; **rams THROUGH harmless butterflies** to reach the summoner; **waits for a
 pure-melee foe to close so we strike first** when no ranged threat, but NOT vs a sleeping/fleeing/
 incapacitated foe) → **`hunt_unique`** *(DEMOTED, legacy `AP_HUNT=1` only)* (pursue a kiting hostile
 unique — e.g. Jeremiah — by its `mid` even out of LOS so it gets KILLED not abandoned; never leaves the
@@ -526,7 +543,9 @@ cleanly, never suicides) → **`stair_first`**
   gate vs a unique). Gate is `_legacy_tactic_on()`, independent of the handoff toggles. (Legacy off-name
   aliases `AP_NO_RUNE_RUSH`/`AP_NO_HUNT`/`AP_NO_UNIQUE_RESET` are GONE — these tactics are off by default.)
 - **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
-  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`, `AP_NO_NIBBLE`.
+  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`, `AP_NO_NIBBLE`,
+  `AP_NO_CLEAVE_HOLD` (FEATURE-12: force the funnel/peel policies on even with a cleaving Axe vs a weak
+  pack — restores the always-funnel behaviour; otherwise combat holds & cleaves a weak pack in the open).
 - **2026-06 fix toggles (all default-ON; set to DISABLE):** `AP_NO_WAIT_APPROACH` (combat wait-for-
   melee-to-close), `AP_NO_LOS_BREAK` (break-LOS vs ranged/caster), `AP_NO_HEAL_GATE` (require a hostile
   before quaffing heal/curing), `AP_NO_BUFF_GATE` (Might/Haste only on real threat), `AP_NO_ACTIVE_ESCAPE`

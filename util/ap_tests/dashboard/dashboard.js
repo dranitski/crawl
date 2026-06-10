@@ -342,6 +342,21 @@ function renderMonsters(arr, meta) {
       'incoming <b>' + num(meta.total_incoming_dpr) + '</b> DPR · ' +
       'our <b>' + num(meta.total_our_dpr) + '</b> DPR';
     root.appendChild(hdr);
+    // FEATURE-12: simultaneous-attacker geometry -- attackers reaching us HERE vs the best
+    // reachable nearby tile (and its direction). Justifies a reposition / handoff.
+    if (meta.attackers_here != null) {
+      const ah = document.createElement('div');
+      ah.className = 'mons-agg';
+      let s = 'attackers here <b>' + esc(String(meta.attackers_here)) + '</b>';
+      if (meta.attackers_best_nearby != null) {
+        s += ' · best nearby <b>' + esc(String(meta.attackers_best_nearby)) + '</b>';
+        const dir = meta.attackers_best_dir;
+        if (dir && dir !== 'here' && meta.attackers_best_nearby < meta.attackers_here)
+          s += ' (' + esc(String(dir)) + ')';
+      }
+      ah.innerHTML = s;
+      root.appendChild(ah);
+    }
     // FEATURE-10: aggregate resist-gap warning -- "⚠ unresisted fire in LOS".
     if (meta.resist_gaps && meta.resist_gaps.length) {
       const w = document.createElement('div');
