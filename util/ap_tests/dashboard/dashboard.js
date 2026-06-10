@@ -59,6 +59,7 @@ function render(d) {
   renderKit(d.kit || null);
   renderProjection(d.projection || []);
   renderMonsters(d.monsters || [], d.monsters_meta || null);
+  renderMemory(d.memory || null);   // R2 out-of-LOS monster memory
   renderSpawns(d.spawns || [], d.spawns_meta || null);
   renderHistory(d.history || []);
   renderRaw(d.raw || {});
@@ -448,6 +449,34 @@ function renderMonsters(arr, meta) {
   });
   tbl.appendChild(tb);
   root.appendChild(tbl);
+}
+
+
+// ---------- PANEL 4b: remembered (out of sight) monsters — R2 ----------
+function renderMemory(mem) {
+  const el = $('memory');
+  if (!mem || mem.enabled === false) { el.innerHTML = '<div class="empty">memory disabled</div>'; return; }
+  const rows = mem.here || [];
+  const elsewhere = mem.elsewhere || [];
+  let html = '';
+  if (!rows.length) {
+    html += '<div class="empty">nothing remembered out of sight on this level</div>';
+  } else {
+    html += '<table class="mons"><thead><tr><th>name</th><th>seen</th><th>dist</th><th>HD</th><th>inc DPR</th><th>flags</th></tr></thead><tbody>';
+    rows.forEach((e) => {
+      const flags = [e.unique ? 'unique' : '', e.caster ? 'caster' : '', e.nasty ? 'nasty' : '', e.ranged ? 'ranged' : '']
+        .filter(Boolean).map((f) => '<span class="tag' + (f === 'unique' || f === 'caster' || f === 'nasty' ? ' scary' : '') + '">' + f + '</span>').join(' ');
+      const hot = Number(e.ago) <= Number(mem.window) ? ' class="mem-hot"' : '';
+      html += '<tr' + hot + '><td>' + esc(e.name) + '</td><td>' + Number(e.ago) + 't ago</td><td>' +
+        Number(e.dist) + '</td><td>' + Number(e.hd) + '</td><td>' + esc(String(e.incoming_dpr)) + '</td><td>' + flags + '</td></tr>';
+    });
+    html += '</tbody></table>';
+  }
+  if (elsewhere.length) {
+    html += '<div class="mem-elsewhere">elsewhere: ' + elsewhere
+      .map((l) => esc(l.level) + ' × ' + Number(l.count)).join(' · ') + '</div>';
+  }
+  el.innerHTML = html;
 }
 
 // ---------- PANEL 5: branch spawn table (FEATURE-5) ----------

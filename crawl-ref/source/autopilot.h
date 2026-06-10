@@ -12,6 +12,7 @@
 #include "command-type.h"
 
 class scorefile_entry;
+class monster;
 
 // Whether the autopilot is currently driving the game.
 bool autopilot_active();
@@ -78,3 +79,8 @@ void autopilot_snapshot();
 // entry so post-run analysis can classify the cause of death. No-op when
 // telemetry is disabled.
 void autopilot_record_death(const scorefile_entry &se);
+
+// R2 OUT-OF-LOS MONSTER MEMORY: called from mon-death.cc monster_die() for every real
+// monster death (any level, any killer) so the remembered-monsters registry forgets it.
+// Cheap no-op when the registry is empty / the autopilot has never run.
+void autopilot_note_monster_death(const monster &mons);

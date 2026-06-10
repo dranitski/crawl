@@ -9,6 +9,7 @@
 
 #include "act-iter.h"
 #include "areas.h"
+#include "autopilot.h"
 #include "arena.h"
 #include "artefact.h"
 #include "art-enum.h"
@@ -2535,6 +2536,10 @@ item_def* monster_die(monster& mons, killer_type killer,
             return place_monster_corpse(mons);
         return nullptr;
     }
+
+    // AUTOPILOT (R2 out-of-LOS monster memory): this monster is really dying (all the
+    // avoided-death early-returns are above) -- forget it on any level.
+    autopilot_note_monster_death(mons);
 
     // If the monster was calling the tide, let go now.
     mons.del_ench(ENCH_TIDE);

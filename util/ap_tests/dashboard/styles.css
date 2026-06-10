@@ -285,3 +285,7 @@ table.proj.hist td.num.v-lose  { color: var(--red); }
 .kit-item.kit-esc { border: 1px solid var(--yellow); }
 .kit-n { font-weight: 700; color: var(--green); }
 .kit-ch { color: var(--muted); }
+
+/* R2: remembered-monsters panel */
+.mem-hot td { background: rgba(255, 165, 0, 0.08); }
+.mem-elsewhere { margin-top: 6px; font-size: var(--fs-sm); color: var(--muted, #888); }

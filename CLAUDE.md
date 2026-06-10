@@ -133,6 +133,17 @@ used). Tune by hand against live play, not the frozen suite.
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
   match. **FEATURE-6: `metric` (was `yardstick`) = `"spawn-weighted vs <branch:depth> (N spawns)"`** — the
   dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags(FEATURE-9: includes `hand_caster` when the type ∈ the caster set),scary_reason(FEATURE-9: `"rF gap"`/`"out-of-depth"`/… when the foe is an out-of-depth/under-resisted `scary_monsters` member, else `""`),resist_gap(FEATURE-10: under-resisted element kind `"fire"`/`"cold"`/`"elec"`/`"pois"`/`"acid"` when the foe ∈ qw's per-element `*_resistance_monsters` lists, we under-resist at qw's `want_resistance` thresholds (rF<3/rC<3/rElec<1/rPois<1/rCorr none) AND it can reach/hit us; intel only — NO autonomous resistance quaff, FEATURE-3 stands; else `""`)}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr, resist_gaps(FEATURE-10: de-duped list of under-resisted elements across LOS → panel-4 "⚠ unresisted <elem> in LOS" header), attackers_here/attackers_best_nearby/attackers_best_dir(FEATURE-12: `_max_attackers_at(you.pos())` vs the min over reachable adjacent tiles + its compass dir — simultaneous-attacker geometry, "attackers here N · best nearby M" panel-4 header)}` (dieR `"inf"` when nothing can hurt us; `monsters[].flags` also carries FEATURE-12 `los_danger`/`stab`); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
+  **`memory`** (R2, DONE) — out-of-LOS monster memory: every non-harmless hostile SEEN is
+  remembered (mid/type/name/level/last-pos/last-seen-turn/threat flags/modeled incoming DPR) until
+  CONFIRMED KILLED (a `mon-death.cc monster_die` hook erases it on any level); built by
+  `_ap_memory_json()` → `{enabled, window, here:[{name,ago,dist,hd,incoming_dpr,unique,caster,
+  nasty,ranged}] (out-of-sight on the CURRENT level, newest-first, cap 20), elsewhere:[{level,
+  count}] (the cross-level "8 left below" ledger)}`. Drives: the unique/caster handoff triggers
+  STAY ACTIVE for `AP_MEM_WINDOW` (default 30) turns after the foe leaves LOS while its last-seen
+  pos is within 12 tiles (so the copilot/safe-to-resume doesn't relax the moment a nasty foe rounds
+  a corner), and the rest policy DEFERS a long rest when a dangerous foe was seen ≤20t ago within
+  12 tiles ("rest: deferred"). Persisted in `you.props["ap_mon_mem"]` like the nav-memory;
+  `AP_NO_MEM` disables. Dashboard panel 4b "Remembered (out of sight)". ·
   **`history`** (FEATURE-7, DONE) — session handoff-history: an in-memory `vector<handoff_record>`
   (cap 200) appended once per handoff in `_ap_handoff` (`_ap_history_push`), serialized NEWEST-FIRST
   as `[{turn,place,reason,trigger,hp,mhp,hp_pct,top_threat}]` (`top_threat` = most-dangerous LOS
@@ -617,6 +628,9 @@ cleanly, never suicides) → **`stair_first`**
   unexpected level change not via a deliberate `>`/`<` = shaft/portal/trap fall → hand off),
   `AP_HANDOFF_INVIS` (FEATURE-3 — a sensed-but-invisible hostile nearby → hand off).
   `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
+  **R2 monster memory:** `AP_NO_MEM` (disable the out-of-LOS monster memory entirely),
+  `AP_MEM_WINDOW` (turns a remembered out-of-sight foe keeps the unique/caster trigger active /
+  counts as "near", default 30).
   **`AP_CONFUSED_REST`** (FEATURE-4, default ON — a CONFUSED-status exception to `AP_HANDOFF_STATUS`:
   confused with NO hostile in LOS ⇒ don't hand off, long-rest/wait the confusion out in place and
   resume; confused with a hostile in LOS, or any other affliction, still hands off. Set 0 to restore

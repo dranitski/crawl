@@ -1117,11 +1117,182 @@ static bool _ap_bad_corrosion()
 // stuck/no-progress trigger (AP_HANDOFF_STUCK) lives in _decide()'s watchdog (it owns
 // per-level no-progress state) and is NOT re-evaluated here -- it cannot be checked
 // without that state, and clears the moment the player makes progress.
+// ===========================================================================
+// OUT-OF-LOS MONSTER MEMORY (ROUND-3 R2)
+//
+// Every non-harmless hostile SEEN on a level is REMEMBERED -- mid, type, last-seen
+// position and turn, threat flags, modeled incoming DPR -- until it is confirmed
+// KILLED (a mon-death.cc hook erases it on any level). A monster that merely steps
+// out of LOS therefore stays known as "seen N turns ago", so the copilot does not
+// relax the instant a nasty foe rounds a corner:
+//   - the unique/caster handoff triggers stay ACTIVE for AP_MEM_WINDOW turns after
+//     the foe leaves sight (and so does the safe-to-resume re-eval), and
+//   - the rest policy refuses to settle into a long rest while a dangerous foe was
+//     seen nearby moments ago.
+// Cross-level tracking is free: an entry keeps the level it was last SEEN on, so
+// after we lure 2 of 10 upstairs the registry still lists 8 on the level below --
+// the stair-lure cycle (R3) reads those counts. Persisted in you.props like the
+// nav-memory; killed monsters never resurrect into the registry (mid is save-stable).
+// RNG-free (pure reads + the existing RNG-free incoming model). AP_NO_MEM disables.
+// ===========================================================================
+
+struct mon_mem
+{
+    mid_t        mid = 0;
+    monster_type type = MONS_PROGRAM_BUG;
+    string       name;
+    level_id     level;          // level it was last SEEN on
+    coord_def    last_pos;
+    int          last_seen_turn = 0;
+    int          hd = 0;
+    bool         unique = false, caster = false, nasty = false, ranged = false;
+    double       incoming_dpr = 0.0;   // modeled DPR vs us at last sighting
+};
+static map<mid_t, mon_mem> s_mon_mem;
+
+static bool _mem_on() { return !getenv("AP_NO_MEM"); }
+
+// How long (game turns) after losing sight a remembered foe still counts as "near"
+// for the caution integrations below. Knob AP_MEM_WINDOW (default 30).
+static int _mem_window()
+{
+    static int w = -1;
+    if (w < 0)
+    {
+        const char *e = getenv("AP_MEM_WINDOW");
+        w = e ? atoi(e) : 30;
+        if (w < 0) w = 0;
+    }
+    return w;
+}
+
+// Upsert every visible non-harmless hostile, once per game turn. A monster seen
+// non-hostile (charmed/neutral) is dropped -- it is no longer a tracked threat.
+static void _mem_update()
+{
+    if (!_mem_on())
+        return;
+    static int seen_turn = -1;
+    static unsigned int gen = ~0u;
+    if (gen != s_game_gen) { gen = s_game_gen; seen_turn = -1; }
+    if (you.num_turns == seen_turn)
+        return;
+    seen_turn = you.num_turns;
+    const level_id here = level_id::current();
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || _ap_harmless(m))
+            continue;
+        if (m->attitude != ATT_HOSTILE)
+        {
+            s_mon_mem.erase(m->mid);
+            continue;
+        }
+        mon_mem &e = s_mon_mem[m->mid];
+        e.mid  = m->mid;
+        e.type = m->type;
+        e.name = m->name(DESC_PLAIN);
+        e.level = here;
+        e.last_pos = m->pos();
+        e.last_seen_turn = you.num_turns;
+        e.hd = m->get_hit_dice();
+        e.unique = mons_is_unique(m->type);
+        e.caster = _is_hand_caster(m->type);
+        e.nasty  = (int) mons_threat_level(*m, false) >= MTHRT_NASTY;
+        e.ranged = _ranged_threat(m);
+        const incoming_magic mag = _incoming_magic_dpr(m);
+        e.incoming_dpr = _incoming_melee_dpr(m) + mag.unavoidable + mag.avoidable;
+    }
+    // Bound the registry: evict oldest-seen past a generous cap (a long game's dead
+    // monsters are erased by the death hook; this only catches never-killed strays).
+    while (s_mon_mem.size() > 256)
+    {
+        auto worst = s_mon_mem.begin();
+        for (auto it = s_mon_mem.begin(); it != s_mon_mem.end(); ++it)
+            if (it->second.last_seen_turn < worst->second.last_seen_turn)
+                worst = it;
+        s_mon_mem.erase(worst);
+    }
+}
+
+// Death hook (called from mon-death.cc monster_die for every real death, any level,
+// any killer): the monster is GONE -- forget it. Cheap no-op when the registry is empty.
+void autopilot_note_monster_death(const monster &mons)
+{
+    if (!s_mon_mem.empty() && s_mon_mem.count(mons.mid))
+    {
+        _runlog("SYSTEM", "memdbg: erase mid=%u name=%s", (unsigned) mons.mid,
+                s_mon_mem[mons.mid].name.c_str());
+        s_mon_mem.erase(mons.mid);
+    }
+}
+
+// Is this remembered foe visibly present right now? Then the LIVE triggers/panels own
+// it -- memory-based caution only applies to the out-of-sight ones.
+static bool _mem_visible_now(const mon_mem &e)
+{
+    // you.can_see = in LOS *and* not invisible-to-us. (visible_to alone is only the
+    // invisibility check -- it is true for a monster across the level, which would
+    // wrongly exclude every remembered foe from the out-of-sight logic.)
+    if (monster *m = monster_by_mid(e.mid))
+        return m->alive() && you.can_see(*m);
+    return false;
+}
+
+// The most recently seen REMEMBERED-but-out-of-sight dangerous foe (unique / hand-
+// caster / NASTY tier) on the current level, seen within `window` turns and last seen
+// within `radius` tiles of us (radius 0 = anywhere on the level). nullptr when none.
+static const mon_mem *_mem_recent_danger(int window, int radius)
+{
+    if (!_mem_on())
+        return nullptr;
+    const level_id here = level_id::current();
+    const mon_mem *best = nullptr;
+    for (const auto &kv : s_mon_mem)
+    {
+        const mon_mem &e = kv.second;
+        if (e.level != here)
+            continue;
+        if (you.num_turns - e.last_seen_turn > window)
+            continue;
+        if (radius > 0 && grid_distance(you.pos(), e.last_pos) > radius)
+            continue;
+        if (!(e.unique || e.caster || e.nasty))
+            continue;
+        if (_mem_visible_now(e))
+            continue;
+        if (!best || e.last_seen_turn > best->last_seen_turn)
+            best = &e;
+    }
+    return best;
+}
+
 static void _ap_danger_all(vector<ap_danger> &reasons)
 {
     // 1. Hostile UNIQUE anywhere in LOS (monster_near_iterator => already LOS-bound).
     if (_handoff_on("AP_HANDOFF_UNIQUE") && _hostile_unique_near(LOS_RADIUS))
         reasons.push_back({"AP_HANDOFF_UNIQUE", "hostile unique in view"});
+    // 1m. R2 MEMORY: a hostile unique that slipped OUT of LOS within the last
+    //     AP_MEM_WINDOW turns is still near -- keep the trigger (and the safe-to-resume
+    //     re-eval) ACTIVE so the copilot doesn't relax the moment it rounds a corner.
+    else if (_handoff_on("AP_HANDOFF_UNIQUE") && _mem_on())
+    {
+        for (const auto &kv : s_mon_mem)
+        {
+            const mon_mem &e = kv.second;
+            if (e.unique && e.level == level_id::current()
+                && you.num_turns - e.last_seen_turn <= _mem_window()
+                && grid_distance(you.pos(), e.last_pos) <= 12
+                && !_mem_visible_now(e))
+            {
+                reasons.push_back({"AP_HANDOFF_UNIQUE",
+                    make_stringf("%s nearby (out of sight, seen %dt ago)",
+                                 e.name.c_str(), you.num_turns - e.last_seen_turn)});
+                break;
+            }
+        }
+    }
 
     // 1b. FEATURE-9: a hostile "hand monster" in LOS -- a caster/smiter/hexer/drainer
     //     (qw hand_monsters) whose lethality (smite/torment/drain/paralyse/banish/
@@ -1144,6 +1315,26 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
                 reasons.push_back({"AP_HANDOFF_CASTER",
                                    "dangerous caster: " + m->name(DESC_PLAIN)});
                 break;
+            }
+        }
+        // R2 MEMORY: a hand-caster that left LOS within the window is still near --
+        // keep the trigger active (same rationale as the unique memory check above).
+        if (_mem_on()
+            && (reasons.empty() || reasons.back().code != "AP_HANDOFF_CASTER"))
+        {
+            for (const auto &kv : s_mon_mem)
+            {
+                const mon_mem &e = kv.second;
+                if (e.caster && e.level == level_id::current()
+                    && you.num_turns - e.last_seen_turn <= _mem_window()
+                    && grid_distance(you.pos(), e.last_pos) <= 12
+                    && !_mem_visible_now(e))
+                {
+                    reasons.push_back({"AP_HANDOFF_CASTER",
+                        make_stringf("dangerous caster %s nearby (out of sight, seen %dt ago)",
+                                     e.name.c_str(), you.num_turns - e.last_seen_turn)});
+                    break;
+                }
             }
         }
     }
@@ -5169,6 +5360,17 @@ static command_type _policy_rest()
 {
     if (_nearest_hostile())
         return CMD_NO_CMD;
+    // R2 MEMORY: don't settle into a (long, vulnerable) rest while a dangerous foe was
+    // seen NEARBY moments ago -- it is probably one corner away, not gone. Falling
+    // through keeps us moving (explore/descend re-meet it -> the combat policies own
+    // it) instead of napping next to a lurking Sigmund. Tighter window than the danger
+    // triggers (20t / 12 tiles): resting is the deliberate let-the-guard-down act.
+    if (const mon_mem *e = _mem_recent_danger(min(20, _mem_window()), 12))
+    {
+        _ap_why(make_stringf("rest: deferred (%s seen %dt ago)",
+                             e->name.c_str(), you.num_turns - e->last_seen_turn));
+        return CMD_NO_CMD;
+    }
     // CMD_REST only elapses a turn if the engine ACTUALLY rests. Two ways it no-ops
     // (and busy-loops -> now suicides): (1) a regeneration-inhibiting monster in LOS,
     // incl. invisible/sensed ones _nearest_hostile() misses; can_rest_here() catches
@@ -8513,6 +8715,28 @@ static void _persist_ap_state()
         }
         you.props["ap_handoff_hist"] = hh;
     }
+    // R2: out-of-LOS monster memory -- mid/type/name/level/pos/turn/hd/flags/incoming,
+    // records joined by RS (\x1e), fields by US (\x1f), exactly like the history above.
+    {
+        const char FS = '\x1f';
+        string mm;
+        for (const auto &kv : s_mon_mem)
+        {
+            const mon_mem &e = kv.second;
+            if (!mm.empty()) mm += '\x1e';
+            mm += make_stringf("%u", (unsigned) e.mid);               mm += FS;
+            mm += make_stringf("%d", (int) e.type);                   mm += FS;
+            mm += e.name;                                             mm += FS;
+            mm += e.level.describe();                                 mm += FS;
+            mm += make_stringf("%d,%d", e.last_pos.x, e.last_pos.y);  mm += FS;
+            mm += make_stringf("%d", e.last_seen_turn);               mm += FS;
+            mm += make_stringf("%d", e.hd);                           mm += FS;
+            mm += make_stringf("%d%d%d%d", (int) e.unique, (int) e.caster,
+                               (int) e.nasty, (int) e.ranged);        mm += FS;
+            mm += make_stringf("%.3f", e.incoming_dpr);
+        }
+        you.props["ap_mon_mem"] = mm;
+    }
 }
 static void _restore_ap_state()
 {
@@ -8593,6 +8817,40 @@ static void _restore_ap_state()
             s_handoff_history.push_back(r);
         }
     }
+    // R2: out-of-LOS monster memory (mirrors the persist block above).
+    if (you.props.exists("ap_mon_mem"))
+    {
+        s_mon_mem.clear();
+        for (const string &rec : split_string("\x1e", you.props["ap_mon_mem"].get_string(),
+                                              false, true))
+        {
+            if (rec.empty()) continue;
+            const vector<string> f = split_string("\x1f", rec, false, true);
+            if (f.size() < 9) continue;
+            mon_mem e;
+            e.mid  = (mid_t) strtoul(f[0].c_str(), nullptr, 10);
+            e.type = (monster_type) atoi(f[1].c_str());
+            e.name = f[2];
+            e.level = level_id::parse_level_id(f[3]);
+            {
+                const vector<string> xy = split_string(",", f[4], false, true);
+                if (xy.size() == 2)
+                    e.last_pos = coord_def(atoi(xy[0].c_str()), atoi(xy[1].c_str()));
+            }
+            e.last_seen_turn = atoi(f[5].c_str());
+            e.hd = atoi(f[6].c_str());
+            if (f[7].size() >= 4)
+            {
+                e.unique = f[7][0] == '1';
+                e.caster = f[7][1] == '1';
+                e.nasty  = f[7][2] == '1';
+                e.ranged = f[7][3] == '1';
+            }
+            e.incoming_dpr = atof(f[8].c_str());
+            if (e.mid)
+                s_mon_mem[e.mid] = e;
+        }
+    }
 }
 
 // B1 NEW-GAME LIFECYCLE RESET. Called from startup.cc _post_init() for BOTH a freshly
@@ -8648,6 +8906,9 @@ void autopilot_new_game()
     s_los_break_turn = -1; s_los_break_prev = coord_def();
     s_los_break_run = 0;   s_los_break_last = -1;
     s_hunt_mid = 0;        s_hunt_start = -1;
+
+    // R2: out-of-LOS monster memory.
+    s_mon_mem.clear();
 
     // Navigation memory (cleared/avoid/visited/portals/subbranch/lair/strict-gate).
     s_cleared_levels.clear();
@@ -9432,6 +9693,63 @@ static string _ap_invis_json()
     return j;
 }
 
+// R2: the out-of-LOS monster-memory key -- what we remember but cannot see. `here` =
+// out-of-sight remembered hostiles on the CURRENT level (newest-first, cap 20; the
+// visibly-present ones are the monsters[] panel's job); `elsewhere` = per-level counts
+// of remembered hostiles on OTHER levels (e.g. "8 left below" mid stair-lure).
+static string _ap_memory_json()
+{
+    const level_id here = level_id::current();
+    vector<const mon_mem *> rows;
+    map<string, int> elsewhere;
+    for (const auto &kv : s_mon_mem)
+    {
+        const mon_mem &e = kv.second;
+        if (e.level == here)
+        {
+            if (!_mem_visible_now(e))
+                rows.push_back(&e);
+        }
+        else
+            elsewhere[e.level.describe()]++;
+    }
+    sort(rows.begin(), rows.end(), [](const mon_mem *a, const mon_mem *b)
+         { return a->last_seen_turn > b->last_seen_turn; });
+    if (rows.size() > 20)
+        rows.resize(20);
+    string j = "{";
+    j += make_stringf("\"enabled\":%s,", _mem_on() ? "true" : "false");
+    j += make_stringf("\"window\":%d,", _mem_window());
+    j += "\"here\":[";
+    for (size_t i = 0; i < rows.size(); ++i)
+    {
+        const mon_mem &e = *rows[i];
+        if (i) j += ",";
+        j += "{";
+        j += "\"name\":" + _json_str(e.name) + ",";
+        j += make_stringf("\"ago\":%d,", you.num_turns - e.last_seen_turn);
+        j += make_stringf("\"dist\":%d,", grid_distance(you.pos(), e.last_pos));
+        j += make_stringf("\"hd\":%d,", e.hd);
+        j += make_stringf("\"incoming_dpr\":%.3g,", e.incoming_dpr);
+        j += make_stringf("\"unique\":%s,\"caster\":%s,\"nasty\":%s,\"ranged\":%s",
+                          e.unique ? "true" : "false", e.caster ? "true" : "false",
+                          e.nasty  ? "true" : "false", e.ranged ? "true" : "false");
+        j += "}";
+    }
+    j += "],";
+    j += "\"elsewhere\":[";
+    bool first = true;
+    for (const auto &kv : elsewhere)
+    {
+        if (!first) j += ",";
+        first = false;
+        j += "{\"level\":" + _json_str(kv.first)
+           + make_stringf(",\"count\":%d}", kv.second);
+    }
+    j += "]}";
+    return j;
+}
+
 // FEATURE-2: serialize ONE structured state.json (the dashboard data document) into
 // CRAWL_AP_DEBUG_DIR, ATOMICALLY (tmp + rename, so a poller never reads a torn file).
 // One top-level key per dashboard panel; numbers/marks are the SAME ones the text
@@ -9563,6 +9881,10 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     // -- escape (FEATURE-14): flee feasibility -- can we reach the nearest up-stair before
     // the fastest LOS pursuer catches us (qw enemy_can_flee_attack distance-gain). --
     j += "\"escape\":" + _ap_escape_json() + ",";
+
+    // -- memory (R2): remembered-but-out-of-sight hostiles ("seen N turns ago") on this
+    // level + per-level counts elsewhere (the stair-lure "8 left below" ledger). --
+    j += "\"memory\":" + _ap_memory_json() + ",";
 
     // -- decision (FEATURE-7): the copilot's current/last decision as structured fields --
     // policy that fired, its human-readable reason (g_ap_why), the resolved command, and
@@ -10091,6 +10413,10 @@ static command_type _decide()
             _persist_ap_state();
         }
     }
+
+    // R2: refresh the out-of-LOS monster memory (once per game turn) before anything
+    // reads it -- the danger gate, the rest gate, and the dump serializers below.
+    _mem_update();
 
     // Track HP lost during the game turn that just completed (observation, not the
     // damage model) so the buff policy can rage when we're ACTUALLY bleeding out in a
