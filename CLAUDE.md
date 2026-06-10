@@ -437,6 +437,19 @@ cleanly, never suicides) → **`stair_first`**
   cleared — a lingering poison/fire cloud no longer leaves a level "partially explored". The
   read-to-ID routine **never blind-reads a cloud/menu scroll** (`SCR_POISON`/immolation/enchant/
   identify/etc.), the root cause of the seed-1 D:1 self-poison-cloud partial-explore bug.
+  **FEATURE-15 RIGOROUS EXPLORED GATE (qw goals.lua `explored_level`/`have_all_stairs`; knob
+  `AP_STRICT_EXPLORED`, default ON):** before accepting "Done exploring." as `cleared`, verify every
+  GENERATED stone up- AND down-stair (qw `num_required_stairs`: 3 up + 3 down on a connected-branch
+  interior level; 0 up at a branch top, 0 down at a branch bottom; 0 for portal/Abyss/Pan/Tomb/Hells)
+  is SEEN in map memory AND TRAVEL-REACHABLE (`_ap_strict_explored`, one engine flood). If a required
+  stair is unseen/unreachable, **keep CHARTING** — travel to the nearest reachable stone stair not yet
+  walked up to (visiting one reveals its surroundings, which can expose the connection to the missing
+  stair) — instead of descending prematurely past a vault-hidden branch/loot. **Bounded
+  (`AP_STRICT_BUDGET`, default 300 turns/level):** when no reachable uncharted stair remains OR the
+  budget is spent, accept `cleared` anyway and LOG why (`cleared (strict)` vs `cleared (budget-accepted:
+  <gap>)`) — never spins/deadlocks. Common case (full autoexplore already saw+reached all 6 stone
+  stairs) passes instantly = zero overhead. Surfaced in `state.json` `raw.nav`
+  (`strict_explored`/`strict_gap`/`clear_label`).
 - **Unified benefit projection (default ON):** ONE pipeline drives skills + all gear. Over a set of
   **domains** — `Skills`, the 6 armour slots (`Body`/`Offhand`(shield)/`Helmet`/`Gloves`/`Boots`/`Cloak`),
   `Weapon`, and the two jewellery slot-types (`Ring`/`Amulet`) — it runs
@@ -522,7 +535,14 @@ cleanly, never suicides) → **`stair_first`**
   instead of suiciding — a stuck character is the player's to rescue, not to kill. Still: a hidden
   reroute masks bugs, so don't reroute — pause and fix the real nav gap in the responsible policy.
   (The old `trapped`-record SUICIDE remains available for unattended/legacy `-autopilot` runs behind
-  a knob, OFF by default.)
+  a knob, OFF by default.) **FEATURE-15 ESCAPE-HATCH (qw plans-stuck.lua; knob `AP_STUCK_HATCH`,
+  DEFAULT OFF, unattended/legacy only):** when the watchdog would fire AND the knob is set, try qw's
+  self-rescue ladder (`_ap_stuck_hatch`) BEFORE the normal stuck handling — (1) standing on an escape
+  hatch → take it; (2) travel to a known reachable escape hatch (up preferred, then down) and take it
+  on arrival; (3) a bounded ≤50-step deterministic wander (RNG-free, rotates the 8 compass dirs) to
+  break a local pocket — then fall back to normal handling (handoff in copilot / terminate in
+  unattended) if the ladder can't act. With the knob unset the ladder is never invoked → the default
+  stuck path is **byte-identical**.
 
 ## Env knobs
 - **Debug/run:** `CRAWL_AP_DEBUG_DIR` (dump dir, default `../../util/ap_tests/.debug/`),
@@ -604,6 +624,12 @@ cleanly, never suicides) → **`stair_first`**
 - **Stair-nibble:** `AP_NO_NIBBLE` (disable the per-entrance routine), `AP_NIBBLE_R` (radius
   around each arrival stair, default 25), `AP_NIBBLE_BUDGET` (per-level turn backstop before
   abandoning the routine, default 600).
+- **Strict explored / stuck-hatch (FEATURE-15):** `AP_STRICT_EXPLORED` (default ON — rigorous
+  all-stone-stairs-seen-and-reachable gate before accepting `cleared`; set 0 to accept on plain
+  "Done exploring." with label `no-strict-gate`), `AP_STRICT_BUDGET` (per-level charting turn
+  backstop, default 300; at budget accept `cleared` as `budget-accepted: <gap>`). `AP_STUCK_HATCH`
+  (DEFAULT OFF, unattended/legacy only — try the escape-hatch self-rescue ladder before the normal
+  stuck handling; with it unset the default stuck path is byte-identical).
 - **Diagnostics (→ telemetry):** `AP_SPIN_DIAG`, `AP_COMBAT_DIAG`, `AP_DESCEND_DIAG`, `AP_MAPDUMP`,
   `AP_ALTARDUMP`, `CRAWL_AP_NOMODEL` (verify the fight model is RNG-free), `CRAWL_AUTOPILOT_LOG`.
 - **Equip projection (→ run-log, `CRAWL_AP_RUNLOG`):** `AP_EQUIP_DIAG` logs every gear-domain

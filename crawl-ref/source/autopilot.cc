@@ -5978,6 +5978,72 @@ static coord_def _engine_explore_target(int &status)
     return whereto;
 }
 
+// FEATURE-15 (qw stairs.lua num_required_stairs): how many GENERATED stone stairs of a
+// direction a normal interior level has. Connected-branch interior levels have 3 stone UP
+// and 3 stone DOWN stairs; a branch TOP (depth 1) has no stone UP (the way up is the branch
+// exit/escape), a branch BOTTOM (deepest) has no stone DOWN. Portal/Abyss/Pan/Tomb/Hells do
+// NOT follow the 3/3 rule -> return 0 (the strict gate then never fires there). RNG-free.
+static int _required_stone_stairs(const level_id &lev, bool down)
+{
+    const branch_type br = lev.branch;
+    if (!is_connected_branch(br) || is_hell_branch(br) || br == BRANCH_TOMB)
+        return 0;
+    if (down)
+        return lev.depth >= brdepth[br] ? 0 : 3;   // bottom: no deeper stone stairs
+    return lev.depth <= 1 ? 0 : 3;                 // top: up is the branch exit
+}
+
+// FEATURE-15 RIGOROUS "EXPLORED" (qw goals.lua explored_level / have_all_stairs): a level is
+// strictly explored only when every generated stone up- AND down-stair is SEEN (in map memory)
+// and TRAVEL-REACHABLE. Counts map-known stone stairs reachable via one engine flood and
+// compares to the qw required count. Sets *why to the first gap found. RNG-free, read-only.
+static bool _ap_strict_explored(string *why)
+{
+    const level_id here = level_id::current();
+    const int req_up   = _required_stone_stairs(here, false);
+    const int req_down = _required_stone_stairs(here, true);
+    if (req_up == 0 && req_down == 0)
+        return true;
+    fill_travel_point_distance(you.pos());
+    int up_seen = 0, up_reach = 0, dn_seen = 0, dn_reach = 0;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        const coord_def p = *ri;
+        if (!env.map_knowledge(p).known())
+            continue;
+        const dungeon_feature_type f = env.map_knowledge(p).feat();
+        const bool reach = (p == you.pos() || travel_point_distance[p.x][p.y] > 0);
+        if (f == DNGN_STONE_STAIRS_UP_I || f == DNGN_STONE_STAIRS_UP_II
+            || f == DNGN_STONE_STAIRS_UP_III)
+        {
+            ++up_seen; if (reach) ++up_reach;
+        }
+        else if (_is_stone_down(f))
+        {
+            ++dn_seen; if (reach) ++dn_reach;
+        }
+    }
+    if (up_reach < req_up)
+    {
+        if (why) *why = (up_seen < req_up) ? "up-stair unseen" : "up-stair unreachable";
+        return false;
+    }
+    if (dn_reach < req_down)
+    {
+        if (why) *why = (dn_seen < req_down) ? "down-stair unseen" : "down-stair unreachable";
+        return false;
+    }
+    return true;
+}
+
+// FEATURE-15: per-level strict-gate bookkeeping. s_strict_start = the turn we first withheld
+// a level's clear (budget anchor); s_strict_charted = stone stairs we have walked up to during
+// the charting pass (so we never re-target one); s_clear_label = how each level was finally
+// accepted ("strict" vs "budget-accepted: <gap>"), surfaced in state.json nav.
+static map<level_id, int>    s_strict_start;
+static set<level_pos>        s_strict_charted;
+static map<level_id, string> s_clear_label;
+
 static command_type _policy_explore()
 {
     const level_id here = level_id::current();
@@ -6040,11 +6106,81 @@ static command_type _policy_explore()
         // No reachable explore target. estatus==0 => EST_FULLY_EXPLORED (genuinely done);
         // nonzero => only UNREACHABLE places/items remain (autoexplore itself stops here).
         // Either way nothing more is reachable -> mark cleared so descend can proceed.
+        //
+        // FEATURE-15 RIGOROUS EXPLORED GATE (qw explored_level): before accepting cleared,
+        // verify every generated stone up/down stair is SEEN and TRAVEL-REACHABLE. When a
+        // stair is missing/unreachable, keep CHARTING -- travel to the nearest reachable
+        // stone stair we have not yet walked up to (visiting one reveals its surroundings,
+        // which can expose the connection to the missing stair). Bounded by AP_STRICT_BUDGET
+        // turns/level so a stair that is unreachable BY DESIGN (behind a vault) never spins:
+        // when no reachable uncharted stair remains, OR the budget is spent, accept cleared
+        // anyway and LOG why. Knob AP_STRICT_EXPLORED (default ON). On the common case (full
+        // autoexplore already saw + reached all 6 stone stairs) the gate passes instantly =>
+        // zero overhead; the charting fires only on a genuinely-incomplete level.
+        string strict_why;
+        const char *seopt = getenv("AP_STRICT_EXPLORED");
+        const bool strict_on = !seopt || atoi(seopt) != 0;
+        bool budget_accepted = false;
+        if (strict_on && !_ap_strict_explored(&strict_why))
+        {
+            static const int sbudget = []{
+                const char *e = getenv("AP_STRICT_BUDGET"); int v = e ? atoi(e) : 300;
+                return v > 0 ? v : 300; }();
+            if (!s_strict_start.count(here))
+                s_strict_start[here] = you.num_turns;
+            const bool budget_left = (you.num_turns - s_strict_start[here]) <= sbudget;
+            coord_def stgt; int best_d = INT_MAX;
+            if (budget_left)
+            {
+                fill_travel_point_distance(you.pos());
+                for (rectangle_iterator ri(1); ri; ++ri)
+                {
+                    const coord_def p = *ri;
+                    if (!env.map_knowledge(p).known())
+                        continue;
+                    const dungeon_feature_type f = env.map_knowledge(p).feat();
+                    if (!_is_stone_down(f)
+                        && f != DNGN_STONE_STAIRS_UP_I && f != DNGN_STONE_STAIRS_UP_II
+                        && f != DNGN_STONE_STAIRS_UP_III)
+                    {
+                        continue;
+                    }
+                    if (s_strict_charted.count(level_pos(here, p)))
+                        continue;
+                    if (grid_distance(you.pos(), p) <= 1)  // adjacent/here -> already charted
+                    {
+                        s_strict_charted.insert(level_pos(here, p));
+                        continue;
+                    }
+                    if (travel_point_distance[p.x][p.y] <= 0)   // seen but unreachable -> skip
+                        continue;
+                    const int d = grid_distance(you.pos(), p);
+                    if (d < best_d) { best_d = d; stgt = p; }
+                }
+            }
+            if (!stgt.origin())
+            {
+                _ap_why(make_stringf("strict-explored: %s -- chart stair @(%d,%d) before clearing",
+                                     strict_why.c_str(), stgt.x, stgt.y));
+                _runlog("CLEAR", "strict-explored gate on %s: %s; chart stair @(%d,%d)",
+                        here.describe().c_str(), strict_why.c_str(), stgt.x, stgt.y);
+                const command_type c = _travel_to(stgt);
+                if (c != CMD_NO_CMD)
+                    return c;                          // charting -> elapses a turn
+                s_strict_charted.insert(level_pos(here, stgt));  // can't reach -> don't retry
+            }
+            // No reachable uncharted stair, or budget spent -> accept, but note WHY.
+            budget_accepted = true;
+        }
         s_cleared_levels.insert(here);
+        s_clear_label[here] = budget_accepted ? ("budget-accepted: " + strict_why)
+                                              : (strict_on ? "strict" : "no-strict-gate");
         if (FILE *f = _telem_file())
-            fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s,\"est\":%d}\n",
-                    you.num_turns, _json_str(here.describe()).c_str(), estatus);
-        _runlog("CLEAR", "cleared %s (%s, est=%d)", here.describe().c_str(),
+            fprintf(f, "{\"k\":\"cleared\",\"turn\":%d,\"place\":%s,\"est\":%d,\"strict\":%s}\n",
+                    you.num_turns, _json_str(here.describe()).c_str(), estatus,
+                    _json_str(s_clear_label[here]).c_str());
+        _runlog("CLEAR", "cleared %s (%s; %s, est=%d)", here.describe().c_str(),
+                s_clear_label[here].c_str(),
                 estatus ? "only unreachable places/items remain" : "fully explored", estatus);
         return CMD_NO_CMD;
     }
@@ -9409,7 +9545,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
             "AP_HANDOFF_UNIQUE", "AP_HANDOFF_HP_PCT", "AP_HANDOFF_THREAT",
             "AP_HANDOFF_NASTY", "AP_HANDOFF_STATUS", "AP_HANDOFF_STUCK",
             "AP_HANDOFF_CONSUMABLE", "AP_HANDOFF_FELL", "AP_HANDOFF_INVIS",
-            "AP_HANDOFF_CASTER",
+            "AP_HANDOFF_CASTER", "AP_STRICT_EXPLORED", "AP_STUCK_HATCH",
             "AP_W_SURVIVE", "AP_W_KILL", "AP_W_RESIST",
             "AP_NO_ARMOR_PROJ", "AP_NO_AUTO_SKILLS", "AP_DUMP_EVERY",
             "CRAWL_AP_DEBUG_DIR", "CRAWL_AUTOPILOT_DELAY",
@@ -9432,7 +9568,19 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     j += make_stringf("\"avoid_count\":%d,", (int) s_avoid_down.size());
     j += "\"subbranch\":" + _json_str(_ser_lp(s_subbranch)) + ",";
     j += "\"lair_pos\":" + _json_str(_ser_lp(s_lair_pos)) + ",";
-    j += make_stringf("\"temple_done\":%s", s_temple_done ? "true" : "false");
+    j += make_stringf("\"temple_done\":%s,", s_temple_done ? "true" : "false");
+    // FEATURE-15: rigorous-explored state of the CURRENT level. strict_explored = does the
+    // level pass qw's all-stairs-seen-and-reachable invariant right now; clear_label = how it
+    // was finally accepted ("strict" / "budget-accepted: <gap>"), empty until cleared.
+    {
+        string sw;
+        const bool sx = _ap_strict_explored(&sw);
+        const level_id cur = level_id::current();
+        const string lbl = s_clear_label.count(cur) ? s_clear_label[cur] : "";
+        j += make_stringf("\"strict_explored\":%s,", sx ? "true" : "false");
+        j += "\"strict_gap\":" + _json_str(sx ? "" : sw) + ",";
+        j += "\"clear_label\":" + _json_str(lbl);
+    }
     j += "}";                 // close nav (FEATURE-7: raw.decision moved to top-level "decision")
     j += "}";                 // close raw (the last top-level key)
 
@@ -9644,6 +9792,83 @@ void autopilot_idle_after_handoff()
         // can never spin on EOF. (In headless mode the call above already never returns.)
         game_ended(game_exit::leave, "autopilot handoff-idle: no human to resume");
     }
+}
+
+// FEATURE-15 STUCK ESCAPE-HATCH (qw plans-stuck.lua), UNATTENDED/LEGACY ONLY, behind
+// AP_STUCK_HATCH (DEFAULT OFF). When the stuck watchdog would fire and the knob is set, try
+// qw's self-rescue ladder BEFORE the normal stuck handling: (1) standing on an escape hatch ->
+// take it; (2) travel to a known reachable escape hatch (up preferred, then down) and take it
+// on arrival; (3) a BOUNDED (<=50) deterministic wander to break a local pocket. Returns a
+// command if it can act, else CMD_NO_CMD -> the caller falls back to normal stuck handling
+// (handoff in copilot / terminate in unattended). With the knob unset the caller never invokes
+// this -> the default path is byte-identical. RNG-free (the autopilot keeps random2 out of its
+// trajectory): the wander rotates through the 8 compass dirs from a static cursor.
+static command_type _ap_stuck_hatch()
+{
+    const dungeon_feature_type here_f = env.grid(you.pos());
+    if (here_f == DNGN_ESCAPE_HATCH_UP)
+    {
+        _ap_why("stuck-hatch: take the escape hatch up");
+        _runlog("STUCK", "escape-hatch: ascend from hatch @(%d,%d)", you.pos().x, you.pos().y);
+        return CMD_GO_UPSTAIRS;
+    }
+    if (here_f == DNGN_ESCAPE_HATCH_DOWN)
+    {
+        _ap_why("stuck-hatch: take the escape hatch down");
+        _runlog("STUCK", "escape-hatch: descend from hatch @(%d,%d)", you.pos().x, you.pos().y);
+        return CMD_GO_DOWNSTAIRS;
+    }
+    // Travel to a known reachable escape hatch (up first, then down).
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const dungeon_feature_type want = pass == 0 ? DNGN_ESCAPE_HATCH_UP
+                                                    : DNGN_ESCAPE_HATCH_DOWN;
+        const coord_def h = _nearest_reachable_feat(
+            [want](dungeon_feature_type f){ return f == want; });
+        if (h.origin())
+            continue;
+        const command_type c = _travel_to(h);
+        if (c != CMD_NO_CMD)
+        {
+            _ap_why(make_stringf("stuck-hatch: travel to escape hatch %s @(%d,%d)",
+                                 pass == 0 ? "up" : "down", h.x, h.y));
+            _runlog("STUCK", "escape-hatch: travel to %s hatch @(%d,%d)",
+                    pass == 0 ? "up" : "down", h.x, h.y);
+            return c;
+        }
+    }
+    // Bounded deterministic wander (qw plan_stuck_initial, <=50 steps). Reset per level.
+    static int       s_wander_steps = 0;
+    static int       s_wander_cursor = 0;
+    static level_id  s_wander_level;
+    const level_id here = level_id::current();
+    if (here != s_wander_level) { s_wander_level = here; s_wander_steps = 0; }
+    if (s_wander_steps < 50)
+    {
+        static const coord_def DIRS[8] = {
+            {1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1},{0,-1},{1,-1} };
+        for (int i = 0; i < 8; ++i)
+        {
+            const coord_def d = DIRS[(s_wander_cursor + i) % 8];
+            const coord_def n = you.pos() + d;
+            if (!in_bounds(n))
+                continue;
+            const dungeon_feature_type nf = env.grid(n);
+            if (feat_is_solid(nf) || nf == DNGN_DEEP_WATER || nf == DNGN_LAVA)
+                continue;
+            if (monster_at(n))
+                continue;
+            const command_type c = _dir_cmd(d);
+            if (c == CMD_NO_CMD)
+                continue;
+            s_wander_cursor = (s_wander_cursor + i + 1) % 8;
+            ++s_wander_steps;
+            _ap_why(make_stringf("stuck-hatch: wander step %d/50 toward (%d,%d)",
+                                 s_wander_steps, n.x, n.y));
+            return c;
+        }
+    }
+    return CMD_NO_CMD;   // ladder exhausted -> caller does normal stuck handling
 }
 
 static command_type _decide()
@@ -10022,12 +10247,22 @@ static command_type _decide()
         result = c, pol = "survival";
     else if (stuck || doomed)
     {
+        // FEATURE-15 (qw plans-stuck): optional self-rescue via the escape-hatch ladder,
+        // UNATTENDED/LEGACY only (AP_STUCK_HATCH default OFF -> this block is skipped and
+        // the path below is byte-identical). Try the bounded ladder before the normal stuck
+        // handling; if it can act, take that command this turn (real progress resets the
+        // watchdog next turn; if nothing helps the bounded ladder exhausts -> normal handling).
+        command_type hc = CMD_NO_CMD;
+        if (getenv("AP_STUCK_HATCH"))
+            hc = _ap_stuck_hatch();
+        if (hc != CMD_NO_CMD)
+            result = hc, pol = "stuck_hatch";
         // COPILOT (FEATURE-1): a stuck/no-progress loop HANDS OFF to the player -- this
         // REPLACES the suicide watchdog (a stuck character is the player's to rescue,
         // not to kill). The legacy SUICIDE path stays available behind
         // AP_SUICIDE_ON_STUCK (default OFF) for unattended/legacy -autopilot sweeps,
         // where terminating at the stuck level keeps the stall VISIBLE for the harness.
-        if (!getenv("AP_SUICIDE_ON_STUCK") && _handoff_on("AP_HANDOFF_STUCK"))
+        else if (!getenv("AP_SUICIDE_ON_STUCK") && _handoff_on("AP_HANDOFF_STUCK"))
         {
             _ap_handoff(doomed ? (bezotted() ? "stuck: bezotted"
                                              : "stuck: no progress (level-cap)")
