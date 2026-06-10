@@ -606,6 +606,10 @@ arrival-shout + stair-sweep, whose code and knobs are GONE) → **`stair_first`*
   stuck path is **byte-identical**.
 
 ## Env knobs
+> **R6 KNOB REGISTRY:** every knob below is registered in `AP_KNOBS[]` (autopilot.cc) with its
+> default + description; `state.json raw.config` is GENERATED from that table with live values
+> (env-set knobs flagged), so the dashboard debug panel is the authoritative, never-stale list.
+> Add a new knob in exactly one place. The doc sections below stay as the narrative reference.
 - **Debug/run:** `CRAWL_AP_DEBUG_DIR` (dump dir, default `../../util/ap_tests/.debug/`),
   `CRAWL_AP_SNAP_DIR` (snapshots), `CRAWL_AUTOPILOT_DELAY=<ms>` (pace; the ONLY way to set the
   per-decision delay alongside the `./ap --delay` wrapper flag — there is no in-game adjust key;
