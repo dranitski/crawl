@@ -289,3 +289,9 @@ table.proj.hist td.num.v-lose  { color: var(--red); }
 /* R2: remembered-monsters panel */
 .mem-hot td { background: rgba(255, 165, 0, 0.08); }
 .mem-elsewhere { margin-top: 6px; font-size: var(--fs-sm); color: var(--muted, #888); }
+
+/* R5: live decision ticker */
+.ticker { margin-top: 6px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 4px; }
+.tick-line { font-size: var(--fs-sm); color: var(--muted, #999); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tick-turn { color: #6fa8dc; }
+.tick-pol { color: #b6d7a8; }

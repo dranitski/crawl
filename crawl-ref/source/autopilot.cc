@@ -11016,6 +11016,32 @@ static command_type _decide()
     g_ap_last.why     = g_ap_why;
     _runlog_tick(result, pol);
 
+    // R5 LIVE DASHBOARD: while the copilot RUNS, refresh state.json continuously --
+    // at most once per wall-second, and only when the game turn advanced -- so the
+    // browser dashboard is live during play instead of frozen at the last handoff.
+    // Writes ONLY state.json (atomic tmp+rename; cached projections, no recompute,
+    // measured ~10-30ms) -- latest.txt / decisions.jsonl stay handoff/key-driven.
+    // AP_NO_LIVE_STATE disables; AP_LIVE_SEC overrides the min interval (seconds).
+    if (s_active && !getenv("AP_NO_LIVE_STATE"))
+    {
+        static time_t last_write = 0;
+        static int    last_turn  = -1;
+        static int    interval   = -1;
+        if (interval < 0)
+        {
+            const char *e = getenv("AP_LIVE_SEC");
+            interval = e ? atoi(e) : 1;
+            if (interval < 1) interval = 1;
+        }
+        const time_t now = time(nullptr);
+        if (you.num_turns != last_turn && now - last_write >= interval)
+        {
+            last_write = now;
+            last_turn  = you.num_turns;
+            _ap_write_handoff_state("", "");
+        }
+    }
+
     // PERIODIC CHECKPOINT: snapshot the live game every CRAWL_AP_CHECKPOINT_TURNS turns
     // (default 200; set 0 to disable -- e.g. unattended sweeps that shouldn't fill the
     // snapshot dir) so a bad decision can be replayed from the nearest prior checkpoint.

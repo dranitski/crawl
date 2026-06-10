@@ -125,8 +125,11 @@ used). Tune by hand against live play, not the frozen suite.
   remaining}`.
 
 ## Dashboard (browser, opened alongside the game)
-- **Data (FEATURE-2, DONE):** autopilot writes one structured **`state.json`** into
-  `CRAWL_AP_DEBUG_DIR` **on each handoff** and **on `Ctrl-D`** (NOT per-turn) — written ATOMICALLY
+- **Data (FEATURE-2 + R5 LIVE):** autopilot writes one structured **`state.json`** into
+  `CRAWL_AP_DEBUG_DIR` **on each handoff**, **on `Ctrl-D`**, **AND (R5) continuously while the
+  copilot RUNS** — at most once per wall-second and only when the game turn advanced (cached
+  projections, ~10-30ms, state.json only — latest.txt/decisions.jsonl stay handoff/key-driven;
+  `AP_NO_LIVE_STATE` disables, `AP_LIVE_SEC` overrides the interval) — written ATOMICALLY
   (tmp+rename) by `_ap_write_handoff_state()`, driven from `autopilot_dump_state()` (the single
   state.json call site → covers Ctrl-D for free; handoff routes through it via the
   `s_pending_handoff_reason` + `s_pending_handoff_trigger` globals). Top-level keys, one per panel:
@@ -207,7 +210,8 @@ used). Tune by hand against live play, not the frozen suite.
   server embedded in C++** (keeps the ~4s incremental `autopilot.cc` build).
 - **v1 panels** (independent, each reads its own `state.json` key — all read STRUCTURED keys, no text
   parsing anywhere): (1) **handoff
-  reason + state** (trigger, HP/status/threats, the structured `decision` (policy/command/turn/why);
+  reason + state** (+ R5: a client-side live DECISION TICKER — last 8 decisions accumulated
+  across polls — under the decision block) (trigger, HP/status/threats, the structured `decision` (policy/command/turn/why);
   **FEATURE-8: while
   paused, a GREEN "✓ SAFE TO RESUME — press Ctrl-A" / RED "⚠ STILL BLOCKING: <reasons>" sub-banner
   under the PAUSED banner, from the `resume` key; hidden while the copilot is running**); (2) **escape

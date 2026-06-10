@@ -56,6 +56,7 @@ async function tick() {
 
 function render(d) {
   renderHandoff(d);
+  pushTicker(d.decision || null);   // R5 live decision ticker
   renderKit(d.kit || null);
   renderProjection(d.projection || []);
   renderMonsters(d.monsters || [], d.monsters_meta || null);
@@ -64,6 +65,24 @@ function render(d) {
   renderHistory(d.history || []);
   renderRaw(d.raw || {});
   renderPlan(d.plan || null);   // FEATURE-14
+}
+
+// R5: client-side decision ticker — state.json carries only the LATEST decision, so we
+// accumulate the stream across polls (live mode writes ~1/s while the copilot runs).
+const tickerArr = [];
+let tickerLastTurn = null;
+function pushTicker(dec) {
+  if (!dec || !dec.valid || dec.turn === tickerLastTurn) return;
+  tickerLastTurn = dec.turn;
+  tickerArr.push({ turn: dec.turn, policy: dec.policy, why: dec.why || '' });
+  if (tickerArr.length > 8) tickerArr.shift();
+  const el = $('ticker');
+  if (el) {
+    el.innerHTML = tickerArr.slice().reverse()
+      .map((t) => '<div class="tick-line"><span class="tick-turn">t' + t.turn + '</span> ' +
+                  '<span class="tick-pol">' + esc(t.policy) + '</span> ' + esc(t.why) + '</div>')
+      .join('');
+  }
 }
 
 // ---------- PANEL 1: handoff + state ----------
