@@ -4521,9 +4521,6 @@ static bool           s_lure_fled = false;
 // the sweep terminates and survives a reload (persisted alongside s_avoid_down).
 static set<level_pos> s_visited_down;
 // Arrival shout/wait state (issue 4): set when we just DESCENDED to a new level.
-static bool      s_pending_arrival = false;
-static bool      s_arrival_shouted = false;
-static int       s_arrival_waits   = 0;
 
 static command_type _mode_stair_lure()
 {
@@ -6739,13 +6736,6 @@ static command_type _policy_explore()
     return CMD_EXPLORE;
 }
 
-// Any stair / branch transition -- an escape anchor for the stair-radius sweep.
-static bool _is_any_stair(dungeon_feature_type f)
-{
-    return _is_up_or_exit(f) || _is_down_stair(f)
-        || feat_is_branch_entrance(f) || f == DNGN_ENTER_LAIR;
-}
-
 // STAIR-FIRST EXPLORE (issue 4): on a not-yet-cleared level, route to each reachable
 // DOWNSTAIR before fully exploring the rest, so a near-stair pack is met (and peeled by
 // the existing stairdance/combat, which run ABOVE this) near an escape instead of deep in
@@ -6791,361 +6781,203 @@ static command_type _policy_stair_first()
     return _travel_to(best);
 }
 
-// ---- STAIR-NIBBLE ROUTINE (user-specified) ------------------------------------
-// Work a fresh level from EVERY entrance before full-clearing it. DCSS stone stairs are
-// paired+reversible: descending the parent level L-1's down-stair i lands us on L's up-stair
-// i, and ascending it returns to that same down-stair. So to reach a DIFFERENT (possibly
-// disconnected) part of L we ascend, traverse the already-cleared parent to a different
-// down-stair, and descend it. At each arrival point arrival_shout pulls near-stair packs (it
-// runs above us), the combat policies kill them, then we explore radius AP_NIBBLE_R around the
-// arrival stair; once that entrance is clear we ascend FROM THE ARRIVAL STAIR (so the parent
-// down-stair we land on is exactly the entrance we just worked), mark it used, walk to the next
-// unused parent down-stair, and descend. When every parent down-stair has been used we mark L
-// nibbled and yield to normal explore/descend (which full-clears L and dives to L+1, re-arming
-// the routine for L+1). Navigation only -- all fighting stays with the higher policies. Backstop:
-// AP_NIBBLE_BUDGET turns/level, then abandon (NEVER suicide). Off-switch AP_NO_NIBBLE.
-enum ap_nib_phase { NIB_CLEAR = 0, NIB_ASCEND = 1, NIB_GOTONEXT = 2 };
-static set<level_id>     s_nibbled;            // levels whose routine is complete/abandoned
-static level_id          s_nib_level;          // level L being nibbled (invalid id = inactive)
-static int               s_nib_phase = NIB_CLEAR;
-static coord_def         s_nib_anchor;         // arrival up-stair on L (the CLEAR_RADIUS anchor)
-static set<level_pos>    s_nib_used;            // parent down-stairs already worked (L-1 coords)
-static int               s_nib_start_turn = 0;  // you.num_turns when the routine for L began
-static bool              s_nib_arrived = false; // arrival detection -> (re)anchor needed
-static bool              s_nib_need_mark = false;// mark the parent down-stair we ascended onto once
-static int               s_nib_prev_down = 0;   // down-stairs known on the level we were on LAST tick
-static map<level_id,int> s_nib_parent_down;     // L -> parent L-1's down-stair count (captured at descent)
+// ---- CIRCULAR STAIR-ZONE CLEAR (ROUND-3 R4, user-specified) -------------------
+// Replaces the old stair-nibble + arrival-shout + stair-sweep family with ONE routine:
+// clear a fresh level in ZONES anchored on its stairs, so every fight happens near an
+// escape/lure stair and packs are met in small groups. Per (not-yet-cleared) level:
+//   1. anchor on the nearest unworked stair (on arrival that is the stair we landed on);
+//   2. EXPLORE only the frontier within R (AP_ZONE_R, default 12) of the anchor;
+//   3. walk to the RIM of the zone (the farthest explored point within R) and SHOUT --
+//      noise pulls anything sleeping/lurking just outside the zone toward us;
+//   4. WAIT AP_ZONE_WAIT (default 5) turns for the pulled monsters to emerge (the combat/
+//      stairdance policies pre-empt and fight them near the stair, R3 lure loop included);
+//   5. mark the stair worked, move to the next unworked stair, repeat;
+//   6. all stairs worked -> mark the level zone-done; normal full explore finishes it.
+// Stateful + resumable (combat interrupts return control to higher policies; the routine
+// resumes from its saved phase). Budget backstop AP_ZONE_BUDGET (default 800 turns/level)
+// abandons cleanly to full explore -- NEVER wedges. Off-switch AP_NO_ZONES. Persisted
+// like the rest of the nav-memory (a reload resumes the in-progress zone routine).
+enum ap_zone_phase { ZONE_EXPLORE = 0, ZONE_RIM = 1, ZONE_SHOUT = 2, ZONE_WAIT = 3 };
+static set<level_id>  s_zones_done;       // levels whose zone routine completed/abandoned
+static level_id       s_zone_level;       // level being worked (invalid = inactive)
+static coord_def      s_zone_anchor;      // current stair anchor
+static int            s_zone_phase = ZONE_EXPLORE;
+static set<coord_def> s_zone_used;        // stairs already worked on s_zone_level
+static int            s_zone_waits = 0;
+static int            s_zone_start_turn = 0;
 
-// Count stone down-stairs currently KNOWN on the level we are standing on.
-static int _down_stairs_known()
+static bool _is_zone_stair(dungeon_feature_type f)
 {
-    int n = 0;
-    for (rectangle_iterator ri(1); ri; ++ri)
-        if (env.map_knowledge(*ri).known()
-            && _is_stone_down(env.map_knowledge(*ri).feat()))
-        {
-            ++n;
-        }
-    return n;
+    return _is_up_stair(f) || _is_stone_down(f);
 }
 
-static command_type _policy_stair_nibble()
+static int _zone_r()
 {
-    if (getenv("AP_NO_NIBBLE"))
+    static int r = -1;
+    if (r < 0)
+    {
+        const char *e = getenv("AP_ZONE_R");
+        r = e ? atoi(e) : 12;
+        if (r < 4) r = 4;
+    }
+    return r;
+}
+
+static command_type _policy_stair_zones()
+{
+    if (getenv("AP_NO_ZONES"))
         return CMD_NO_CMD;
     const level_id here = level_id::current();
-
-    // (Re)anchor whenever arrival detection saw us descend onto a deeper level.
-    if (s_nib_arrived)
-    {
-        s_nib_arrived = false;
-        if (!s_nibbled.count(here))
-        {
-            if (s_nib_level != here)           // a NEW level to consider nibbling
-            {
-                const int pd = s_nib_parent_down.count(here) ? s_nib_parent_down[here] : 0;
-                if (here.depth < 2 || pd < 2)  // branch-entry/D:1, or single entrance -> skip
-                {
-                    s_nibbled.insert(here);
-                    s_nib_level = level_id();
-                }
-                else
-                {
-                    s_nib_level      = here;
-                    s_nib_used.clear();
-                    s_nib_start_turn = you.num_turns;
-                    _runlog("NIBBLE", "start %s (parent has %d down-stair entrances)",
-                            here.describe().c_str(), s_nib_parent_down[here]);
-                }
-            }
-            if (s_nib_level == here)           // (re)anchor on the up-stair we landed on
-            {
-                s_nib_anchor = you.pos();
-                s_nib_phase  = NIB_CLEAR;
-            }
-        }
-    }
-
-    // Active on L for CLEAR/ASCEND, or on the parent for GOTO_NEXT.
-    const level_id parent = s_nib_level.is_valid()
-        ? level_id(s_nib_level.branch, s_nib_level.depth - 1) : level_id();
-    const bool active = s_nib_level.is_valid() && !s_nibbled.count(s_nib_level)
-        && (here == s_nib_level
-            || (s_nib_phase == NIB_GOTONEXT && here == parent));
-    if (!active)
+    if (s_zones_done.count(here) || s_cleared_levels.count(here))
         return CMD_NO_CMD;
 
-    // Budget backstop: abandon (NEVER suicide) if the routine fails to converge.
-    static const int budget = []{
-        const char *e = getenv("AP_NIBBLE_BUDGET"); int v = e ? atoi(e) : 600;
-        return v > 0 ? v : 600;
-    }();
-    if (you.num_turns - s_nib_start_turn > budget)
+    // (Re)activate for this level.
+    if (s_zone_level != here)
     {
-        _ap_why("nibble: budget exhausted -> abandon (normal explore/descend resumes)");
-        _runlog("NIBBLE", "abandon %s (budget %d turns exhausted, %d entrances worked)",
-                s_nib_level.describe().c_str(), budget, (int) s_nib_used.size());
-        s_nibbled.insert(s_nib_level);
-        s_nib_level = level_id();
-        return CMD_NO_CMD;
+        s_zone_level = here;
+        s_zone_used.clear();
+        s_zone_anchor = coord_def();
+        s_zone_phase = ZONE_EXPLORE;
+        s_zone_waits = 0;
+        s_zone_start_turn = you.num_turns;
+        _runlog("ZONE", "start %s (R=%d)", here.describe().c_str(), _zone_r());
     }
 
-    static const int R = []{
-        const char *e = getenv("AP_NIBBLE_R"); int v = e ? atoi(e) : 25;
-        return v > 0 ? v : 25;
-    }();
+    const int R = _zone_r();
 
-    // PHASE 1: explore the nearest frontier within R of the arrival up-stair.
-    if (s_nib_phase == NIB_CLEAR)
+    // Pick / advance the anchor: nearest known unworked stair. On arrival the stair we
+    // landed on is distance 0, so the routine naturally starts where we land.
+    if (s_zone_anchor.origin())
     {
-        const coord_def target = _explore_target();
-        if (!target.origin() && grid_distance(target, s_nib_anchor) <= R)
-        {
-            _ap_why(make_stringf("nibble: clear radius %d around arrival @(%d,%d)",
-                                 R, s_nib_anchor.x, s_nib_anchor.y));
-            return _travel_to(target);
-        }
-        s_nib_phase = NIB_ASCEND;   // radius charted (or nothing left): this entrance is done
-    }
-
-    // PHASE 2: ascend FROM THE ARRIVAL STAIR so we land on its paired parent down-stair.
-    if (s_nib_phase == NIB_ASCEND)
-    {
-        if (you.pos() == s_nib_anchor && _is_up_stair(env.grid(you.pos())))
-        {
-            s_nib_phase     = NIB_GOTONEXT;
-            s_nib_need_mark = true;   // mark the parent down-stair we land on as worked
-            _ap_why("nibble: ascend from the arrival stair to reach the next entrance");
-            return CMD_GO_UPSTAIRS;
-        }
-        if (_is_up_stair(env.grid(s_nib_anchor)) && _step_toward(s_nib_anchor) != CMD_NO_CMD)
-        {
-            _ap_why("nibble: return to the arrival stair to ascend");
-            return _travel_to(s_nib_anchor);
-        }
-        // Anchor lost/unreachable: fall back to the nearest up-stair (still a valid entrance).
-        if (_is_up_stair(env.grid(you.pos())))
-        {
-            s_nib_phase     = NIB_GOTONEXT;
-            s_nib_need_mark = true;
-            _ap_why("nibble: ascend (fallback up-stair) to reach the next entrance");
-            return CMD_GO_UPSTAIRS;
-        }
-        const coord_def up = _nearest_feat(_is_up_stair);
-        if (up.origin())
-        {
-            _ap_why("nibble: no reachable up-stair -> complete");
-            _runlog("NIBBLE", "complete %s (no reachable up-stair, %d entrances worked)",
-                    s_nib_level.describe().c_str(), (int) s_nib_used.size());
-            s_nibbled.insert(s_nib_level);
-            s_nib_level = level_id();
-            return CMD_NO_CMD;
-        }
-        _ap_why("nibble: walk to an up-stair to ascend");
-        return _travel_to(up);
-    }
-
-    // PHASE 3: on the parent level -- mark the entrance we just used, go to the next one.
-    if (s_nib_phase == NIB_GOTONEXT)
-    {
-        if (here != parent)
-            return CMD_NO_CMD;     // not on the parent (e.g. a shaft) -> let others act
-        // Mark ONLY the down-stair we ascended onto (the entrance just worked) as used --
-        // once, right after the ascent. Do NOT re-mark every tick: that would mark the NEXT
-        // target the instant travel reaches it, so it would never get descended.
-        if (s_nib_need_mark && _is_stone_down(env.grid(you.pos())))
-        {
-            s_nib_used.insert(level_pos(here, you.pos()));
-            s_nib_need_mark = false;
-            // (no _ap_why: the descend/travel below sets the visible reason this tick)
-        }
-
-        // Standing ON an UNUSED down-stair = we reached a fresh entrance -> descend it.
-        // (The candidate search below uses _step_toward, which returns CMD_NO_CMD for the
-        // tile under our feet, so the stair we are standing on is never picked as `best`;
-        // this branch is what actually re-descends to the next arrival point.)
-        if (_is_stone_down(env.grid(you.pos()))
-            && !s_nib_used.count(level_pos(here, you.pos())))
-        {
-            s_nib_used.insert(level_pos(here, you.pos()));
-            _ap_why(make_stringf("nibble: descend to the next entrance @(%d,%d) (used %d)",
-                                 you.pos().x, you.pos().y, (int) s_nib_used.size()));
-            _runlog("NIBBLE", "descend entrance @(%d,%d) of %s -> work %s (used %d)",
-                    you.pos().x, you.pos().y, here.describe().c_str(),
-                    s_nib_level.describe().c_str(), (int) s_nib_used.size());
-            return CMD_GO_DOWNSTAIRS;  // -> arrival on L; arrival detection re-anchors
-        }
-
+        fill_travel_point_distance(you.pos());
         coord_def best; int best_d = INT_MAX;
         for (rectangle_iterator ri(1); ri; ++ri)
         {
             const coord_def p = *ri;
             if (!env.map_knowledge(p).known()
-                || !_is_stone_down(env.map_knowledge(p).feat())
-                || s_nib_used.count(level_pos(here, p)))
+                || !_is_zone_stair(env.map_knowledge(p).feat()))
             {
                 continue;
             }
+            if (s_zone_used.count(p))
+                continue;
+            if (!(p == you.pos() || travel_point_distance[p.x][p.y] > 0))
+                continue;                          // not currently pathable
             const int d = grid_distance(you.pos(), p);
-            if (d < best_d && _step_toward(p) != CMD_NO_CMD)   // reachable
-            {
-                best_d = d;
-                best   = p;
-            }
+            if (d < best_d) { best_d = d; best = p; }
         }
         if (best.origin())
         {
-            _ap_why("nibble: all entrances worked -> complete");
-            _runlog("NIBBLE", "complete %s (%d entrances worked) -> normal explore/descend",
-                    s_nib_level.describe().c_str(), (int) s_nib_used.size());
-            s_nibbled.insert(s_nib_level);
-            s_nib_level = level_id();
-            return CMD_NO_CMD;     // normal explore/descend resumes (full-clear L, dive to L+1)
-        }
-        _ap_why(make_stringf("nibble: go to next entrance down-stair @(%d,%d)",
-                             best.x, best.y));
-        return _travel_to(best);   // arrive on it -> the descend branch above fires next tick
-    }
-
-    return CMD_NO_CMD;
-}
-
-// SHOUT-AND-WAIT ON ARRIVAL (issue 4): the instant we descend onto a fresh, clear level
-// (we land on an up-stair), yell ONCE to pull any near-stair pack to us, then WAIT a
-// bounded number of turns so they arrive on the just-cleared stair tile (peelable) rather
-// than meeting us deep in the open. Aborts the moment anything hostile appears (-> combat/
-// stairdance fight it here) or we take damage. Off-switch AP_NO_SHOUT_ARRIVAL.
-static command_type _mode_arrival_shout()
-{
-    if (getenv("AP_NO_SHOUT_ARRIVAL") || !s_pending_arrival)
-        return CMD_NO_CMD;
-    if (_nearest_hostile() || s_hp_drop_last_turn > 0
-        || !_is_up_stair(env.grid(you.pos())) || you.cannot_speak())
-    {
-        s_pending_arrival = false;          // not safe / not on the arrival tile -> stop
-        return CMD_NO_CMD;
-    }
-    if (!s_arrival_shouted)
-    {
-        s_arrival_shouted = true;
-        s_arrival_waits = 0;
-        _ap_why("arrival: shout to pull near-stair packs to the cleared stair tile");
-        yell();                             // "shout for attention" -- noise draws monsters
-        you.turn_is_over = true;            // yell() itself does not end the turn
-        return CMD_NEXT_CMD;
-    }
-    if (s_arrival_waits < 10)
-    {
-        ++s_arrival_waits;
-        _ap_why(make_stringf("arrival: wait for the pulled pack (%d/10)", s_arrival_waits));
-        return CMD_WAIT;
-    }
-    s_pending_arrival = false;              // nobody came -> resume normal cascade
-    return CMD_NO_CMD;
-}
-
-// STAIR-RADIUS EXPLORATION (user-specified). Instead of wandering the open level
-// (which got seed 30 surrounded far from any escape at Lair:1), explore it in
-// PARTS anchored on its stairs: go to a stair, clear the frontier within a RADIUS
-// of it (fighting/peeling near the escape), then move to the next stair, and only
-// when every known stair's radius is swept fall through to normal full-explore.
-// Stateful + resumable: a combat/retreat/peel interruption returns control to the
-// higher policies and the sweep resumes from its saved anchor afterwards. NON-DUNGEON
-// only: full stair-anchored exploration matters in the open Lair/Swamp (where the bot
-// gets surrounded far from a stair), but in the Dungeon it OVER-explores -- which let
-// Trog piety DECAY below 30 (sparse kills over many wander turns), disabling Berserk
-// the whole run and getting seed 30 bursted at D:7 with no berserk available. The
-// Dungeon's corridor exploration already keeps it near stairs. A REAL radius
-// (AP_SWEEP_R, default 12) segments the level instead of the old 35 (a no-op).
-static command_type _policy_stair_sweep()
-{
-    // OFF by default (USER RULE: explore ONLY via the engine's CMD_EXPLORE). Opt in
-    // with AP_SWEEP to A/B the old stair-anchored radius exploration.
-    if (!getenv("AP_SWEEP"))
-        return CMD_NO_CMD;
-    static const int R = []{
-        const char *e = getenv("AP_SWEEP_R"); int v = e ? atoi(e) : 12;
-        return v > 0 ? v : 12;
-    }();
-    static level_id        sweep_lvl;
-    static vector<coord_def> swept;       // anchors whose radius is done
-    static coord_def       anchor;        // current anchor (origin = none chosen)
-    static bool            finished = false;
-
-    if (level_id::current().branch == BRANCH_DUNGEON)
-        return CMD_NO_CMD;                 // Dungeon: corridor explore, preserve piety
-
-    const level_id here = level_id::current();
-    if (here != sweep_lvl)                 // new level: restart the sweep
-    {
-        sweep_lvl = here;
-        swept.clear();
-        anchor = coord_def();
-        finished = false;
-    }
-    if (finished)
-        return CMD_NO_CMD;                 // all stair-radii swept: normal explore
-    if (_nearest_hostile())
-        return CMD_NO_CMD;                 // let combat/peel act; resume after
-
-    auto is_swept = [](const coord_def &p)
-    {
-        for (const coord_def &q : swept) if (q == p) return true;
-        return false;
-    };
-
-    // Walk through anchors (bounded loop) until we find an action or run out.
-    for (int guard = 0; guard < 64; ++guard)
-    {
-        if (anchor.origin())               // choose the nearest unswept stair
-        {
-            coord_def best; int best_d = INT_MAX;
-            for (rectangle_iterator ri(1); ri; ++ri)
-            {
-                const coord_def p = *ri;
-                if (!env.map_knowledge(p).known()
-                    || !_is_any_stair(env.map_knowledge(p).feat())
-                    || is_swept(p))
-                {
-                    continue;
-                }
-                const int d = grid_distance(you.pos(), p);
-                if (d < best_d) { best_d = d; best = p; }
-            }
-            if (best.origin())             // no unswept stair left
-            {
-                finished = true;
-                return CMD_NO_CMD;
-            }
-            anchor = best;
-        }
-
-        // Go to the anchor first.
-        if (grid_distance(you.pos(), anchor) > 1)
-        {
-            const command_type c = _travel_to(anchor);
-            if (c != CMD_NO_CMD)
-                return c;
-            swept.push_back(anchor);       // unreachable: skip it
-            anchor = coord_def();
-            continue;
-        }
-
-        // At the anchor: explore the nearest frontier within R of it.
-        const coord_def target = _explore_target();
-        if (target.origin())               // engine sees nothing unexplored -> done
-        {
-            finished = true;
+            // No unworked KNOWN-reachable stair right now: yield to full explore, but do
+            // NOT mark the level done -- the moment explore reveals (or unblocks) another
+            // stair, the routine re-engages and works it too ("the routine on EACH
+            // stair"). The cleared-level gate retires us when the level is finished;
+            // only the budget backstop marks zones-done early.
             return CMD_NO_CMD;
         }
-        if (grid_distance(target, anchor) <= R)
-            return _travel_to(target);     // still inside this stair's radius
+        // Budget backstop (checked only when there IS another stair to work): abandon
+        // cleanly (never wedge) -> normal full explore takes over for the rest.
+        static const int budget = []{
+            const char *e = getenv("AP_ZONE_BUDGET"); int v = e ? atoi(e) : 800;
+            return v > 0 ? v : 800;
+        }();
+        if (you.num_turns - s_zone_start_turn > budget)
+        {
+            _runlog("ZONE", "abandon %s (budget %d exhausted, %d stairs worked)",
+                    here.describe().c_str(), budget, (int) s_zone_used.size());
+            s_zones_done.insert(here);
+            s_zone_level = level_id();
+            return CMD_NO_CMD;
+        }
+        s_zone_anchor = best;
+        s_zone_phase = ZONE_EXPLORE;
+        s_zone_waits = 0;
+    }
 
-        swept.push_back(anchor);           // radius cleared: next stair
-        anchor = coord_def();
+    // PHASE: explore the frontier within R of the anchor.
+    if (s_zone_phase == ZONE_EXPLORE)
+    {
+        const coord_def target = _explore_target();
+        if (!target.origin() && grid_distance(target, s_zone_anchor) <= R)
+        {
+            _ap_why(make_stringf("zone: explore R%d around stair @(%d,%d)",
+                                 R, s_zone_anchor.x, s_zone_anchor.y));
+            const command_type c = _travel_to(target);
+            if (c != CMD_NO_CMD)
+                return c;
+        }
+        s_zone_phase = ZONE_RIM;            // zone frontier exhausted (or unreachable)
+    }
+
+    // PHASE: step to the rim of the zone (the farthest explored, reachable cell within
+    // R of the anchor) so the shout's noise reaches PAST the zone edge.
+    if (s_zone_phase == ZONE_RIM)
+    {
+        fill_travel_point_distance(you.pos());
+        coord_def rim; int rim_d = -1;
+        for (rectangle_iterator ri(1); ri; ++ri)
+        {
+            const coord_def p = *ri;
+            if (!env.map_knowledge(p).known())
+                continue;
+            if (!feat_is_traversable(env.map_knowledge(p).feat()))
+                continue;
+            const int da = grid_distance(p, s_zone_anchor);
+            if (da > R)
+                continue;
+            if (!(p == you.pos() || travel_point_distance[p.x][p.y] > 0))
+                continue;
+            if (da > rim_d) { rim_d = da; rim = p; }
+        }
+        if (!rim.origin() && rim != you.pos()
+            && grid_distance(you.pos(), rim) > 1)
+        {
+            _ap_why(make_stringf("zone: walk to the rim @(%d,%d) before shouting",
+                                 rim.x, rim.y));
+            const command_type c = _travel_to(rim);
+            if (c != CMD_NO_CMD)
+                return c;
+        }
+        s_zone_phase = ZONE_SHOUT;          // at (or as close as we get to) the rim
+    }
+
+    // PHASE: one shout -- bait whatever lurks past the rim toward the zone.
+    if (s_zone_phase == ZONE_SHOUT)
+    {
+        s_zone_phase = ZONE_WAIT;
+        s_zone_waits = 0;
+        if (!you.cannot_speak())
+        {
+            _ap_why("zone: shout at the rim to pull lurkers");
+            yell();
+            you.turn_is_over = true;        // yell() itself does not end the turn
+            return CMD_NEXT_CMD;
+        }
+    }
+
+    // PHASE: wait for the pulled monsters (the combat policies pre-empt the instant one
+    // shows; an empty wait just expires).
+    if (s_zone_phase == ZONE_WAIT)
+    {
+        static const int waits = []{
+            const char *e = getenv("AP_ZONE_WAIT"); int v = e ? atoi(e) : 5;
+            return v > 0 ? v : 5;
+        }();
+        if (s_zone_waits < waits)
+        {
+            ++s_zone_waits;
+            _ap_why(make_stringf("zone: wait for pulled monsters (%d/%d)",
+                                 s_zone_waits, waits));
+            return CMD_WAIT;
+        }
+        // Stair worked: next anchor.
+        s_zone_used.insert(s_zone_anchor);
+        s_zone_anchor = coord_def();
+        s_zone_phase = ZONE_EXPLORE;
     }
     return CMD_NO_CMD;
 }
+
 
 // Lair rune sub-branches: each holds a rune at its bottom and is the most
 // reachable first rune for a melee character.
@@ -8954,19 +8786,20 @@ static void _persist_ap_state()
     you.props["ap_subbranch_diff"] = s_subbranch_diff;
     you.props["ap_lair_pos"] = _ser_lp(s_lair_pos);
     you.props["ap_temple_done"] = s_temple_done;
-    // NIBBLE: levels already worked + the in-progress routine (resume after reload).
-    string nb;
-    for (const level_id &l : s_nibbled)
-        nb += (nb.empty() ? "" : ",") + l.describe();
-    you.props["ap_nibbled"] = nb;
-    you.props["ap_nib_level"]      = s_nib_level.is_valid() ? s_nib_level.describe() : "";
-    you.props["ap_nib_phase"]      = s_nib_phase;
-    you.props["ap_nib_anchor"]     = make_stringf("%d,%d", s_nib_anchor.x, s_nib_anchor.y);
-    you.props["ap_nib_start_turn"] = s_nib_start_turn;
-    string nu;
-    for (const level_pos &lp : s_nib_used)
-        nu += (nu.empty() ? "" : ";") + _ser_lp(lp);
-    you.props["ap_nib_used"] = nu;
+    // R4 ZONES: levels already worked + the in-progress routine (resume after reload).
+    string zd;
+    for (const level_id &l : s_zones_done)
+        zd += (zd.empty() ? "" : ",") + l.describe();
+    you.props["ap_zones_done"] = zd;
+    you.props["ap_zone_level"]      = s_zone_level.is_valid() ? s_zone_level.describe() : "";
+    you.props["ap_zone_phase"]      = s_zone_phase;
+    you.props["ap_zone_anchor"]     = make_stringf("%d,%d", s_zone_anchor.x, s_zone_anchor.y);
+    you.props["ap_zone_start_turn"] = s_zone_start_turn;
+    you.props["ap_zone_waits"]      = s_zone_waits;
+    string zu;
+    for (const coord_def &p : s_zone_used)
+        zu += (zu.empty() ? "" : ";") + make_stringf("%d,%d", p.x, p.y);
+    you.props["ap_zone_used"] = zu;
     // FEATURE-7: handoff-history. Records joined by RS (\x1e), fields by US (\x1f) --
     // control chars that never appear in level/monster names or reasons, so the encoding
     // is unambiguous without escaping.
@@ -9042,30 +8875,33 @@ static void _restore_ap_state()
         s_lair_pos = _parse_lp(you.props["ap_lair_pos"].get_string());
     if (you.props.exists("ap_temple_done"))
         s_temple_done = you.props["ap_temple_done"].get_bool();
-    if (you.props.exists("ap_nibbled"))
-        for (const string &t : split_string(",", you.props["ap_nibbled"].get_string()))
+    if (you.props.exists("ap_zones_done"))
+        for (const string &t : split_string(",", you.props["ap_zones_done"].get_string()))
             if (!t.empty())
-                s_nibbled.insert(level_id::parse_level_id(t));
-    if (you.props.exists("ap_nib_level"))
+                s_zones_done.insert(level_id::parse_level_id(t));
+    if (you.props.exists("ap_zone_level"))
     {
-        const string s = you.props["ap_nib_level"].get_string();
-        s_nib_level = s.empty() ? level_id() : level_id::parse_level_id(s);
+        const string s = you.props["ap_zone_level"].get_string();
+        s_zone_level = s.empty() ? level_id() : level_id::parse_level_id(s);
     }
-    if (you.props.exists("ap_nib_phase"))
-        s_nib_phase = you.props["ap_nib_phase"].get_int();
-    if (you.props.exists("ap_nib_anchor"))
+    if (you.props.exists("ap_zone_phase"))
+        s_zone_phase = you.props["ap_zone_phase"].get_int();
+    if (you.props.exists("ap_zone_anchor"))
     {
-        const vector<string> xy = split_string(",", you.props["ap_nib_anchor"].get_string());
+        const vector<string> xy = split_string(",", you.props["ap_zone_anchor"].get_string());
         if (xy.size() == 2)
-            s_nib_anchor = coord_def(atoi(xy[0].c_str()), atoi(xy[1].c_str()));
+            s_zone_anchor = coord_def(atoi(xy[0].c_str()), atoi(xy[1].c_str()));
     }
-    if (you.props.exists("ap_nib_start_turn"))
-        s_nib_start_turn = you.props["ap_nib_start_turn"].get_int();
-    if (you.props.exists("ap_nib_used"))
-        for (const string &t : split_string(";", you.props["ap_nib_used"].get_string()))
+    if (you.props.exists("ap_zone_start_turn"))
+        s_zone_start_turn = you.props["ap_zone_start_turn"].get_int();
+    if (you.props.exists("ap_zone_waits"))
+        s_zone_waits = you.props["ap_zone_waits"].get_int();
+    if (you.props.exists("ap_zone_used"))
+        for (const string &t : split_string(";", you.props["ap_zone_used"].get_string()))
         {
-            const level_pos lp = _parse_lp(t);
-            if (lp.is_valid()) s_nib_used.insert(lp);
+            const vector<string> xy = split_string(",", t);
+            if (xy.size() == 2)
+                s_zone_used.insert(coord_def(atoi(xy[0].c_str()), atoi(xy[1].c_str())));
         }
     // FEATURE-7: restore the handoff-history timeline so it survives a save/reload.
     if (you.props.exists("ap_handoff_hist"))
@@ -9139,8 +8975,8 @@ void autopilot_new_game()
     // B1 diagnostic (CRAWL_AP_RUNLOG only): report what the PREVIOUS game left behind
     // BEFORE we wipe it, so a two-games-in-one-process run visibly proves the reset --
     // nonzero counts here on a second game's start are exactly the leak this fixes.
-    _runlog("SYSTEM", "new_game reset: cleared=%d nibbled=%d history=%d avoid=%d portals=%d",
-            (int) s_cleared_levels.size(), (int) s_nibbled.size(),
+    _runlog("SYSTEM", "new_game reset: cleared=%d zones=%d history=%d avoid=%d portals=%d",
+            (int) s_cleared_levels.size(), (int) s_zones_done.size(),
             (int) s_handoff_history.size(), (int) s_avoid_down.size(),
             (int) s_portals_done.size());
 
@@ -9192,19 +9028,15 @@ void autopilot_new_game()
     s_portals_done.clear();
     s_strict_start.clear(); s_strict_charted.clear(); s_clear_label.clear();
 
-    // Arrival shout/wait.
-    s_pending_arrival = false; s_arrival_shouted = false; s_arrival_waits = 0;
 
     // Escape-hatch + shop return-trip memory.
     s_esc_lev = level_id(); s_esc_pos = coord_def(); s_esc_price = 99999;
     s_shop_back = level_pos(); s_shop_back_price = 0; s_shop_back_value = 0;
 
-    // Stair-nibble routine.
-    s_nibbled.clear();
-    s_nib_level = level_id(); s_nib_phase = NIB_CLEAR; s_nib_anchor = coord_def();
-    s_nib_used.clear();       s_nib_start_turn = 0;
-    s_nib_arrived = false;    s_nib_need_mark = false;
-    s_nib_prev_down = 0;      s_nib_parent_down.clear();
+    // R4 stair-zone routine.
+    s_zones_done.clear();
+    s_zone_level = level_id(); s_zone_phase = ZONE_EXPLORE; s_zone_anchor = coord_def();
+    s_zone_used.clear();       s_zone_start_turn = 0;       s_zone_waits = 0;
 
     // HP history ring (for telemetry).
     s_hist_head = 0; s_hist_count = 0; s_last_telem_turn = -1; s_last_telem_hp = -1;
@@ -10774,33 +10606,6 @@ static command_type _decide()
         }
     }
 
-    // ARRIVAL DETECTION (issue 4): flag when we just DESCENDED to a new, deeper level so
-    // _mode_arrival_shout can pull near-stair packs onto the cleared arrival tile. Catches
-    // every descent (Dungeon/Lair/sub-branch entry increases absdepth) without touching
-    // each _policy_descend return; ascending (absdepth decreases) never triggers it.
-    {
-        static bool      have_prev = false;
-        static level_id  prev_level;
-        static unsigned int gen = ~0u;       // B1: no spurious arrival on the new game
-        if (gen != s_game_gen) { gen = s_game_gen; have_prev = false; prev_level = level_id(); }
-        const level_id   cur = level_id::current();
-        if (have_prev && cur != prev_level && cur.absdepth() > prev_level.absdepth())
-        {
-            s_pending_arrival = true;
-            s_arrival_shouted = false;
-            s_arrival_waits   = 0;
-            // NIBBLE: we just descended onto `cur`. s_nib_prev_down still holds the down-stair
-            // count of the level we were on LAST tick (the parent, fully known since descend is
-            // gated on cleared). Record it as cur's entrance count, and ask the nibble policy to
-            // (re)anchor on the up-stair we just landed on.
-            s_nib_parent_down[cur] = s_nib_prev_down;
-            s_nib_arrived = true;
-        }
-        prev_level = cur;
-        have_prev  = true;
-        // Snapshot THIS tick's down-stair count for the next tick's arrival check.
-        s_nib_prev_down = _down_stairs_known();
-    }
 
     // SKILL INVESTMENT (MiFi war-axe): the engine's default auto-training spreads XP
     // across everything we incidentally use, so Axes never reaches its min-delay
@@ -11100,10 +10905,7 @@ static command_type _decide()
         result = c, pol = "beheld";
     else if ((c = _policy_retreat()) != CMD_NO_CMD)
         result = c, pol = "retreat";
-    // arrival_shout: just descended onto a clear level -> shout once + bounded wait to
-    // pull near-stair packs onto the (peelable) arrival tile. Self-gates; inert otherwise.
-    else if ((c = _mode_arrival_shout()) != CMD_NO_CMD)
-        result = c, pol = "arrival";
+
     // unique-reset runs HIGH: on first meeting a hostile unique, ascend to heal+buff and
     // return to fight it fresh near the stair (Jeremiah), before any peel/combat engages it
     // hurt amid a pack. Yields once we've reset it (then buff+combat+hunt own the kill).
@@ -11168,17 +10970,15 @@ static command_type _decide()
         result = c, pol = "buy_escape";
     else if ((c = _policy_seek_lair()) != CMD_NO_CMD)
         result = c, pol = "seek_lair";
-    // stair-nibble: on a fresh multi-entrance level, work every parent down-stair entrance
-    // (shout+radius-clear+ascend) before full-clearing. Owns navigation only; the combat
-    // policies above still pre-empt every tick. Self-gates (inert once the level is nibbled).
-    else if ((c = _policy_stair_nibble()) != CMD_NO_CMD)
-        result = c, pol = "nibble";
+    // R4 stair-zones: clear the level in R-radius zones anchored on its stairs (explore
+    // zone -> shout at the rim -> wait -> next stair); combat policies pre-empt every tick.
+    else if ((c = _policy_stair_zones()) != CMD_NO_CMD)
+        result = c, pol = "zone";
     // stair_first runs just above explore: chart each reachable downstair (clearing
     // near-stair packs en route via the policies above) before the full-level sweep.
     else if ((c = _policy_stair_first()) != CMD_NO_CMD)
         result = c, pol = "stair_first";
-    else if ((c = _policy_stair_sweep()) != CMD_NO_CMD)
-        result = c, pol = "sweep";
+
     else if ((c = _policy_explore()) != CMD_NO_CMD)
         result = c, pol = "explore";
     else if ((c = _policy_shop_return()) != CMD_NO_CMD)

@@ -259,7 +259,7 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
   (a shop is a human choice point, not a handoff). The autopilot still buys via `autopilot_buy`.
 - **REWORK-1 (B1) new-game lifecycle:** **`crawl-ref/source/startup.cc`** `_post_init()` calls
   **`autopilot_new_game()`** for BOTH a new character and a loaded save, once per game session before the
-  first decision. It resets EVERY per-game file-scope `s_*`/`g_ap_*` datum (cleared/avoid/visited/nibble/
+  first decision. It resets EVERY per-game file-scope `s_*`/`g_ap_*` datum (cleared/avoid/visited/zones/
   subbranch/history/handoff-pendings/standoff/LOS-break/hunt/escape-hatch/shop/projection-cache/HP-history)
   and bumps `s_game_gen` so the function-static gates/caches that can't be reached from outside their
   function (the once-per-process `_restore_ap_state` gate, the `_decide` watchdog/standoff/arrival/turn-cap/
@@ -368,7 +368,7 @@ place (CMD_REST when hurt else CMD_WAIT) instead of falling through to explore �
 confused movement, a 0-turn spin; gated on `AP_CONFUSED_REST`**) → **`beheld`** (mesmerised by a merfolk siren: the engine refuses every move that
 increases distance to it, so peel/nav spin on refused away-moves → watchdog suicide. Take FULL control:
 attack an adjacent foe in place / step TOWARD the beholder to close & kill it / else WAIT out the song
-till it submerges) → `retreat` → **`arrival`** (just descended onto a clear level → **shout once + bounded
+till it submerges) → `retreat` → **shout once + bounded
 wait** to pull near-stair packs to the peelable arrival tile) → **`unique_reset`** *(DEMOTED, legacy
 `AP_UNIQUE_RESET=1` only)* (on meeting a hostile unique e.g. Jeremiah: walk to the up-stair, ascend
 WITHOUT it following → heal to full above → descend back and fight it fresh near the stair, isolated
@@ -435,10 +435,12 @@ SCR_IDENTIFY. **(2) blind-read the smallest menu-safe unid scroll** (`_find_smal
 enchant/brand/identify/amnesia/blinking/poison) — a deliberate single ID-read, accepted under FEATURE-3
 because it only fires when nothing's in LOS (revealing teleport here is identification, not an escape).
 The old quaff-ID-at-full-HP gamble is **GONE** (FEATURE-3). **Runs under `AP_HANDOFF_CONSUMABLE` ON**
-(no longer stands down); off-switch `AP_NO_READ_ID`) → **`stair_nibble`**
-(on a fresh multi-entrance level, work EVERY parent down-stair entrance — shout + radius-25 clear +
-ascend — before full-clearing; navigation only, combat policies pre-empt; per-level turn budget abandons
-cleanly, never suicides) → **`stair_first`**
+(no longer stands down); off-switch `AP_NO_READ_ID`) → **`stair_zones`** (R4 —
+clear a fresh level in R-radius ZONES anchored on its stairs: explore only within R of the anchor
+stair → walk to the zone RIM and SHOUT (pull lurkers) → WAIT 5 turns for emergers (combat/
+stairdance/R3-lure pre-empt and fight them near the escape stair) → next unworked stair; stairs
+discovered later re-engage the routine; budget-abandons cleanly; REPLACES the old stair-nibble +
+arrival-shout + stair-sweep, whose code and knobs are GONE) → **`stair_first`**
 (chart each reachable downstair before full-explore) → **`explore`** → `descend`.
 
 - **Harmless filter (`_ap_harmless`):** every hostile scan skips firewood **and butterflies**
@@ -481,8 +483,7 @@ cleanly, never suicides) → **`stair_first`**
 
 - **Explore = the engine's own `CMD_EXPLORE` only** (greedy: visits + grabs item piles, routes
   natively). A level is marked **`cleared`** when autoexplore reports "Done exploring." (a zero-turn
-  no-op). Descend is gated on `cleared`, so the bot fully explores before descending. (The old
-  custom frontier flood + stair-sweep are off; `AP_SWEEP` re-enables the sweep for A/B.) **Bulletproof
+  no-op). Descend is gated on `cleared`, so the bot fully explores before descending. (The old custom frontier flood + stair-sweep are REMOVED.) **Bulletproof
   clear:** if only-UNREACHABLE places remain AND a cloud is on the level, explore WAITS (bounded ~20
   turns, when not standing in the cloud) for the (transient) cloud to dissipate before accepting
   cleared — a lingering poison/fire cloud no longer leaves a level "partially explored". The
@@ -614,8 +615,7 @@ cleanly, never suicides) → **`stair_first`**
   forever on EOF; 0 disables the guard; inert in interactive Ctrl-A play),
   `CRAWL_AP_RUNLOG=<path>` (human-readable
   per-turn event log: `<turn> [SYSTEM] text`; systems GAME/DAMAGE/ENEMY/DECISION/EQUIP/SKILL/FEATURE/
-  NIBBLE/CLEAR (FEATURE = newly-known portals/branches/Temple/altars from map memory; NIBBLE =
-  per-entrance stair-nibble routine; CLEAR = level marked cleared) + an end-state dump
+  ZONE/CLEAR (FEATURE = newly-known portals/branches/Temple/altars from map memory; ZONE = per-stair zone routine; CLEAR = level marked cleared) + an end-state dump
   (INVENTORY/WORN/TABLES + NAV census) on death AND on watchdog/terminate (incl. the QA-2 headless
   handoff-idle self-exit), prefixed DEATH/TERMINATE; off when unset).
 - **Benefit projection (shared):** `AP_W_SURVIVE` / `AP_W_KILL` / `AP_W_RESIST` (unified score weights,
@@ -668,22 +668,23 @@ cleanly, never suicides) → **`stair_first`**
   Might/Haste-on-a-unique spend in the buff policy (zero-reserve Might, unique-only buff trigger, 40%-HP
   gate vs a unique). Gate is `_legacy_tactic_on()`, independent of the handoff toggles. (Legacy off-name
   aliases `AP_NO_RUNE_RUSH`/`AP_NO_HUNT`/`AP_NO_UNIQUE_RESET` are GONE — these tactics are off by default.)
-- **Tactic toggles (A/B):** `AP_SWEEP` (re-enable stair-sweep), `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
-  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`, `AP_NO_NIBBLE`,
+- **Tactic toggles (A/B):** `AP_NO_STAIRDANCE`, `AP_NO_CHOKE`,
+  `AP_NO_LURE`, `AP_NO_PORTAL`, `AP_NO_JEWEL`, `AP_LAIR_XL`, `AP_REST_PCT`,
   `AP_NO_CLEAVE_HOLD` (FEATURE-12: force the funnel/peel policies on even with a cleaving Axe vs a weak
   pack — restores the always-funnel behaviour; otherwise combat holds & cleaves a weak pack in the open).
 - **2026-06 fix toggles (all default-ON; set to DISABLE):** `AP_NO_WAIT_APPROACH` (combat wait-for-
   melee-to-close), `AP_NO_LOS_BREAK` (break-LOS vs ranged/caster), `AP_NO_HEAL_GATE` (require a hostile
   before quaffing heal/curing), `AP_NO_BUFF_GATE` (Might/Haste only on real threat), `AP_NO_ACTIVE_ESCAPE`
   (read known fear/fog when surrounded), `AP_NO_READ_ID` (safe blind read-to-ID), `AP_NO_STAIR_FIRST`
-  (chart downstairs before full-explore), `AP_NO_SHOUT_ARRIVAL` (shout+wait on arrival). (The
+  (chart downstairs before full-explore). (The
   `hunt_unique` / `unique_reset` tactics moved to the **Demoted win-at-all-costs tactics** bullet above
   — now DEFAULT OFF, re-enabled by `AP_HUNT` / `AP_UNIQUE_RESET`.) The butterfly/harmless filter, the
   ram-through, the jewel removal-value comparison, the Might reserve, and the never-blind-read-a-cloud/
   menu-scroll guard are always on (strictly correct).
-- **Stair-nibble:** `AP_NO_NIBBLE` (disable the per-entrance routine), `AP_NIBBLE_R` (radius
-  around each arrival stair, default 25), `AP_NIBBLE_BUDGET` (per-level turn backstop before
-  abandoning the routine, default 600).
+- **Stair-zones (R4):** `AP_NO_ZONES` (disable the stair-zone clear routine), `AP_ZONE_R` (zone
+  radius around each stair, default 12), `AP_ZONE_WAIT` (post-shout wait turns, default 5),
+  `AP_ZONE_BUDGET` (per-level turn backstop, default 800). (Old `AP_NO_NIBBLE`/`AP_NIBBLE_*`,
+  `AP_NO_SHOUT_ARRIVAL`, `AP_SWEEP`/`AP_SWEEP_R` are GONE with their routines.)
 - **Strict explored / stuck-hatch (FEATURE-15):** `AP_STRICT_EXPLORED` (default ON — rigorous
   all-stone-stairs-seen-and-reachable gate before accepting `cleared`; set 0 to accept on plain
   "Done exploring." with label `no-strict-gate`), `AP_STRICT_BUDGET` (per-level charting turn
