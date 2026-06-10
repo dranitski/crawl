@@ -34,12 +34,15 @@ async function tick() {
     // QA-5: fold the live-data panels (monsters/projection/spawns/resume) into the
     // change-detect signature so a same-turn Ctrl-D refresh that moves only those
     // (turn/reason unchanged) still repaints instead of showing stale panels.
+    const pl = data.plan || {};
+    const esc2 = data.escape || {};
     const sig = [m.turn, m.seed, h.active, h.reason,
                  (data.history || []).length, dec.why, dec.policy,
                  k.escape_options, k.heal_options,
                  (data.monsters || []).length, (data.projection || []).length,
                  (data.spawns || []).length, res.safe,
-                 (res.still_blocking || []).length].join('|');
+                 (res.still_blocking || []).length,
+                 pl.next, esc2.stairs_reachable].join('|');   // FEATURE-14
     if (sig !== lastSig) {
       lastSig = sig;
       render(data);
@@ -59,6 +62,7 @@ function render(d) {
   renderSpawns(d.spawns || [], d.spawns_meta || null);
   renderHistory(d.history || []);
   renderRaw(d.raw || {});
+  renderPlan(d.plan || null);   // FEATURE-14
 }
 
 // ---------- PANEL 1: handoff + state ----------
@@ -130,6 +134,42 @@ function renderHandoff(d) {
   }
   if (sf.corrosion) chips.appendChild(chip('corrosion ' + sf.corrosion, 'bad'));
   if (!active.length && !sf.code) chips.appendChild(chip('no afflictions', 'muted'));
+
+  // FEATURE-14: escape feasibility — can we reach the nearest up-stair before the fastest
+  // LOS pursuer catches us? Shown only when something is chasing (a pursuer is present).
+  const eb = $('escape');
+  if (eb) {
+    const e = d.escape;
+    const fp = e && e.fastest_pursuer;
+    if (!e || !fp) {
+      eb.hidden = true;
+    } else {
+      eb.hidden = false;
+      const dist = (e.nearest_upstair_dist != null) ? e.nearest_upstair_dist + ' tiles' : 'no up-stair seen';
+      eb.className = 'escape-line ' + (e.stairs_reachable ? 'safe' : 'blocking');
+      eb.innerHTML = (e.stairs_reachable ? '✓ escape: ' : '⚠ escape: ') +
+        'up-stair ' + esc(String(dist)) +
+        ' · fastest pursuer ' + esc(String(fp.name)) +
+        (fp.faster ? ' <span class="tag scary">faster</span>' : ' (slower)') +
+        ' · ' + (e.stairs_reachable ? 'reachable before contact' : 'CANNOT outrun');
+    }
+  }
+
+  // FEATURE-14: invis intel — last-sensed invisible-hostile direction/distance (+ Sigmund
+  // guess). Shown only when an invisible foe is sensed (the AP_HANDOFF_INVIS context).
+  const ib = $('invis');
+  if (ib) {
+    const iv = h.invis;
+    if (!iv || !iv.sensed) {
+      ib.hidden = true;
+    } else {
+      ib.hidden = false;
+      ib.className = 'invis-line blocking';
+      ib.innerHTML = '👻 invisible foe last sensed: <b>' + esc(String(iv.dir)) + '</b>, ' +
+        esc(String(iv.dist)) + ' tile' + (iv.dist === 1 ? '' : 's') +
+        (iv.likely_sigmund ? ' <span class="tag scary">likely Sigmund</span>' : '');
+    }
+  }
 
   // Threats.
   const t = h.threats_summary || {};
@@ -380,7 +420,9 @@ function renderMonsters(arr, meta) {
     const tags = [];
     if (mo.unique) tags.push('unique');
     if (mo.ranged) tags.push('ranged');
-    if (mo.flags) tags.push(mo.flags);
+    // FEATURE-14: "faster" gets its own chip below, so drop it from the generic flags tag.
+    const flagsRest = (mo.flags || '').split(' ').filter((f) => f && f !== 'faster').join(' ');
+    if (flagsRest) tags.push(flagsRest);
     const tagHtml = tags.length ? ' <span class="tag">' + esc(tags.join(' ')) + '</span>' : '';
     // FEATURE-9: scary-monster amplification reason (rF gap / out-of-depth / ...).
     const scaryHtml = mo.scary_reason
@@ -388,10 +430,13 @@ function renderMonsters(arr, meta) {
     // FEATURE-10: per-monster resist-gap chip (under-resisted element it deals).
     const gapHtml = mo.resist_gap
       ? ' <span class="tag scary">⚠ ' + esc(mo.resist_gap) + ' gap</span>' : '';
+    // FEATURE-14: "faster" chip — this foe moves more often than us (can't be outrun).
+    const fastHtml = mo.faster
+      ? ' <span class="tag scary">faster</span>' : '';
     const v = String(mo.verdict || '');
     const vcls = v === 'win' ? 'v-win' : v === 'lose' ? 'v-lose' : 'v-risky';
     tr.innerHTML =
-      '<td>' + esc(mo.name) + tagHtml + scaryHtml + gapHtml + '</td>' +
+      '<td>' + esc(mo.name) + tagHtml + scaryHtml + gapHtml + fastHtml + '</td>' +
       '<td class="num">' + esc(String(mo.dist)) + '</td>' +
       '<td class="num">' + esc(String(mo.hd)) + '</td>' +
       '<td class="num">' + num(mo.our_dpr) + '</td>' +
@@ -559,6 +604,56 @@ function renderRaw(raw) {
     root.appendChild(det);
   });
   if (!root.children.length) root.innerHTML = '<div class="muted">no raw data</div>';
+}
+
+// ---------- PANEL 8: strategic plan (FEATURE-14) ----------
+// The copilot's READ-ONLY strategic recommendation (qw goal ladder + ready-for-lair gate).
+// Top line = recommended next destination + why; a ready-for-lair verdict line; then the
+// milestone ladder with ✓ done / found / unknown ticks. Advisory only — the player drives.
+function renderPlan(plan) {
+  const nx = $('plan-next'), lr = $('plan-lair'), ld = $('plan-ladder');
+  if (!nx) return;
+  if (!plan || !plan.next) {
+    nx.className = 'plan-next';
+    nx.textContent = 'no plan data';
+    if (lr) lr.innerHTML = '';
+    if (ld) ld.innerHTML = '';
+    return;
+  }
+  const cur = plan.current || {};
+  const curTxt = cur.place
+    ? ' <span class="muted">(at ' + esc(cur.place) + (cur.cleared ? ', cleared' : ', exploring') + ')</span>'
+    : '';
+  nx.className = 'plan-next';
+  nx.innerHTML = '➜ <b>' + esc(String(plan.next)) + '</b>' + curTxt +
+    '<div class="plan-why">' + (plan.why ? esc(plan.why) : '') + '</div>';
+
+  // ready-for-lair verdict + reasons.
+  if (lr) {
+    const r = plan.ready_for_lair;
+    if (!r) { lr.innerHTML = ''; }
+    else {
+      lr.className = 'plan-lair ' + (r.verdict ? 'safe' : 'blocking');
+      const reasons = (r.reasons || []).map((s) => esc(s)).join(' · ');
+      lr.innerHTML = (r.verdict ? '✓ ready for Lair' : '⚠ not yet ready for Lair') +
+        (reasons ? ' <span class="plan-reasons">(' + reasons + ')</span>' : '');
+    }
+  }
+
+  // milestone ladder with done / found ticks.
+  if (ld) {
+    const items = (plan.ladder || []).map((e) => {
+      let cls = 'plan-step', tick;
+      if (e.done) { cls += ' done'; tick = '✓'; }
+      else if (e.known === false || (e.found === false && e.dest !== 'D:1-11' && e.dest !== 'D:12+')) {
+        cls += ' unknown'; tick = '?';
+      } else { cls += ' pending'; tick = '○'; }
+      const foundTxt = (e.found === false && tick === '?') ? ' <span class="muted">(not found)</span>' : '';
+      return '<div class="' + cls + '"><span class="plan-tick">' + tick + '</span> ' +
+        esc(String(e.dest)) + foundTxt + '</div>';
+    }).join('');
+    ld.innerHTML = items || '<span class="muted">no ladder</span>';
+  }
 }
 
 // ---------- helpers ----------

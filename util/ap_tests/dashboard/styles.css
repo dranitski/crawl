@@ -120,6 +120,31 @@ body {
 .resume-banner.safe     { background: rgba(63,185,80,.18); color: var(--green); border: 1px solid var(--green); }
 .resume-banner.blocking { background: rgba(248,81,73,.18); color: var(--red);   border: 1px solid var(--red); }
 
+/* FEATURE-14: escape-feasibility + invis intel lines (panel 1). */
+.escape-line, .invis-line {
+  font-size: var(--fs-sm); padding: 5px 7px; border-radius: 4px; margin-bottom: 6px;
+}
+.escape-line[hidden], .invis-line[hidden] { display: none; }
+.escape-line.safe     { background: rgba(63,185,80,.12); color: var(--green); border: 1px solid var(--green); }
+.escape-line.blocking { background: rgba(248,81,73,.12); color: var(--red);   border: 1px solid var(--red); }
+.invis-line.blocking  { background: rgba(210,153,34,.14); color: var(--orange); border: 1px solid var(--orange); }
+
+/* FEATURE-14: strategic plan panel (panel 8). */
+.plan-next { font-size: var(--fs-md); font-weight: 700; padding: 6px 8px;
+  background: var(--panel2); border-radius: 6px; margin-bottom: 8px; }
+.plan-next b { color: var(--accent); }
+.plan-why { font-size: var(--fs-sm); font-weight: 400; color: var(--muted); margin-top: 3px; }
+.plan-lair { font-size: var(--fs-sm); font-weight: 700; padding: 5px 7px; border-radius: 4px; margin-bottom: 8px; }
+.plan-lair.safe     { background: rgba(63,185,80,.14); color: var(--green); border: 1px solid var(--green); }
+.plan-lair.blocking { background: rgba(210,153,34,.14); color: var(--orange); border: 1px solid var(--orange); }
+.plan-lair .plan-reasons { font-weight: 400; color: var(--muted); }
+.plan-ladder { display: flex; flex-direction: column; gap: 2px; }
+.plan-step { font-size: var(--fs-sm); padding: 2px 6px; border-radius: 3px; }
+.plan-step .plan-tick { display: inline-block; width: 14px; font-weight: 700; }
+.plan-step.done    { color: var(--green); }
+.plan-step.pending { color: var(--fg); }
+.plan-step.unknown { color: var(--muted); }
+
 .meta-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .kv { display: inline-flex; gap: 5px; background: var(--panel2); border-radius: 4px; padding: 2px 7px; }
 .kv .k { color: var(--muted); }

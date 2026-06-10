@@ -8605,11 +8605,39 @@ static bool _ap_resist_gap(const monster *m, string *kind)
     return true;
 }
 
+// FEATURE-14 (qw monsters.lua monster_move_delay l.302-342): a monster's MOVE delay in
+// aut -- the same quantity the engine compares in monster_info::speed_description (move
+// energy * 10 / speed cadence). Smaller = the monster moves more often = it is faster than
+// us. qw's haste/berserk (×2/3) and slow (×1.5) factors folded in. Read-only, RNG-free.
+static double _mon_move_delay(const monster *m)
+{
+    if (!m)
+        return 10.0;
+    const int sp = m->speed > 0 ? m->speed : 10;
+    double delay = (double) m->action_energy(EUT_MOVE) * 10.0 / sp;
+    if (m->has_ench(ENCH_HASTE) || m->berserk()) delay *= 2.0 / 3.0;
+    if (m->has_ench(ENCH_SLOW))                  delay *= 1.5;
+    return delay;
+}
+// Our movement delay in aut (terrain-agnostic, matching the engine's own fast/slow
+// reference baseline in speed_description -- player_movement_speed(false,false)). 10 = normal.
+static double _player_move_delay()
+{
+    return (double) player_movement_speed(false, false);
+}
+// FEATURE-14: this LOS hostile moves more often than we do -> we cannot simply walk away
+// from it (the "faster" chip + escape-feasibility input). Strict, with a small epsilon.
+static bool _mon_faster_than_us(const monster *m)
+{
+    return _mon_move_delay(m) < _player_move_delay() - 0.01;
+}
+
 struct mon_proj
 {
     string name, flags;
     string scary_reason;        // FEATURE-9: "rF gap"/"out-of-depth"/... ("" if none)
     string resist_gap;          // FEATURE-10: under-resisted element kind ("" if none)
+    bool   faster = false;      // FEATURE-14: moves more often than us (can't outrun)
     int    dist = 0, hd = 0;
     double our_dpr = 0.0, incoming_dpr = 0.0;
     double clear_rounds = 0.0, die_rounds = 0.0;
@@ -8639,6 +8667,7 @@ static vector<mon_proj> _ap_collect_monsters()
         p.hd     = m->get_hit_dice();
         p.unique = mons_is_unique(m->type);
         p.ranged = _ranged_threat(m);
+        p.faster = _mon_faster_than_us(m);      // FEATURE-14: can't outrun it
 
         // Our DPR vs THIS foe (single target -- no cleave): same swing/speed/hit-chance
         // primitives the pack model uses, just not summed over the pack.
@@ -8671,6 +8700,7 @@ static vector<mon_proj> _ap_collect_monsters()
         if (_is_los_danger(m->type))                       p.flags += "los_danger ";  // FEATURE-12
         if (find_player_stab_type(*m) != STAB_NO_STAB)     p.flags += "stab ";         // FEATURE-12
         if (_is_kiter(m))                                  p.flags += "kiter ";
+        if (p.faster)                                      p.flags += "faster ";   // FEATURE-14
         if (mons_is_fleeing(*m))                           p.flags += "fleeing ";
         if (m->asleep())                                   p.flags += "asleep ";
         if (m->berserk())                                  p.flags += "berserk ";
@@ -8725,8 +8755,9 @@ static string _ap_monsters_json(const vector<mon_proj> &mons)
         if (p.ttd < 0) j += "\"turns_to_die\":\"inf\",";
         else           j += make_stringf("\"turns_to_die\":%d,", p.ttd);
         j += "\"verdict\":" + _json_str(p.verdict) + ",";
-        j += make_stringf("\"unique\":%s,\"ranged\":%s,",
-                          p.unique ? "true" : "false", p.ranged ? "true" : "false");
+        j += make_stringf("\"unique\":%s,\"ranged\":%s,\"faster\":%s,",
+                          p.unique ? "true" : "false", p.ranged ? "true" : "false",
+                          p.faster ? "true" : "false");        // FEATURE-14
         j += "\"flags\":" + _json_str(p.flags) + ",";
         j += "\"scary_reason\":" + _json_str(p.scary_reason) + ",";   // FEATURE-9
         j += "\"resist_gap\":" + _json_str(p.resist_gap);             // FEATURE-10
@@ -8769,6 +8800,331 @@ static string _ap_spawns_json(bool *truncated, int *total)
         j += "}";
     }
     j += "]";
+    return j;
+}
+
+// ===========================================================================
+// FEATURE-14 -- strategic recommendation + escape-feasibility + invis intel.
+// All READ-ONLY advisory: the copilot does NOT act on any of it (the player drives
+// branch choice / fleeing). Built only in the dump pass (handoff / Ctrl-D), so cost
+// is irrelevant to pacing. (qw goals.lua goal_normal_next + ready_for_lair;
+// move-flee.lua enemy_can_flee_attack; monsters.lua update_invis_monsters.)
+// ===========================================================================
+
+// A level we have marked fully-cleared (the autoexplore "Done exploring" set).
+static bool _ap_lvl_cleared(branch_type br, int d)
+{
+    return s_cleared_levels.count(level_id(br, d)) > 0;
+}
+// Every existing depth lo..hi of a branch cleared (qw explored_level_range). A branch with
+// brdepth 0 isn't generated/known yet -> not cleared.
+static bool _ap_range_cleared(branch_type br, int lo, int hi)
+{
+    if (brdepth[br] <= 0)
+        return false;
+    hi = min(hi, (int) brdepth[br]);
+    if (lo > hi)
+        return false;
+    for (int d = lo; d <= hi; ++d)
+        if (!_ap_lvl_cleared(br, d))
+            return false;
+    return true;
+}
+static bool _ap_branch_fully_cleared(branch_type br)
+{
+    return brdepth[br] > 0 && _ap_range_cleared(br, 1, brdepth[br]);
+}
+// We know where this branch's entrance is (qw branch_found): discovered on the map or
+// already entered.
+static bool _ap_branch_found(branch_type br)
+{
+    return brdepth[br] > 0 && (branch_entered(br) || is_known_branch_id(br));
+}
+
+struct ap_lair_ready { bool verdict = false; vector<string> reasons; };
+// qw ready_for_lair (goals.lua l.663-688): a god-based dive-readiness gate, plus a soft
+// XL/"gear-ish" floor (the brief's XL gate -- a barely-levelled char shouldn't dive Lair
+// even with a dive-ready god). Reasons explain each clause for the dashboard.
+static ap_lair_ready _ap_ready_for_lair()
+{
+    ap_lair_ready r;
+    const god_type g = you.religion;
+    bool god_ok = false;
+    if (g == GOD_NO_GOD)
+        r.reasons.push_back("no god yet (pick one first)");
+    else
+    {
+        switch (g)
+        {
+        case GOD_TROG: case GOD_OKAWARU: case GOD_CHEIBRIADOS:
+        case GOD_SHINING_ONE: case GOD_LUGONU: case GOD_USKAYAW:
+        case GOD_XOM: case GOD_ZIN: case GOD_QAZLAL: case GOD_IGNIS:
+            god_ok = true;
+            r.reasons.push_back(god_name(g) + " ready to dive");
+            break;
+        case GOD_BEOGH: case GOD_MAKHLEB: case GOD_YREDELEMNUL:
+            god_ok = piety_rank() >= 4;
+            r.reasons.push_back(make_stringf("%s piety %s 4",
+                god_name(g).c_str(), god_ok ? ">=" : "<"));
+            break;
+        case GOD_RU: case GOD_ELYVILON:
+            god_ok = piety_rank() >= 3;
+            r.reasons.push_back(make_stringf("%s piety %s 3",
+                god_name(g).c_str(), god_ok ? ">=" : "<"));
+            break;
+        case GOD_HEPLIAKLQANA:
+            god_ok = piety_rank() >= 2;
+            r.reasons.push_back(make_stringf("%s piety %s 2",
+                god_name(g).c_str(), god_ok ? ">=" : "<"));
+            break;
+        default:
+            r.reasons.push_back(god_name(g) + ": no early-dive gate");
+            break;
+        }
+    }
+    const bool xl_ok = you.experience_level >= 7;
+    r.reasons.push_back(make_stringf("XL %d %s", you.experience_level,
+                                     xl_ok ? "ok" : "(<7, build up first)"));
+    r.verdict = god_ok && xl_ok;
+    return r;
+}
+
+// FEATURE-14 (qw goal_normal_next l.4-133): the strategic next-destination ladder, built
+// from data we already track (cleared-levels set, branch discovery, XL, god/piety). Purely
+// advisory -- emitted to the state.json "plan" key + dashboard Plan panel; the copilot
+// never routes on it. Degrades gracefully for branches we have not seen (found=false).
+static string _ap_plan_json()
+{
+    const branch_type D = BRANCH_DUNGEON, LAIR = BRANCH_LAIR, ORC = BRANCH_ORC;
+    const level_id here = level_id::current();
+
+    const bool d_1_11    = _ap_range_cleared(D, 1, 11);
+    const bool d_all     = _ap_branch_fully_cleared(D);
+    const bool lair_found = _ap_branch_found(LAIR);
+    const bool lair_done  = _ap_branch_fully_cleared(LAIR);
+    const bool orc_found  = _ap_branch_found(ORC);
+    const bool orc_done   = _ap_branch_fully_cleared(ORC);
+    const ap_lair_ready lr = _ap_ready_for_lair();
+
+    // Lair sub-branches (qw lair_branch_order) -- first found-and-unfinished one.
+    static const branch_type LB[] =
+        { BRANCH_SWAMP, BRANCH_SNAKE, BRANCH_SHOALS, BRANCH_SPIDER };
+    bool lairbr_found = false, lairbr_done = true;
+    branch_type lairbr_next = NUM_BRANCHES;
+    for (branch_type b : LB)
+    {
+        if (_ap_branch_found(b))
+        {
+            lairbr_found = true;
+            if (!_ap_branch_fully_cleared(b))
+            {
+                lairbr_done = false;
+                if (lairbr_next == NUM_BRANCHES) lairbr_next = b;
+            }
+        }
+        else
+            lairbr_done = false;     // an undiscovered Lair branch isn't done
+    }
+    const bool vaults_found = _ap_branch_found(BRANCH_VAULTS);
+    const bool vaults_done  = _ap_branch_fully_cleared(BRANCH_VAULTS);
+    const bool depths_found = _ap_branch_found(BRANCH_DEPTHS);
+    const bool depths_done  = _ap_branch_fully_cleared(BRANCH_DEPTHS);
+
+    // Recommended next destination, mirroring qw's ladder but tolerant of unknown branches.
+    string next, why;
+    if (!d_1_11)
+    {
+        if (lair_found && !lair_done && lr.verdict)
+            { next = "Lair:1"; why = "you out-level D and Lair is found -- dive Lair now"; }
+        else if (lair_found && !lair_done)
+            { next = "explore D (deeper)";
+              why = "Lair found but not dive-ready yet -- build up in D"; }
+        else
+            { next = "explore D (deeper)";
+              why = "clear D:1-11 (Lair entrance not found yet)"; }
+    }
+    else if (lair_found && !lair_done)
+        { next = "Lair:1"; why = "D:1-11 cleared -- clear the Lair"; }
+    else if (!lair_found && !d_all)
+        { next = "explore D (find Lair)";
+          why = "D:1-11 done but no Lair entrance seen -- keep exploring D"; }
+    else if (!d_all)
+    {
+        if (orc_found && !orc_done)
+            { next = "Orc:1"; why = "do Orc before deeper D"; }
+        else
+            { next = "D (deeper)"; why = "continue clearing the Dungeon"; }
+    }
+    else if (orc_found && !orc_done)
+        { next = "Orc:1"; why = "Orc not yet cleared"; }
+    else if (lairbr_found && !lairbr_done && lairbr_next != NUM_BRANCHES)
+        { next = string(branches[lairbr_next].abbrevname) + ":1";
+          why = "main branches done -- take a Lair sub-branch rune"; }
+    else if (vaults_found && !vaults_done)
+        { next = "Vaults:1"; why = "head into early Vaults"; }
+    else if (depths_found && !depths_done)
+        { next = "Depths:1"; why = "head into the Depths"; }
+    else
+        { next = "explore deeper / Vaults rune / Zot";
+          why = "no nearer milestone left to recommend from what we've seen"; }
+
+    auto jbool = [](bool b){ return b ? "true" : "false"; };
+    string j = "{";
+    j += "\"next\":" + _json_str(next) + ",";
+    j += "\"why\":" + _json_str(why) + ",";
+    j += "\"current\":{\"place\":" + _json_str(here.describe()) + ",";
+    j += string("\"cleared\":") + jbool(s_cleared_levels.count(here) > 0) + "},";
+    // ready_for_lair verdict + reasons.
+    j += "\"ready_for_lair\":{";
+    j += string("\"verdict\":") + jbool(lr.verdict) + ",\"reasons\":[";
+    for (size_t i = 0; i < lr.reasons.size(); ++i)
+        { if (i) j += ","; j += _json_str(lr.reasons[i]); }
+    j += "]},";
+    // ladder: ordered milestones with done + found flags (found omitted -> always true for
+    // the D ranges). known=false marks a branch we have not discovered (dashboard "unknown").
+    j += "\"ladder\":[";
+    struct le { const char *dest; bool done; bool found; bool needs_find; };
+    const le ladder[] = {
+        { "D:1-11",         d_1_11,      true,         false },
+        { "Lair",           lair_done,   lair_found,   true  },
+        { "D:12+",          d_all,       true,         false },
+        { "Orc",            orc_done,    orc_found,    true  },
+        { "Lair branch",    lairbr_done, lairbr_found, true  },
+        { "Vaults",         vaults_done, vaults_found, true  },
+        { "Depths",         depths_done, depths_found, true  },
+    };
+    for (size_t i = 0; i < ARRAYSZ(ladder); ++i)
+    {
+        const le &e = ladder[i];
+        if (i) j += ",";
+        j += "{\"dest\":" + _json_str(e.dest) + ",";
+        j += string("\"done\":") + jbool(e.done) + ",";
+        j += string("\"found\":") + jbool(e.found) + ",";
+        j += string("\"known\":") + jbool(!e.needs_find || e.found) + "}";
+    }
+    j += "]";
+    j += "}";
+    return j;
+}
+
+// FEATURE-14 (qw move-flee.lua enemy_can_flee_attack l.116-146): escape feasibility -- can
+// we reach the nearest reachable up-stair / branch-exit before the FASTEST LOS pursuer
+// catches us? Uses the engine travel flood for the stair distance and qw's distance-gain
+// math (over the flee path the pursuer closes stair_dist·(our_delay − its_delay)/its_delay;
+// if that's still less than the current gap we make it). Advisory only.
+static string _ap_escape_json()
+{
+    fill_travel_point_distance(you.pos());
+    int stair_dist = -1;
+    for (rectangle_iterator ri(1); ri; ++ri)
+    {
+        const coord_def p = *ri;
+        if (!env.map_knowledge(p).known()
+            || !_is_up_or_exit(env.map_knowledge(p).feat()))
+        {
+            continue;
+        }
+        if (p == you.pos())                            // standing on a stair already
+            { stair_dist = 0; break; }
+        const int td = travel_point_distance[p.x][p.y];
+        if (td <= 0)
+            continue;                       // unreachable (0) / sentinel -- not pathable
+        if (stair_dist < 0 || td < stair_dist)
+            stair_dist = td;
+    }
+    const bool have_stair = stair_dist >= 0;
+
+    // The fastest LOS pursuer (smallest move delay).
+    const double pdelay = _player_move_delay();
+    monster *fast = nullptr;
+    double fast_delay = 1e9;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || _ap_harmless(m))
+        {
+            continue;
+        }
+        const double md = _mon_move_delay(m);
+        if (md < fast_delay) { fast_delay = md; fast = m; }
+    }
+
+    bool reachable;
+    if (!fast)              reachable = true;          // nothing chasing -> trivially safe
+    else if (!have_stair)   reachable = false;         // pursued with nowhere to run
+    else
+    {
+        const int gap = grid_distance(you.pos(), fast->pos())
+                        - (_ranged_threat(fast) ? 4 : 0);
+        const double closed = stair_dist * (pdelay - fast_delay) / fast_delay;
+        reachable = closed < gap;                      // pursuer doesn't close first
+    }
+
+    string j = "{";
+    j += string("\"stairs_reachable\":") + (reachable ? "true" : "false") + ",";
+    if (have_stair) j += make_stringf("\"nearest_upstair_dist\":%d,", stair_dist);
+    else            j += "\"nearest_upstair_dist\":null,";
+    j += "\"fastest_pursuer\":";
+    if (fast)
+    {
+        j += "{\"name\":" + _json_str(fast->name(DESC_PLAIN)) + ",";
+        j += string("\"faster\":") + (_mon_faster_than_us(fast) ? "true" : "false") + ",";
+        j += make_stringf("\"move_delay\":%.4g", fast_delay);
+        j += "}";
+    }
+    else
+        j += "null";
+    j += "}";
+    return j;
+}
+
+// FEATURE-14 (qw monsters.lua update_invis_monsters l.243-297): the nearest cell where the
+// engine has SENSED an invisible hostile we cannot see (MAP_INVISIBLE_MONSTER -- the same
+// signal the AP_HANDOFF_INVIS trigger uses). Returns false if none. Used to tell the player
+// which way to swing at an invis handoff.
+static bool _ap_nearest_invis(coord_def *out)
+{
+    coord_def best;
+    int bd = INT_MAX;
+    for (monster_near_iterator mi(you.pos(), LOS_NO_TRANS); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || m->attitude != ATT_HOSTILE || _ap_harmless(m))
+            continue;
+        if (!m->visible_to(&you)
+            && (env.map_knowledge(m->pos()).flags & MAP_INVISIBLE_MONSTER))
+        {
+            const int d = grid_distance(you.pos(), m->pos());
+            if (d < bd) { bd = d; best = m->pos(); }
+        }
+    }
+    if (bd == INT_MAX)
+        return false;
+    if (out) *out = best;
+    return true;
+}
+// The invis-intel JSON for the handoff payload: last-sensed direction + distance + a
+// "likely Sigmund" guess (qw heuristic: XL<10 on early D -- the classic invis-ish unique
+// the player should expect). sensed=false (other fields null) when nothing is sensed.
+static string _ap_invis_json()
+{
+    coord_def cell;
+    const bool sensed = _ap_nearest_invis(&cell);
+    string j = "{";
+    j += string("\"sensed\":") + (sensed ? "true" : "false");
+    if (sensed)
+    {
+        const coord_def delta = cell - you.pos();
+        const int dist = grid_distance(you.pos(), cell);
+        const level_id here = level_id::current();
+        const bool sigmund = you.experience_level < 10
+                             && here.branch == BRANCH_DUNGEON && here.depth <= 8;
+        j += ",\"dir\":" + _json_str(_dir_label(delta)) + ",";
+        j += make_stringf("\"dist\":%d,", dist);
+        j += string("\"likely_sigmund\":") + (sigmund ? "true" : "false");
+    }
+    j += "}";
     return j;
 }
 
@@ -8872,6 +9228,9 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
                       d.n, d.adjacent, d.nearest, d.max_threat, d.sum_threat);
     j += "\"nearest_list\":" + d.list;   // d.list is already a JSON array of strings
     j += "}";
+    // FEATURE-14: invis intel -- last-sensed invisible-hostile direction/distance + a
+    // "likely Sigmund" guess, for the AP_HANDOFF_INVIS pause (sensed=false when none).
+    j += ",\"invis\":" + _ap_invis_json();
     j += "},";
 
     // -- resume (FEATURE-8): a fresh "safe to resume?" read on EVERY dump (handoff AND
@@ -8892,6 +9251,14 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
         j += make_stringf("\"evaluated_at_turn\":%d", you.num_turns);
         j += "},";
     }
+
+    // -- plan (FEATURE-14): the strategic next-destination recommendation (qw goal ladder
+    // + ready-for-lair verdict). Purely advisory -- the player drives branch choice. --
+    j += "\"plan\":" + _ap_plan_json() + ",";
+
+    // -- escape (FEATURE-14): flee feasibility -- can we reach the nearest up-stair before
+    // the fastest LOS pursuer catches us (qw enemy_can_flee_attack distance-gain). --
+    j += "\"escape\":" + _ap_escape_json() + ",";
 
     // -- decision (FEATURE-7): the copilot's current/last decision as structured fields --
     // policy that fired, its human-readable reason (g_ap_why), the resolved command, and

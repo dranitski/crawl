@@ -90,7 +90,9 @@ used). Tune by hand against live play, not the frozen suite.
   - **invisible enemy sensed** (`AP_HANDOFF_INVIS`, FEATURE-3) — a hostile we cannot see but the engine
     has sensed nearby (`!visible_to` + the cell's `MAP_INVISIBLE_MONSTER` flag, the same signal
     `i_feel_safe`/`can_rest_here` use) → hand off. Read-only + RNG-free, so it lives in `_ap_danger_all`
-    and the resume re-eval / dashboard `still_blocking` pick it up automatically.
+    and the resume re-eval / dashboard `still_blocking` pick it up automatically. **FEATURE-14: the
+    handoff payload also carries `handoff.invis` intel** — the nearest sensed-invis cell's direction +
+    distance + a "likely Sigmund" guess (XL<10 on early D), so the player knows which way to swing.
 - **Bearable fights stay automated:** the tactical toolkit (`retreat`/`position`/`reach_choke`/
   `break_los`/`buff`/`combat`/`stair_lure`) wins fights the model expects to win. The
   **win-at-all-costs / rune-progress** tactics (`rune_rush`, `hunt_unique`-to-death incl. cross-level
@@ -150,8 +152,22 @@ used). Tune by hand against live play, not the frozen suite.
   resolved command name — synthetic dispatch values labelled truthfully), turn}`, serialized straight
   from `g_ap_last`. Panel 1 reads this instead of scraping text. (Shared `_ap_collect_monsters()` →
   `vector<mon_proj>` and `_ap_collect_kit()` → `ap_kit` still feed the `monsters`/`kit` serializers,
-  one scan each.) · **`raw`**
+  one scan each.) · **`plan`** (FEATURE-14, DONE) — the READ-ONLY strategic next-destination
+  recommendation (`_ap_plan_json()`, qw goals.lua goal_normal_next ladder + ready_for_lair) built
+  from data we track (cleared-levels set, branch discovery via `branch_entered`/`is_known_branch_id`,
+  XL, god/piety): `{next, why, current:{place,cleared}, ready_for_lair:{verdict,reasons[]},
+  ladder:[{dest,done,found,known}]}` — degrades gracefully (`found=false`/`known=false`) for branches
+  we have not discovered; **advisory only, the copilot never routes on it** · **`escape`** (FEATURE-14,
+  DONE) — flee feasibility (`_ap_escape_json()`, qw move-flee.lua enemy_can_flee_attack): can we reach
+  the nearest reachable up-stair/branch-exit (engine travel flood) before the FASTEST LOS pursuer
+  catches us (distance-gain math `stair_dist·(our_delay−its_delay)/its_delay` vs the gap) —
+  `{stairs_reachable, nearest_upstair_dist, fastest_pursuer:{name,faster,move_delay}}` · the `handoff`
+  key also carries **`invis`** (FEATURE-14) — last-sensed invisible-hostile `{sensed,dir,dist,
+  likely_sigmund}` (qw monsters.lua update_invis_monsters; Sigmund guess = XL<10 on early D), for the
+  `AP_HANDOFF_INVIS` pause · **`raw`**
   (config knobs + nav summary only — the decision moved to the top-level `decision` key).
+  **FEATURE-14: monsters[] rows also carry a `faster` bool** (move-delay vs ours; `_mon_move_delay`,
+  qw monster_move_delay) → panel-4 "faster" chip ("can't outrun").
   **FEATURE-7: the `advice` key + `latest_txt` key are GONE** — the recommended-action synthesis was
   removed (the player reads the data panels and decides), and the dashboard no longer ingests
   `latest.txt`; `latest.txt` the FILE still exists for terminal / Ctrl-V debugging.
@@ -178,7 +194,13 @@ used). Tune by hand against live play, not the frozen suite.
   `branch:depth` + normalized engine weight bar + band + HD, from DCSS `mon-pick` population
   tables via `spawn_weights_at`); (6) **handoff history** (DONE — FEATURE-7: reverse-chronological
   timeline of every pause this session: # / turn / place / reason / color-coded trigger chip / HP /
-  top threat; "no handoffs yet" when empty); (7) **raw autopilot variables** debug panel.
+  top threat; "no handoffs yet" when empty); (7) **raw autopilot variables** debug panel;
+  (8) **strategic plan** (FEATURE-14 — reads the `plan` key: recommended next destination + why,
+  a GREEN/ORANGE ready-for-lair line with reasons, and the milestone ladder with ✓ done / ○ pending /
+  ? unknown ticks). FEATURE-14 also adds to **panel 1** an escape-feasibility line (from `escape`,
+  shown only when a pursuer is present: "✓/⚠ escape: up-stair N tiles · fastest pursuer X · reachable/
+  CANNOT outrun") and an invis line (from `handoff.invis`: "👻 invisible foe last sensed: NE, 3 tiles
+  (likely Sigmund)"), and to **panel 4** a per-monster `faster` chip.
 
 ## Branch baseline + dirs changed
 Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is the
