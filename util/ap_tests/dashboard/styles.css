@@ -172,6 +172,8 @@ table.proj tr.worn td { color: var(--muted); font-style: italic; background: rgb
 table.proj tr.unid td { opacity: .75; }
 .tag { font-size: var(--fs-sm); color: var(--yellow); border: 1px solid var(--yellow); border-radius: 3px; padding: 0 3px; }
 .tag.scary { color: var(--orange); border-color: var(--orange); }  /* FEATURE-9 resist/out-of-depth gap */
+.tag.ego { color: var(--accent); border-color: var(--accent); }       /* FEATURE-11 weapon-brand chip */
+.tag.ego.ego-excl { color: var(--red); border-color: var(--red); font-weight: 600; }  /* distortion: excluded */
 
 /* FEATURE-8 — section-3 unified gear/skill table.
    ONE table, fixed shared column grid (table-layout:fixed), subsection header rows

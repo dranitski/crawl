@@ -396,6 +396,27 @@ cleanly, never suicides) → **`stair_first`**
     melee-only** (`OBJ_WEAPONS` ∩ `is_melee_weapon`; ranged + magic staves `OBJ_STAVES` are never
     enumerated). **Jewellery is NOT projected** (ring/amulet effects are baked into `you.stat[]` at
     equip time, invisible to the content-swap) — it is scored by the `_jewellery_score` heuristic.
+  - **WEAPON BRAND SUITABILITY GATES (FEATURE-11, qw `equipment-compare.lua weapon_value` brand block):**
+    the content-swap reads the engine DPR getters — which capture base damage / enchant / slaying AND the
+    SPEED & HEAVY *delay* multipliers (`weapon_adjust_delay`), so **speed is valued purely by its DPR
+    gain (no extra bonus)** — but NOT brand-conditional damage / lifesteal / banish / smite effects
+    (`_our_perhit_damage` reads `property(PWPN_DAMAGE)` raw). `_project_cand` therefore post-adjusts the
+    weapon score by `_weapon_brand_score(cand) − _weapon_brand_score(worn)` (marginal model, so keeping a
+    vampiric axe is not undone by a plain higher-base axe's tiny killR edge), with the
+    population-dependent brands weighted by the **share of susceptible spawns** at the current `branch:depth`
+    (`_brand_shares` over the FEATURE-6 spawn population via `get_monster_data` holiness/resists — strictly
+    better than qw's branch heuristic): **distortion → HARD-EXCLUDED** (`excluded` flag, never the winner
+    however high its raw DPR — self-banish/teleport risk); **holy wrath → 5·(undead+demon share)** (≈0 on
+    early D); **vampirism → 5·(living share)** (zero vs undead/demon/construct); **draining → 0.75·(1−undead/
+    demon/nonliving share)**; **venom → 0.5·(1−poison-immune share)**; **flaming/freezing/electrocution →
+    0.75·(1−resistant share)** (their brand damage isn't in the DPR getter); **heavy → both halves captured
+    in killR** — the ×3/2 delay via `melee_attack_delay`, the ×9/5 base damage via the projection-only
+    `s_proj_base_dmg_mult` in `_project_weapon_stats` (reset to 1.0 so it never leaks to live combat) — so
+    no flat bonus; **pain/antimagic → 0** (no Necromancy / no MP for a Trog MiFi); spectral/penetration/
+    protection port qw's flat bonuses. Each weapon row carries an `ego_note` chip (`distortion: excluded`,
+    `vampiric: x1.00 (living 100%)`, …) surfaced in `state.json` `projection.rows[].ego_note` + the dashboard
+    panel-3 weapon rows; `AP_EQUIP_DIAG` logs the note. (`_weapon_brand_score` is the sole brand gate; it
+    amplifies/excludes, never fabricates DPR.)
   - **Candidates** = inventory + the **whole-dungeon stash search** (`StashTrack.get_matching_stashes`,
     the Ctrl-F ".." query — robust where `ST_ItemIterator` dies early), minus shops; deduped (artefacts
     each; else one per `(sub_type,ego/brand)` keeping highest enchant; identified supersedes unid).

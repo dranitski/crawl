@@ -261,8 +261,14 @@ function renderProjection(proj) {
       if (acted) { tr.className = 'acted'; prefix = '<span class="row-arrow">➜</span>'; }
       else if (r.worn || r.mark === 'worn') { tr.className = 'worn'; prefix = '<span class="row-pin">●</span>'; }
       if (!r.ided) tr.classList.add('unid');
+      // FEATURE-11: weapon-brand suitability chip (distortion excluded / holy x0.05 here / …).
+      const ego = r.ego_note
+        ? ' <span class="tag ego' + (/excluded/.test(r.ego_note) ? ' ego-excl' : '') + '">'
+            + esc(r.ego_note) + '</span>'
+        : '';
       tr.innerHTML =
-        '<td>' + prefix + esc(r.name) + (r.ided ? '' : ' <span class="tag">unid</span>') + '</td>' +
+        '<td>' + prefix + esc(r.name)
+          + (r.ided ? '' : ' <span class="tag">unid</span>') + ego + '</td>' +
         '<td class="loc">' + esc(r.loc || '') + '</td>' +
         '<td class="num">' + num(r.dieR) + '</td>' +
         '<td class="num">' + num(r.killR) + '</td>' +

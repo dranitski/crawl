@@ -1255,11 +1255,19 @@ static bool _ap_danger(string *reason, string *code = nullptr)
 // / apply_fighting_skill, all random=false -> exact means -- but kept at x100 precision
 // so a sub-level skill projection still moves the number (damage_rating truncates to
 // int and would show no change). Responds to a skill override.
+// FEATURE-11: projection-only base-damage multiplier. The live combat model leaves this 1.0;
+// the WEAPON-domain content-swap sets it to a brand's base-damage factor (heavy = 9/5, mirroring
+// fight.cc brand_adjust_weapon_damage applied to weapon_damage() pre-skill) so heavy's damage
+// gain is captured in killR/dpr -- otherwise the swap captures only heavy's delay SLOWDOWN
+// (weapon_adjust_delay) and mis-rates a heavy axe as strictly worse than plain.
+static double s_proj_base_dmg_mult = 1.0;
 static double _our_perhit_damage()
 {
     const item_def *w = you.weapon();
     const skill_type sk = w ? item_attack_skill(*w) : SK_UNARMED_COMBAT;
-    const int base = w ? property(*w, PWPN_DAMAGE) : 3;
+    int base = w ? property(*w, PWPN_DAMAGE) : 3;
+    if (s_proj_base_dmg_mult != 1.0)
+        base = (int) (base * s_proj_base_dmg_mult + 0.5);
     int s = base * 100;
     s = stat_modify_damage(s, sk);
     if (w)
@@ -1923,6 +1931,10 @@ static proj_stats _project_weapon_stats(const item_def &cand, const spawn_pop &P
     const item_def *off = you.shield();
     const bool lose_shield = two && off;
 
+    // FEATURE-11: capture a base-damage-multiplying brand (heavy x9/5) in the projected DPR;
+    // 1.0 for every other brand. weapon_adjust_delay (speed/heavy) is already captured by the
+    // live you.melee_attack_delay() the swap reads.
+    s_proj_base_dmg_mult = (get_weapon_brand(cand) == SPWPN_HEAVY) ? 9.0 / 5.0 : 1.0;
     if (wielded)
     {
         const item_def saved = *wielded;
@@ -1955,7 +1967,127 @@ static proj_stats _project_weapon_stats(const item_def &cand, const spawn_pop &P
     }
     s.ac = ac; s.ev = ev_scaled/100; s.sh = raw_sh/2;
     s.dieR = _pop_dieR(P, s.hp, ac, ev_scaled, raw_sh);
+    s_proj_base_dmg_mult = 1.0;             // FEATURE-11: never leak the brand mult to live combat
     return s;
+}
+
+// FEATURE-11: WEAPON BRAND SUITABILITY GATES (qw equipment-compare.lua weapon_value brand
+// block, l.534-642), adapted to FEATURE-6 spawn-weighted scoring. Our content-swap projection
+// reads the engine DPR getters, which capture base damage / enchant / slaying AND the SPEED &
+// HEAVY *delay* multipliers (weapon_adjust_delay) -- but NOT brand-conditional damage / lifesteal /
+// banish / smite-style effects (_our_perhit_damage uses property(PWPN_DAMAGE) raw, no
+// brand_adjust_weapon_damage), so those brands are INVISIBLE to killR/dieR. This adds a per-brand
+// score delta in _proj_score units (~one gear-swap point ≈ 1.0), weighting the population-dependent
+// brands by the SHARE of susceptible spawns at the current branch:depth (Σ p_m over susceptible
+// monsters via get_monster_data holiness/resists -- strictly better than qw's branch heuristic).
+// Returns the score delta; sets *excluded for distortion (never auto-wielded) and *note (chip).
+struct _brand_pop_shares { double undead_demon=0, living=0, pois_immune=0, drain_immune=0,
+                                  fire_res=0, cold_res=0, elec_immune=0; };
+static _brand_pop_shares _brand_shares(const spawn_pop &P)
+{
+    _brand_pop_shares s;
+    for (size_t i = 0; i < P.mons.size(); ++i)
+    {
+        const monster_type mt = P.mons[i].mt;
+        const double p = P.p[i];
+        const mon_holy_type h = mons_class_holiness(mt);
+        const bool undead = bool(h & MH_UNDEAD);
+        const bool demonic = bool(h & MH_DEMONIC);
+        const bool nonliving = bool(h & MH_NONLIVING);
+        const bool plant = bool(h & MH_PLANT);
+        const resists_t r = get_mons_class_resists(mt);
+        if (undead || demonic)            s.undead_demon += p;
+        // vampirizable (lifesteal): living blood -- not undead/demon/nonliving/plant (qw: not
+        // undead_demon, we additionally exclude bloodless constructs/plants).
+        if (!(undead || demonic || nonliving || plant)) s.living += p;
+        // poison-immune: holiness undead/demon/nonliving OR intrinsic rPois>=3 (immunity).
+        if (undead || demonic || nonliving || get_resist(r, MR_RES_POISON) >= 3)
+            s.pois_immune += p;
+        // negative-energy (draining) immune: undead/demon/nonliving (no living essence).
+        if (undead || demonic || nonliving) s.drain_immune += p;
+        if (get_resist(r, MR_RES_FIRE) >= 1)   s.fire_res += p;   // partial+ rF -> brand fire shaved
+        if (get_resist(r, MR_RES_COLD) >= 1)   s.cold_res += p;
+        if (get_resist(r, MR_RES_ELEC) >= 3)   s.elec_immune += p;
+    }
+    return s;
+}
+static double _weapon_brand_score(const item_def &it, const _brand_pop_shares &sh,
+                                  bool *excluded, string *note)
+{
+    if (excluded) *excluded = false;
+    if (note) *note = "";
+    if (it.base_type != OBJ_WEAPONS)
+        return 0.0;
+    const brand_type b = get_weapon_brand(it);
+    auto pct = [](double f){ return (int) (f * 100 + 0.5); };
+    switch (b)
+    {
+    case SPWPN_DISTORTION:
+        // qw returns -1,-1 (never auto-wield): unwield/hit self-banish & teleport risk.
+        if (excluded) *excluded = true;
+        if (note) *note = "distortion: excluded";
+        return 0.0;
+    case SPWPN_HOLY_WRATH:
+        // Useless vs living; bonus only ∝ undead+demon share at depth (≈0 on early D).
+        if (note) *note = make_stringf("holy: x%.2f (undead+demon %d%%)",
+                                       sh.undead_demon, pct(sh.undead_demon));
+        return 5.0 * sh.undead_demon;
+    case SPWPN_VAMPIRISM:
+        // Survival lifesteal ∝ living (vampirizable) share; zero vs undead/demon/construct.
+        if (note) *note = make_stringf("vampiric: x%.2f (living %d%%)",
+                                       sh.living, pct(sh.living));
+        return 5.0 * sh.living;
+    case SPWPN_DRAINING:
+        if (note) *note = make_stringf("draining: x%.2f (drainable %d%%)",
+                                       1.0 - sh.drain_immune, pct(1.0 - sh.drain_immune));
+        return 0.75 * (1.0 - sh.drain_immune);
+    case SPWPN_VENOM:
+        if (note) *note = make_stringf("venom: x%.2f (poisonable %d%%)",
+                                       1.0 - sh.pois_immune, pct(1.0 - sh.pois_immune));
+        return 0.5 * (1.0 - sh.pois_immune);
+    case SPWPN_PAIN:
+        // Scales with Necromancy spell power -- a Trog MiFi has none, so no extra value.
+        if (note) *note = "pain: no necromancy (x0)";
+        return 0.0;
+    case SPWPN_ANTIMAGIC:
+        // Neutral for a no-MP Trog MiFi (no god MP to starve); small intel value vs casters.
+        if (note) *note = "antimagic: neutral (no MP)";
+        return 0.0;
+    case SPWPN_FLAMING:
+        if (note) *note = make_stringf("flaming: x%.2f (rF spawns %d%%)",
+                                       1.0 - sh.fire_res, pct(sh.fire_res));
+        return 0.75 * (1.0 - sh.fire_res);
+    case SPWPN_FREEZING:
+        if (note) *note = make_stringf("freezing: x%.2f (rC spawns %d%%)",
+                                       1.0 - sh.cold_res, pct(sh.cold_res));
+        return 0.75 * (1.0 - sh.cold_res);
+    case SPWPN_ELECTROCUTION:
+        if (note) *note = make_stringf("electrocution: x%.2f", 1.0 - sh.elec_immune);
+        return 0.75 * (1.0 - sh.elec_immune);
+    case SPWPN_HEAVY:
+        // Both halves now captured in killR: the x3/2 delay via you.melee_attack_delay AND the
+        // x9/5 base damage via s_proj_base_dmg_mult in _project_weapon_stats -> no flat bonus.
+        if (note) *note = "heavy: x1.8 dmg (in DPR)";
+        return 0.0;
+    case SPWPN_SPEED:
+        // The 2/3 attack-delay IS captured by the content-swap (you.melee_attack_delay).
+        if (note) *note = "speed: in DPR";
+        return 0.0;
+    case SPWPN_PROTECTION:
+        if (note) *note = "protection: +AC on hit";
+        return 0.5;
+    case SPWPN_SPECTRAL:
+        if (note) *note = "spectral: twin";
+        return 4.0;
+    case SPWPN_PENETRATION:
+        if (note) *note = "penetration";
+        return 1.5;
+    case SPWPN_ACID:
+        if (note) *note = "acid";
+        return 1.5;
+    default:
+        return 0.0;
+    }
 }
 
 // =====================  UNIFIED PROJECTION MODEL  =========================
@@ -1989,6 +2121,11 @@ struct proj_cand
     int        net_res = 0;
     double     heur = 0;             // jewellery heuristic value
     double     score = 0;
+    // FEATURE-11: weapon-brand suitability gate. ego_note is a short chip describing the
+    // brand adjustment applied to `score` ("distortion: excluded", "holy: x0.05 here", ...);
+    // excluded hard-bars a brand from ever being the winner (distortion: self-banish risk).
+    string     ego_note;
+    bool        excluded = false;
 };
 
 // A per-domain winner the act-policy fetches/equips/trains.
@@ -2048,6 +2185,7 @@ struct dom_row
     double dieR = 0, killR = 0; // PROJECTED values (the WITH-this-option numbers)
     double score = 0;
     string mark;                // "would_train"/"would_wear"/"would_wield"/"worn"/""
+    string ego_note;            // FEATURE-11: weapon-brand suitability chip ("" if none)
 };
 struct dom_json
 {
@@ -2277,6 +2415,21 @@ static void _project_cand(const proj_domain &dom, proj_cand &c,
         c.cur  = _read_stats(P);
         c.proj = _project_weapon_stats(c.disp, P, worn /* = you.weapon() */);
         c.score = _proj_score(c.cur, c.proj, 0);
+        // FEATURE-11: brand suitability gate. The content-swap above misses brands whose
+        // effect isn't raw melee DPR (distortion/holy/vampiric/venom/draining/heavy/...).
+        // Adjust score by the candidate's brand value MINUS the worn weapon's (marginal model,
+        // same as armour/jewel deltas: keeping a vampiric axe shouldn't be undone by a plain
+        // higher-base axe's tiny killR edge), and stamp the ego_note chip + exclusion flag.
+        const _brand_pop_shares sh = _brand_shares(P);
+        bool excl = false; string note;
+        const double cand_b = _weapon_brand_score(c.real, sh, &excl, &note);
+        c.ego_note = note; c.excluded = excl;
+        if (!c.worn)
+        {
+            double worn_b = 0.0;
+            if (worn) worn_b = _weapon_brand_score(*worn, sh, nullptr, nullptr);
+            c.score += cand_b - worn_b;
+        }
         return;
     }
     // PK_ARMOUR: content-swap projection (exact occupied-slot swap; analytic if empty).
@@ -2423,9 +2576,11 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
     body += wpn
         ? make_stringf("  %-26s %-7s %-7s %-12s %8s\n","option","DPR","acc","killR","score")
         : make_stringf("  %-26s %-8s %-8s %-8s %-12s %8s\n","option","AC","EV","SH","dieR","score");
+    // FEATURE-11: `excluded` (distortion) candidates never win, however high their raw DPR.
     int wi=-1; double wbest=0.0001;
     for (size_t i=0;i<cands.size();++i)
-        if (!cands[i].worn && cands[i].ided && cands[i].score > wbest) { wbest=cands[i].score; wi=(int) i; }
+        if (!cands[i].worn && cands[i].ided && !cands[i].excluded
+            && cands[i].score > wbest) { wbest=cands[i].score; wi=(int) i; }
     for (size_t i=0;i<cands.size();++i)
     {
         const proj_cand &c = cands[i];
@@ -2437,11 +2592,14 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
             continue; }
         const char *mark = c.worn ? "  [worn]"
                          : ((int) i==wi ? (wpn ? "  <- would wield" : "  <- would wear") : "");
+        // FEATURE-11: weapon-brand chip ("excluded: distortion" / "vampiric: x0.90 (living 90%)").
+        const string egotag = (wpn && !c.ego_note.empty())
+                            ? (string("  [") + c.ego_note + "]") : string();
         if (wpn)
-            body += make_stringf("  %-26s %-7s %-7s %-12s %+8.2f%s\n",
+            body += make_stringf("  %-26s %-7s %-7s %-12s %+8.2f%s%s\n",
                         c.real.name(DESC_PLAIN).c_str(),
                         fL(c.cur.dpr,c.proj.dpr).c_str(), fI(c.cur.acc,c.proj.acc).c_str(),
-                        fL(c.cur.killR,c.proj.killR).c_str(), c.score, mark);
+                        fL(c.cur.killR,c.proj.killR).c_str(), c.score, mark, egotag.c_str());
         else
         {
             string res;
@@ -2462,6 +2620,7 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
             r.dieR = c.proj.dieR; r.killR = c.proj.killR; r.score = c.score;
             r.mark = c.worn ? "worn"
                    : ((int) i==wi ? (wpn ? "would_wield" : "would_wear") : "");
+            if (wpn) r.ego_note = c.ego_note;       // FEATURE-11 weapon-brand chip
             jout->rows.push_back(r);
         }
     }
@@ -2472,10 +2631,11 @@ static string _render_domain(const proj_domain &dom, vector<proj_cand> &cands,
         {
             const proj_cand &c = cands[i];
             if (!c.ided) continue;
-            _runlog("EQDIAG", "%s | %s dpr %.2f->%.2f killR %.3f->%.3f score %+.3f%s berserk=%d",
+            _runlog("EQDIAG", "%s | %s dpr %.2f->%.2f killR %.3f->%.3f score %+.3f [%s]%s berserk=%d",
                 dom.title, c.real.name(DESC_PLAIN).c_str(),
                 c.cur.dpr, c.proj.dpr, c.cur.killR, c.proj.killR, c.score,
-                c.worn?" [worn]":((int)i==wi?" <-WIN":""), (int) you.berserk());
+                c.ego_note.empty()?"-":c.ego_note.c_str(),
+                c.worn?" [worn]":((int)i==wi?(c.excluded?" <-EXCL":" <-WIN"):""), (int) you.berserk());
         }
     if (getenv("AP_EQUIP_DIAG") && !wpn)
         for (size_t i=0;i<cands.size();++i)
@@ -8402,7 +8562,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
         j += "\"domain\":" + _json_str(dj.domain) + ",";
         j += "\"kind\":" + _json_str(dj.kind) + ",";
         j += "\"metric\":" + _json_str(metric) + ",";
-        j += "\"columns\":[\"name\",\"loc\",\"dieR\",\"killR\",\"score\",\"mark\",\"worn\",\"ided\"],";
+        j += "\"columns\":[\"name\",\"loc\",\"dieR\",\"killR\",\"score\",\"mark\",\"ego_note\",\"worn\",\"ided\"],";
         j += "\"rows\":[";
         for (size_t i = 0; i < dj.rows.size(); ++i)
         {
@@ -8415,6 +8575,7 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
             j += "\"killR\":" + jnum(r.killR) + ",";
             j += "\"score\":" + jnum(r.score) + ",";
             j += "\"mark\":" + _json_str(r.mark) + ",";
+            j += "\"ego_note\":" + _json_str(r.ego_note) + ",";
             j += make_stringf("\"worn\":%s,\"ided\":%s",
                               r.worn ? "true" : "false", r.ided ? "true" : "false");
             j += "}";
