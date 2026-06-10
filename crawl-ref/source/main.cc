@@ -1361,7 +1361,21 @@ static bool _can_take_stairs(dungeon_feature_type ftype, bool down,
         else if (you.berserk())
             canned_msg(MSG_TOO_BERSERK);
         else if (ftype == DNGN_ENTER_SHOP) // don't convert to capitalism
-            shop();
+        {
+            // B2: under an UNATTENDED -autopilot run there is no human to drive the
+            // interactive shop menu, so opening it would block the headless process
+            // forever (F11 report). Instead RECORD the shop as visited (the same stash-
+            // tracker side effect shop() has on close) WITHOUT the menu, so autoexplore
+            // stops re-targeting it and the bot moves on -- skipping the menu outright left
+            // the shop unmarked and the bot dancing on the tile until a stuck-handoff. The
+            // autopilot buys via the shopping API (_policy_shop -> autopilot_buy). The
+            // interactive copilot still gets the menu -- a shop is a choice point for the
+            // human, not a handoff.
+            if (autopilot_unattended())
+                shop_record_visited(you.pos());
+            else
+                shop();
+        }
         else
             try_god_conversion(feat_altar_god(ftype));
         // Even though we may have "succeeded", return false so we don't keep

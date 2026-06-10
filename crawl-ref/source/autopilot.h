@@ -20,6 +20,19 @@ bool autopilot_active();
 void autopilot_set_active(bool on);
 void autopilot_toggle();
 
+// Whether the autopilot is running UNATTENDED (launched via the -autopilot CLI flag,
+// not the interactive Ctrl-A copilot). Unattended means there is no human at the
+// keyboard, so the bot must never open a menu it cannot drive (e.g. a shop).
+bool autopilot_unattended();
+
+// NEW-GAME LIFECYCLE RESET (B1). Resets EVERY piece of per-game autopilot state --
+// nav-memory, handoff history, watchdog/standoff anchors, projection/spawn caches,
+// pending-handoff flags, the once-per-process restore gate, etc. -- so a second game in
+// the same process (death/quit -> new character, or loading a save) starts CLEAN and
+// _restore_ap_state re-runs for the loaded game. Called from the engine new-game/load
+// path (startup.cc _post_init). The session engagement mode (unattended) is preserved.
+void autopilot_new_game();
+
 // Decide and return the next command to feed into the normal command pipeline.
 // May also perform a direct parametrized action (e.g. quaff a potion) and
 // return CMD_NEXT_CMD to indicate the turn is already handled.

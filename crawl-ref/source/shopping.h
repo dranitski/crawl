@@ -35,6 +35,12 @@ void shop(shop_struct& shop, const level_pos& pos);
 // Returns true if the item ended up in inventory.
 bool autopilot_buy(shop_struct& shop, const level_pos& pos, int index);
 
+// B2: record a shop in the stash tracker WITHOUT opening the (blocking) ShopMenu, so an
+// unattended -autopilot run marks the shop "visited" -- exactly the side effect shop()
+// has on close -- and autoexplore stops re-targeting it, instead of either blocking on
+// the menu forever or dancing on the shop tile. No-op if there is no shop at p.
+void shop_record_visited(const coord_def &p);
+
 shop_struct *shop_at(const coord_def& where, bool force_lookup = false);
 
 void destroy_shop_at(coord_def p);

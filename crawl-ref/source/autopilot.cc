@@ -105,6 +105,15 @@ static bool s_unattended = false;
 // so once this passes a cap we terminate cleanly instead of spinning forever on EOF.
 static int  s_idle_after_handoff = 0;
 
+// B1 NEW-GAME LIFECYCLE: a per-game generation counter, bumped by autopilot_new_game().
+// File-scope state is reset directly in that function; the handful of function-static
+// gates/caches that cannot be reached from outside their function (the once-per-process
+// _restore gate, the watchdog/standoff anchors, the turn-cap/checkpoint anchors, and the
+// spawn-population / recompute / skill-focus caches) each compare a local cached gen to
+// this and re-initialise when it changes. A second game in the same process thus starts
+// with NO leaked nav-memory / watchdog anchors / stale-depth projection.
+static unsigned int s_game_gen = 0;
+
 // DEBUG HARNESS: the human-readable reason the policy that fires this turn chose
 // what it did. Reset at the top of every _decide(); a policy sets it at its
 // decision point via _ap_why("..."). Captured into the decision record for
@@ -146,6 +155,7 @@ static inline double _cpu() { return (double) clock() / CLOCKS_PER_SEC; }
 static void _ap_manual_stop(const char *how);
 
 bool autopilot_active() { return s_active; }
+bool autopilot_unattended() { return s_unattended; }
 
 void autopilot_set_active(bool on)
 {
@@ -757,6 +767,25 @@ static incoming_magic _incoming_magic_dpr(monster *m)
         best.avoidable = max(0.0, pre - ac);
     }
     return best;
+}
+
+// B3: the modeled ranged/spell DPR this foe deals US at range (its single best damaging
+// option, post-AC). 0 means it cannot hurt us at range in practice -- a "ranged" type
+// whose only spells are buffs/hexes, or an archer whose damage our AC fully absorbs.
+static double _ranged_incoming(const monster *m)
+{
+    const incoming_magic mag = _incoming_magic_dpr(const_cast<monster *>(m));
+    return mag.unavoidable + mag.avoidable;
+}
+
+// B3: a foe worth treating as RANGED for break_los / focus-fire ordering. It must both
+// LOOK ranged (caster/archer/launcher/throwables) AND actually deal us damage at range.
+// Gating on the latter stops the bot pillar-dancing away from, or focus-firing, a foe
+// whose modeled incoming is 0 (seed 2 D:1 wasted 48 decisions on exactly this); such a
+// foe is simply engaged in melee like any other.
+static bool _ranged_focus(const monster *m)
+{
+    return _ranged_threat(m) && _ranged_incoming(m) > 0.0;
 }
 
 // Total incoming DPR (melee + magic/ranged) over every hostile in view, and the
@@ -1453,6 +1482,9 @@ static const spawn_pop &_spawn_population()
 {
     static spawn_pop cache;
     static int high[NUM_BRANCHES] = {0};
+    static unsigned int gen = ~0u;          // B1: drop the prior game's deepest-depth marks
+    if (gen != s_game_gen)
+    { gen = s_game_gen; cache = spawn_pop(); for (int i = 0; i < NUM_BRANCHES; ++i) high[i] = 0; }
     const level_id here = level_id::current();
     if (here.branch >= 0 && here.branch < NUM_BRANCHES && here.depth > high[here.branch])
         high[here.branch] = here.depth;
@@ -1755,6 +1787,8 @@ static void _maybe_switch_skill()
     const spawn_pop &P = _spawn_population();
     const unsigned int N = _project_xp_n();
     static skill_type s_last_focus = SK_NONE;
+    static unsigned int gen = ~0u;          // B1: clear hysteresis on a new game
+    if (gen != s_game_gen) { gen = s_game_gen; s_last_focus = SK_NONE; }
     skill_type best = SK_NONE;
     double bestscore = -1e18, cur_score = -1e18;
     for (skill_type s : _allowed_skills())
@@ -3808,7 +3842,10 @@ static command_type _mode_break_los()
         // range+LOS and will NEVER walk into our cover, so hiding is futile and only starves
         // the buff (Might) + combat (ram-through) that are SUPPOSED to engage it (issue 3).
         // Let those own it. Ordinary ranged foes (archers/priests that approach) still hide.
-        else if (_ranged_threat(m) && you.see_cell_no_trans(m->pos())
+        // B3: also require the foe to actually DEAL us damage at range (_ranged_focus) --
+        // a "ranged" foe whose modeled incoming is 0 cannot hurt us from afar, so breaking
+        // LOS from it is pure wasted motion (seed 2 D:1, 48 dithered decisions); engage it.
+        else if (_ranged_focus(m) && you.see_cell_no_trans(m->pos())
                  && !mons_is_unique(m->type) && !m->has_spell(SPELL_BLINK_RANGE))
         {
             ranged.push_back(m);
@@ -4972,8 +5009,10 @@ static command_type _policy_combat()
             if (as != bs) return as;
             const bool ao = _is_orc_caster(a->type), bo = _is_orc_caster(b->type);
             if (ao != bo) return ao;
-            if (focus && _ranged_threat(a) != _ranged_threat(b))
-                return _ranged_threat(a); // ranged threats first
+            // B3: only foes that can actually hurt us at range count as "ranged" here --
+            // a 0-incoming ranged-type is ordered like a melee foe, not focus-fired.
+            if (focus && _ranged_focus(a) != _ranged_focus(b))
+                return _ranged_focus(a); // ranged threats first
             // Then KILL THE WEAKEST first: fewest HP -> dies soonest -> removes an
             // attacker fastest, shrinking the pack's incoming DPR each turn (robust vs
             // marginal pack fights, where attrition is decided by how fast the pack
@@ -4997,7 +5036,7 @@ static command_type _policy_combat()
     const bool in_cover = _open_neighbors(you.pos()) <= 3;
     bool any_ranged = false;
     for (const monster *h : hostiles)
-        if (_ranged_threat(h)) { any_ranged = true; break; }
+        if (_ranged_focus(h)) { any_ranged = true; break; }  // B3: only real ranged damage
     const bool wait_off = getenv("AP_NO_WAIT_APPROACH");
     bool held_for_approach = false;
 
@@ -5043,7 +5082,7 @@ static command_type _policy_combat()
         //    a PACK in the open invites a surround, but position/reach_choke back us into
         //    cover first; a single attacker is always safe to wait for).
         const bool wont_approach = m->asleep() || mons_is_fleeing(*m) || m->cannot_act();
-        if (!wait_off && !any_ranged && md > 1 && md <= 3 && !_ranged_threat(m)
+        if (!wait_off && !any_ranged && md > 1 && md <= 3 && !_ranged_focus(m)
             && !wont_approach
             && m->reach_range() <= you.reach_range()
             && (in_cover || hostiles.size() <= 1)
@@ -5067,7 +5106,7 @@ static command_type _policy_combat()
                     !_should_funnel() ? "cleave-hold (pack weak);" : "",
                     any_summoned && !m->is_summoned() ? "summoner-first;" : "",
                     prio,
-                    focus && _ranged_threat(m) ? "ranged-first;" : "",
+                    focus && _ranged_focus(m) ? "ranged-first;" : "",
                     "kill-weakest", (int) hostiles.size()));
             return c;
         }
@@ -5223,17 +5262,50 @@ static int _weapon_value(const item_def &it)
     return v;
 }
 
+// B4: marginal worth of the ONE resist pip a resist ring would add, given the level `cur`
+// ALREADY supplied by other worn gear. DCSS resists have steep diminishing returns -- the
+// first pip removes the "no resist" penalty, extra pips only trim already-reduced damage,
+// and rF/rC cap at 3 -- so a duplicate is worth far less than the first. cur<=0 (none, or a
+// negative vulnerability to cancel) -> the valuable first pip; thereafter a small residual.
+static int _resist_pip_value(int cur, int first, int second, int third)
+{
+    if (cur <= 0) return first;
+    if (cur == 1) return second;
+    if (cur == 2) return third;
+    return 0;                       // saturated / capped
+}
+
+// B4: willpower-granting rings ALREADY worn (excluding `self`, the instance being scored).
+// Counts gear sources directly -- player_willpower() folds in innate XL/species WL, which is
+// irrelevant to whether THIS ring duplicates existing GEAR.
+static int _worn_willpower_rings(const item_def *self)
+{
+    int n = 0;
+    for (const item_def *j : you.equipment.get_slot_items(SLOT_RING))
+        if (j && j != self && j->is_identified()
+            && j->base_type == OBJ_JEWELLERY && j->sub_type == RING_WILLPOWER)
+            ++n;
+    return n;
+}
+
 // Value of a ring/amulet for a melee Minotaur fighter. KNOWN sub_types only (an
 // unidentified ring scores 0 so we never wear a mystery ring -- could be +Teleport).
 // Plus-bearing rings (slaying/protection/EV/Str/Dex) add their enchant; flat rings/
 // amulets a fixed worth; caster/harmful ones score 0 (never worn). This is the
 // documented zero-AC-cost home for rPois (a RING, unlike the rPois body-armour trap).
+// B4: resist rings are DISCOUNTED for pips already provided by worn gear (incl. another
+// worn copy) -- the first pip is worth full value, duplicates only a small residual -- so
+// a second ring of protection-from-cold no longer reads "would wear" at full 15 while one
+// is worn. `cur` is the resist level from OTHER sources: read the engine getter and back
+// out this ring's own +1 when it is the worn instance being re-scored.
 static int _jewellery_score(const item_def &it)
 {
     if (it.base_type != OBJ_JEWELLERY || !it.is_identified())
         return 0;
     const bool plus = jewellery_has_pluses(it);
     const int p = plus ? it.plus : 0;
+    const bool worn = item_is_equipped(it);
+    const int own = worn ? 1 : 0;   // this ring's own pip is already in the getters when worn
     switch (it.sub_type)
     {
     case RING_SLAYING:              return 30 + 6 * p; // +dam & +acc on every swing
@@ -5241,11 +5313,16 @@ static int _jewellery_score(const item_def &it)
     case RING_EVASION:              return 18 + 4 * p;
     case RING_STRENGTH:             return 12 + 3 * p;
     case RING_DEXTERITY:            return 8  + 2 * p;
-    case RING_POISON_RESISTANCE:    return 25; // negates the rune-branch poison threat
-    case RING_PROTECTION_FROM_FIRE: return 15;
-    case RING_PROTECTION_FROM_COLD: return 15;
-    case RING_RESIST_CORROSION:     return 12;
-    case RING_WILLPOWER:            return 10;
+    case RING_POISON_RESISTANCE:    // negates the rune-branch poison threat
+        return _resist_pip_value(player_res_poison()      - own, 25, 4, 2);
+    case RING_PROTECTION_FROM_FIRE:
+        return _resist_pip_value(player_res_fire()        - own, 15, 5, 2);
+    case RING_PROTECTION_FROM_COLD:
+        return _resist_pip_value(player_res_cold()        - own, 15, 5, 2);
+    case RING_RESIST_CORROSION:
+        return _resist_pip_value(player_res_corrosion()   - own, 12, 2, 0);
+    case RING_WILLPOWER:            return _worn_willpower_rings(worn ? &it : nullptr) >= 1
+                                           ? 4 : 10;
     case RING_SEE_INVISIBLE:        return 8;
     case AMU_REFLECTION:            return 18; // reflects bolts/spells back
     case AMU_REGENERATION:          return 16;
@@ -8518,6 +8595,94 @@ static void _restore_ap_state()
     }
 }
 
+// B1 NEW-GAME LIFECYCLE RESET. Called from startup.cc _post_init() for BOTH a freshly
+// created character AND a loaded save, ONCE as the game session begins (before the first
+// _decide()). Without this, ALL the file-scope autopilot state below survives a same-
+// process new game (death/quit -> menu -> new character, or load), so a second game would
+// inherit the previous run's cleared-levels, handoff history, watchdog anchors, and (via
+// the deepest-depth spawn cache) wrong-depth projections. We reset every per-game datum
+// here and bump s_game_gen so the function-static gates/caches re-initialise too. The
+// session engagement mode is preserved: an UNATTENDED -autopilot sweep keeps driving the
+// new game; an interactive copilot hands the keyboard back (re-engage with Ctrl-A).
+void autopilot_new_game()
+{
+    // B1 diagnostic (CRAWL_AP_RUNLOG only): report what the PREVIOUS game left behind
+    // BEFORE we wipe it, so a two-games-in-one-process run visibly proves the reset --
+    // nonzero counts here on a second game's start are exactly the leak this fixes.
+    _runlog("SYSTEM", "new_game reset: cleared=%d nibbled=%d history=%d avoid=%d portals=%d",
+            (int) s_cleared_levels.size(), (int) s_nibbled.size(),
+            (int) s_handoff_history.size(), (int) s_avoid_down.size(),
+            (int) s_portals_done.size());
+
+    // Engagement: keep driving unattended sweeps; require a fresh Ctrl-A interactively.
+    s_active        = s_unattended;
+    s_fell_reanchor = true;                 // re-anchor the fall detector on the new game
+    s_idle_after_handoff = 0;
+
+    // Decision / debug-harness record.
+    g_ap_why.clear();
+    g_ap_last = ap_decision_record();
+
+    // Profiling counters (per-game stats).
+    s_decide_cpu = s_path_cpu = 0; s_decide_calls = s_path_calls = 0;
+
+    // Pending-handoff + consumable-handoff request state.
+    s_consume_handoff_req = false;          s_consume_handoff_reason.clear();
+    s_pending_handoff_reason.clear();       s_pending_handoff_trigger.clear();
+    s_handoff_history.clear();
+
+    // Projection caches (tables/winners/json + the projection-only damage multiplier).
+    s_proj_base_dmg_mult = 1.0;
+    for (int i = 0; i < AP_NDOM; ++i)
+    {
+        s_dom_table[i].clear();
+        s_dom_winner[i] = proj_winner();
+        s_dom_has_winner[i] = false;
+        s_dom_json[i] = dom_json();
+    }
+
+    // Combat / standoff / LOS-break / hunt state.
+    s_temple_done = false;
+    s_hp_drop_last_turn = 0;
+    s_standoff = false;
+    s_los_break_turn = -1; s_los_break_prev = coord_def();
+    s_los_break_run = 0;   s_los_break_last = -1;
+    s_hunt_mid = 0;        s_hunt_start = -1;
+
+    // Navigation memory (cleared/avoid/visited/portals/subbranch/lair/strict-gate).
+    s_cleared_levels.clear();
+    s_subbranch = level_pos();  s_subbranch_diff = 999;
+    s_lair_pos  = level_pos();
+    s_reset_done_mid = 0;
+    s_avoid_down.clear();   s_lure_fled = false;   s_visited_down.clear();
+    s_portals_done.clear();
+    s_strict_start.clear(); s_strict_charted.clear(); s_clear_label.clear();
+
+    // Arrival shout/wait.
+    s_pending_arrival = false; s_arrival_shouted = false; s_arrival_waits = 0;
+
+    // Escape-hatch + shop return-trip memory.
+    s_esc_lev = level_id(); s_esc_pos = coord_def(); s_esc_price = 99999;
+    s_shop_back = level_pos(); s_shop_back_price = 0; s_shop_back_value = 0;
+
+    // Stair-nibble routine.
+    s_nibbled.clear();
+    s_nib_level = level_id(); s_nib_phase = NIB_CLEAR; s_nib_anchor = coord_def();
+    s_nib_used.clear();       s_nib_start_turn = 0;
+    s_nib_arrived = false;    s_nib_need_mark = false;
+    s_nib_prev_down = 0;      s_nib_parent_down.clear();
+
+    // HP history ring (for telemetry).
+    s_hist_head = 0; s_hist_count = 0; s_last_telem_turn = -1; s_last_telem_hp = -1;
+
+    // Bump the generation so the function-static gates/caches that can't be reached from
+    // here (the _restore gate, watchdog/standoff/arrival/turn-cap/checkpoint anchors in
+    // _decide, the spawn-population + recompute + skill-focus caches) re-initialise on the
+    // first decision of the new game -- in particular, _restore_ap_state() runs again so a
+    // LOADED save's nav-memory is read back in.
+    ++s_game_gen;
+}
+
 // ---- DEBUG HARNESS: state dump + snapshot (bound to keys in main.cc) ----------
 
 // Recompute every projection domain and refresh its cached table + winner. Gated on a
@@ -8529,6 +8694,9 @@ void autopilot_recompute_projections(bool force)
     if (!you.on_current_level) return;
     static int last_recon = INT_MIN, last_sig = INT_MIN;
     static branch_type last_branch = NUM_BRANCHES;
+    static unsigned int gen = ~0u;          // B1: force a recompute on a new game
+    if (gen != s_game_gen)
+    { gen = s_game_gen; last_recon = INT_MIN; last_sig = INT_MIN; last_branch = NUM_BRANCHES; }
     int recon = 200;
     if (const char *e = getenv("AP_ARM_RECONSIDER_TURNS")) { int v=atoi(e); if (v>0) recon=v; }
     const branch_type br = level_id::current().branch;
@@ -9888,6 +10056,8 @@ static command_type _decide()
     if (const char *mt = getenv("CRAWL_AP_MAX_TURNS"))
     {
         static int cap_start = -1;
+        static unsigned int gen = ~0u;       // B1: re-anchor the cap from the new game's turns
+        if (gen != s_game_gen) { gen = s_game_gen; cap_start = -1; }
         if (cap_start < 0) cap_start = you.num_turns;
         const int cap = atoi(mt);
         if (cap > 0 && you.num_turns - cap_start >= cap)
@@ -9903,6 +10073,8 @@ static command_type _decide()
     // a checkpoint captures the latest state).
     {
         static bool restored = false;
+        static unsigned int gen = ~0u;       // B1: re-restore per game (loads read their props)
+        if (gen != s_game_gen) { gen = s_game_gen; restored = false; }
         if (!restored)
         {
             restored = true;
@@ -9911,6 +10083,8 @@ static command_type _decide()
     }
     {
         static int persist_turn = -1;
+        static unsigned int gen = ~0u;       // B1: persist on the new game's first turn
+        if (gen != s_game_gen) { gen = s_game_gen; persist_turn = -1; }
         if (you.num_turns != persist_turn)
         {
             persist_turn = you.num_turns;
@@ -9923,6 +10097,8 @@ static command_type _decide()
     // fight the model wrongly thinks we're winning. Updated once per game turn.
     {
         static int gt = -1, gt_hp = 0;
+        static unsigned int gen = ~0u;       // B1
+        if (gen != s_game_gen) { gen = s_game_gen; gt = -1; gt_hp = 0; }
         if (you.num_turns != gt)
         {
             if (gt >= 0)
@@ -9941,6 +10117,10 @@ static command_type _decide()
         static int sg = -1, progress_turn = 0;
         static int prev_hp = -1, best_nd = INT_MAX, prev_near_harmless = -1;
         static unsigned int prev_xp = 0;
+        static unsigned int gen = ~0u;       // B1
+        if (gen != s_game_gen)
+        { gen = s_game_gen; sg = -1; progress_turn = 0; prev_hp = -1;
+          best_nd = INT_MAX; prev_near_harmless = -1; prev_xp = 0; s_standoff = false; }
         if (you.num_turns != sg)
         {
             sg = you.num_turns;
@@ -9993,6 +10173,8 @@ static command_type _decide()
     {
         static bool      have_prev = false;
         static level_id  prev_level;
+        static unsigned int gen = ~0u;       // B1: no spurious arrival on the new game
+        if (gen != s_game_gen) { gen = s_game_gen; have_prev = false; prev_level = level_id(); }
         const level_id   cur = level_id::current();
         if (have_prev && cur != prev_level && cur.absdepth() > prev_level.absdepth())
         {
@@ -10090,6 +10272,8 @@ static command_type _decide()
     if (const char *at = getenv("CRAWL_AP_SAVE_AT"))
     {
         static bool saved = false;
+        static unsigned int gen = ~0u;       // B1
+        if (gen != s_game_gen) { gen = s_game_gen; saved = false; }
         // Save on FIRST arrival at the target place. (No "safe" guard: deep levels
         // always have a hostile in view on arrival, which used to mean the save
         // never fired; save_game persists monsters too, so reload restores the exact
@@ -10196,6 +10380,9 @@ static command_type _decide()
     static int wd_xp_turn = 0;
     static int wd_seen_turn = -1;
     static int wd_spin = 0;      // consecutive decisions with no turn elapsed
+    static unsigned int wd_gen = ~0u;  // B1: drop the prior game's anchors (same level_id reuse)
+    if (wd_gen != s_game_gen)
+    { wd_gen = s_game_gen; wd_level = level_id(); wd_spin = 0; wd_seen_turn = -1; }
     if (here != wd_level)
     {
         wd_level = here;            wd_entry_turn = you.num_turns;

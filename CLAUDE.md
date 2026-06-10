@@ -218,13 +218,31 @@ Branch **`auto-player`** is based on the **`0.34.1`** tag. Everything we own is 
   (`autopilot_snapshot`) + telemetry.
 - **`crawl-ref/source/autopilot.h`** — public API (`autopilot_next_command`, `autopilot_dump_state`,
   `autopilot_recompute_projections`, `autopilot_snapshot`, `autopilot_record_death`, `autopilot_toggle`,
-  `autopilot_pace`).
+  `autopilot_pace`, **`autopilot_new_game`** (REWORK-1 B1 lifecycle reset), **`autopilot_unattended`**
+  (REWORK-1 B2)).
 - **`crawl-ref/source/main.cc`** — `_get_next_cmd()` calls the autopilot when idle; in
   `_keycode_to_command()`: **Ctrl-A** engage/resume + the keys **Ctrl-V / Ctrl-D / Ctrl-T** (these
   intercept before the keymap, so no new `command_type`). The danger classifier disengages here.
+  **REWORK-1 (B2):** `_can_take_stairs` no longer opens the blocking interactive shop menu under an
+  UNATTENDED `-autopilot` run (`autopilot_unattended()`) — it calls `shop_record_visited(you.pos())`
+  (mark the shop in the stash tracker, the same side effect `shop()` has on close, WITHOUT the menu) so
+  autoexplore stops re-targeting it and the bot moves on; the interactive copilot still gets the menu
+  (a shop is a human choice point, not a handoff). The autopilot still buys via `autopilot_buy`.
+- **REWORK-1 (B1) new-game lifecycle:** **`crawl-ref/source/startup.cc`** `_post_init()` calls
+  **`autopilot_new_game()`** for BOTH a new character and a loaded save, once per game session before the
+  first decision. It resets EVERY per-game file-scope `s_*`/`g_ap_*` datum (cleared/avoid/visited/nibble/
+  subbranch/history/handoff-pendings/standoff/LOS-break/hunt/escape-hatch/shop/projection-cache/HP-history)
+  and bumps `s_game_gen` so the function-static gates/caches that can't be reached from outside their
+  function (the once-per-process `_restore_ap_state` gate, the `_decide` watchdog/standoff/arrival/turn-cap/
+  checkpoint anchors, the `_spawn_population` deepest-depth cache, the recompute + skill-focus caches) re-
+  initialise on the new game — so a second game in the same process starts CLEAN and `_restore_ap_state`
+  re-runs for loads. Engagement mode is preserved (`s_active = s_unattended`: unattended sweeps keep
+  driving, interactive requires a fresh Ctrl-A). A `CRAWL_AP_RUNLOG` "new_game reset: cleared=… …" line
+  reports the leftover state being wiped.
 - Small engine hooks: **`end.cc`** (death telemetry), **`initfile.cc`** (`-autopilot` CLI flag),
   **`prompt.cc`** (auto-answer yes/no for unattended play), **`package.cc`** (save-file path for
-  snapshots), **`shopping.cc/.h`** + **`player-stats.cc`** (helpers the bot reads),
+  snapshots), **`shopping.cc/.h`** (helpers the bot reads + **`shop_record_visited`**, B2)
+  + **`player-stats.cc`**,
   **`stash.h`** (made `StashTracker::get_matching_stashes` public — visibility only — so the gear
   projection can run the whole-dungeon "everything seen" query), **`travel.cc`/`delay.cc`** (removed the
   `kbhit()` "Key pressed, stopping <run>" interrupt so a stray key / hand-stepping never aborts a
@@ -327,7 +345,11 @@ wait** to pull near-stair packs to the peelable arrival tile) → **`unique_rese
 WITHOUT it following → heal to full above → descend back and fight it fresh near the stair, isolated
 from any pack; one reset per unique) → `stair_lure` →
 `stairdance` (peel a pack 1-2 at a time up an up-stair) → **`break_los`** (vs a far ranged/caster: step
-behind a wall that breaks its LOS, then wait for it to approach into melee) → `vs_summoner`/`reach_choke`/
+behind a wall that breaks its LOS, then wait for it to approach into melee. **REWORK-1 (B3): a foe counts
+as ranged for break_los AND focus-fire ordering only if its MODELED incoming DPR > 0** (`_ranged_focus`/
+`_ranged_incoming`); a "ranged" type whose damage is 0 vs us at range — only buffs/hexes, or fully AC-
+absorbed — is no longer pillar-danced away from but simply engaged in melee (seed 2 D:1 wasted 38 break_los
+decisions, 11 "then-sees 0/1 ranged", dithering vs a 0-incoming foe; now 0)) → `vs_summoner`/`reach_choke`/
 `position` (funnel to a corridor/corner; **FEATURE-12: `reach_choke`/`position` now pick the candidate
 tile MINIMIZING `_max_attackers_at` — qw's principled simultaneous-attacker count (move-retreat.lua
 `attacking_monster_count_at`): flood each LOS hostile's reach set, greedy-assign one distinct slot each,
@@ -514,7 +536,12 @@ cleanly, never suicides) → **`stair_first`**
     as armour/weapon); resist/utility rings (rPois/rF/willpower/reflection/regen/…) keep the
     `_jewellery_score` heuristic. The same `_jewel_value` drives the would-wear winner pick AND the
     `_jewel_actionable` / weakest-worn-jewel checks so they always agree. (Shop buy-priority still uses the
-    raw heuristic — a separate purchasing concern.)
+    raw heuristic — a separate purchasing concern.) **REWORK-1 (B4): `_jewellery_score` DISCOUNTS resist
+    pips already supplied by worn gear** (`_resist_pip_value`): rF/rC/rPois/rCorr read the engine getter
+    (`player_res_*`, backing out the ring's own +1 when it is the worn instance) so the FIRST effective pip
+    is full value and duplicates only a small residual (rF/rC 15→5→2, rPois 25→4, rCorr 12→2); willpower
+    discounts to 4 when another willpower ring is worn (`_worn_willpower_rings`, gear-only — innate XL/species
+    WL ignored). A 2nd ring of protection-from-cold now reads 5 (not 15) while one is worn — worn stays 15.
     The jewel `would wear` mark is gated on `_jewel_actionable` (slot free or out-scores the weakest worn
     jewel) so a ring behind a full higher-scoring slot is never falsely marked.
     Recomputed + CACHED per domain on a real trigger (gear-signature flip / branch change /

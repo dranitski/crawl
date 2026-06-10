@@ -9,6 +9,7 @@
 
 #include "abyss.h"
 #include "arena.h"
+#include "autopilot.h"
 #include "branch.h"
 #include "command.h"
 #include "coordit.h"
@@ -273,6 +274,11 @@ static void _post_init(bool newc)
     crawl_state.need_save = crawl_state.game_started = true;
     crawl_state.last_type = crawl_state.type;
     crawl_state.marked_as_won = false;
+
+    // B1: reset all per-game autopilot state so a second game in this process (a new
+    // character after death/quit, or a loaded save) starts clean -- no leaked cleared-
+    // levels / handoff history / watchdog anchors, and _restore_ap_state re-runs for loads.
+    autopilot_new_game();
 
     destroy_abyss();
 

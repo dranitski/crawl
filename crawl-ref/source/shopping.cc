@@ -1597,6 +1597,24 @@ void shop(shop_struct& shop, const level_pos& pos)
     ShopMenu(shop, pos, false).show();
 }
 
+// B2: mark a shop "visited" without opening the interactive menu. Mirrors the relevant
+// non-menu side effects of shop() above -- record the shop in the stash tracker (so
+// autoexplore stops re-targeting it) and clear an empty shop -- so an unattended autopilot
+// run never blocks on (or dances on) a shop it cannot drive. The autopilot does any actual
+// buying via autopilot_buy(); this only handles the "engine wants to enter" trigger.
+void shop_record_visited(const coord_def &p)
+{
+    shop_struct *shop = shop_at(p);
+    if (!shop)
+        return;
+    if (shop->stock.empty())
+    {
+        destroy_shop_at(p);
+        return;
+    }
+    StashTrack.get_shop(shop->pos) = ShopInfo(*shop);
+}
+
 void destroy_shop_at(coord_def p)
 {
     if (shop_at(p))
