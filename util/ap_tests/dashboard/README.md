@@ -7,27 +7,22 @@ into independent panels. Pure HTML/JS/CSS — no framework, no build step, no CD
 
 ## Run
 
-Zero-dependency Node static server (recommended — serves `/state.json` live from the
-debug dir each request, so no copy step):
+**`./ap run` auto-serves the dashboard** at http://localhost:8081 alongside the game
+(stopped when crawl exits; `--dash-port N` / `--no-dashboard` to override). Standalone:
+`./ap dashboard` from the repo root, or by hand:
 
 ```bash
-# from this directory
-node server.js                  # http://localhost:8080, state = ../.debug/state.json
+# from this directory (any cwd works — server.js resolves paths from its own location)
+node server.js                  # http://localhost:8081, state = ../.debug/state.json
 node server.js 9000             # custom port
 AP_DASHBOARD_STATE=/abs/path/state.json node server.js 9000
-node server.js 8080 /abs/path/state.json   # port + state path as CLI args
+node server.js 8081 /abs/path/state.json   # port + state path as CLI args
 ```
 
-Or with `bunx http-server` (then the page expects a `state.json` reachable at
-`/state.json` — copy or symlink your debug `state.json` next to `index.html`):
-
-```bash
-ln -s ../.debug/state.json state.json     # one-time
-bunx http-server . -p 8080                # open http://localhost:8080
-```
-
-The `server.js` approach is cleaner: it reads the **real** `../.debug/state.json` on
-every `/state.json` request, so the page always reflects NOW without any copying.
+Always `server.js`, never a plain static server (`http-server` etc.): `/state.json`
+lives OUTSIDE this directory and only server.js maps that route to the **real**
+`../.debug/state.json` on every request, so the page always reflects NOW without any
+copy/symlink step.
 
 ### State-file path resolution (server.js)
 1. CLI arg 2 — `node server.js <port> <stateFile>`
@@ -80,4 +75,4 @@ weapon-choice menu.) `.debug/` is gitignored — generated `state.json` is never
 | knob | meaning |
 | --- | --- |
 | `AP_DASHBOARD_STATE` | absolute path to the `state.json` server.js serves |
-| `PORT` | listen port (default 8080; CLI arg 1 overrides) |
+| `PORT` | listen port (default 8081; CLI arg 1 overrides) |

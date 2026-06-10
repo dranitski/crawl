@@ -12,7 +12,7 @@
 //   3. default ../.debug/state.json  (relative to this dir)
 //
 // Usage:  node server.js [port] [stateFile]
-//   PORT=8080 node server.js
+//   PORT=8081 node server.js
 //   AP_DASHBOARD_STATE=/abs/path/state.json node server.js 9000
 
 const http = require('http');
@@ -24,14 +24,14 @@ const args = process.argv.slice(2);
 
 // QA-4: validate the port is a finite integer in [1, 65535]. The old parseInt() let a
 // non-numeric arg become NaN -> listen(NaN) silently binds a random OS port (the printed
-// URL then lies). A CLI arg takes precedence over $PORT over the 8080 default; whichever
+// URL then lies). A CLI arg takes precedence over $PORT over the 8081 default; whichever
 // source we use, an out-of-range / non-numeric value is a hard error (don't guess a port).
 function parsePort(raw) {
   const n = Number(raw);
   return (Number.isInteger(n) && n >= 1 && n <= 65535) ? n : null;
 }
 const rawPort = args[0] !== undefined ? args[0]
-              : (process.env.PORT !== undefined ? process.env.PORT : '8080');
+              : (process.env.PORT !== undefined ? process.env.PORT : '8081');
 const PORT = parsePort(rawPort);
 if (PORT === null) {
   console.error('dashboard: invalid port "' + rawPort + '" (expected an integer 1-65535)');

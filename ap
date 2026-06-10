@@ -24,7 +24,7 @@ DEF_SEED=2
 DEF_SPECIES=Mi
 DEF_BACKGROUND=Fi
 DEF_WEAPON="war axe"
-DEF_DASH_PORT=8080
+DEF_DASH_PORT=8081
 
 c_bold=$'\033[1m'; c_dim=$'\033[2m'; c_red=$'\033[31m'; c_grn=$'\033[32m'
 c_yel=$'\033[33m'; c_off=$'\033[0m'
@@ -56,7 +56,12 @@ ${c_bold}COMMANDS${c_off}
       --delay MS          Autopilot pace ms       (-> CRAWL_AUTOPILOT_DELAY; env AP_DELAY)
       --autopilot         Headless unattended run (passes -autopilot to crawl).
       --no-build          Skip the build step, launch the existing binary.
+      --dash-port N       Dashboard port          (default $DEF_DASH_PORT;   env AP_DASH_PORT)
+      --no-dashboard      Don't auto-serve the dashboard (env AP_NO_DASHBOARD=1).
       -- ARGS...          Everything after -- is passed straight to ./crawl.
+                        The dashboard is auto-served at http://localhost:$DEF_DASH_PORT
+                        alongside the game and stopped when crawl exits (skipped if the
+                        port is already serving, e.g. a running ./ap dashboard).
 
   ${c_bold}snapshots${c_off} | ${c_bold}snap-list${c_off}   List snapshots under util/ap_tests/.snapshots
                         (name · place · turn · modified).
@@ -66,7 +71,8 @@ ${c_bold}COMMANDS${c_off}
       --force             Overwrite an existing same-named save without confirming.
                         Prints the exact 'ap run --name <name>' command to resume.
 
-  ${c_bold}dashboard${c_off}             Serve the browser dashboard (static) and print the URL.
+  ${c_bold}dashboard${c_off}             Serve the browser dashboard (server.js) and print the URL.
+                        Usually unneeded: ./ap run auto-serves it.
       --port N            Port (default $DEF_DASH_PORT; env AP_DASH_PORT).
 
 ${c_bold}KEYS (in-game)${c_off}
@@ -83,7 +89,7 @@ ${c_bold}EXAMPLES${c_off}
   ./ap snapshots                     # list snapshots
   ./ap restore newest                # restore newest snapshot into the game dir
   ./ap restore seed1_D-2_t1078       # restore a named snapshot
-  ./ap dashboard --port 8080         # serve dashboard at http://localhost:8080
+  ./ap dashboard                     # serve dashboard at http://localhost:$DEF_DASH_PORT (standalone)
 EOF
 }
 
@@ -110,11 +116,22 @@ cmd_build() {
   echo "${c_grn}build OK${c_off} in $((end - start))s"
 }
 
+# ------------------------------------------------------------------ dashboard helpers
+_dash_runtime() {  # echo a JS runtime able to run server.js; non-zero if none
+  if   command -v node >/dev/null 2>&1; then echo node
+  elif command -v bun  >/dev/null 2>&1; then echo bun
+  else return 1; fi
+}
+_port_in_use() {  # $1=port -> 0 if something already listens on localhost:$1
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
 # ----------------------------------------------------------------------------- run
 cmd_run() {
   local seed="${AP_SEED:-$DEF_SEED}" species="${AP_SPECIES:-$DEF_SPECIES}"
   local background="${AP_BACKGROUND:-$DEF_BACKGROUND}" weapon="${AP_WEAPON:-$DEF_WEAPON}"
   local name="${AP_NAME:-}" delay="${AP_DELAY:-}" autopilot=0 no_build=0
+  local dash_port="${AP_DASH_PORT:-$DEF_DASH_PORT}" no_dash="${AP_NO_DASHBOARD:-0}"
   local -a extra=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -126,14 +143,45 @@ cmd_run() {
       --delay)      delay="${2:?--delay needs a value}"; shift 2;;
       --autopilot)  autopilot=1; shift;;
       --no-build)   no_build=1; shift;;
+      --dash-port)  dash_port="${2:?--dash-port needs a value}"; shift 2;;
+      --no-dashboard) no_dash=1; shift;;
       --)           shift; extra=("$@"); break;;
-      -h|--help)    echo "ap run [--seed N] [--species S] [--background B] [--weapon W] [--name NAME] [--delay MS] [--autopilot] [--no-build] [-- crawl args]"; return 0;;
+      -h|--help)    echo "ap run [--seed N] [--species S] [--background B] [--weapon W] [--name NAME] [--delay MS] [--autopilot] [--no-build] [--dash-port N] [--no-dashboard] [-- crawl args]"; return 0;;
       *) die "run: unknown option '$1' (see ./ap --help)";;
     esac
   done
   [ -n "$name" ] || name="s${seed}"
   if [ "$no_build" = 0 ]; then cmd_build; else info "skipping build (--no-build)"; fi
   [ -x "$SRC/crawl" ] || die "crawl binary not found at $SRC/crawl (run ./ap build)"
+
+  # --- auto-serve the dashboard alongside the game; stopped when crawl exits ---
+  local dash_pid=""
+  if [ "$no_dash" = 0 ]; then
+    if _port_in_use "$dash_port"; then
+      info "dashboard: port $dash_port already serving -> http://localhost:$dash_port (reusing it)"
+    else
+      local runtime
+      if runtime="$(_dash_runtime)" && [ -f "$DASH_DIR/server.js" ]; then
+        local dash_log="$ROOT/util/ap_tests/.debug/dashboard.log"
+        mkdir -p "${dash_log%/*}"
+        "$runtime" "$DASH_DIR/server.js" "$dash_port" >"$dash_log" 2>&1 &
+        dash_pid=$!
+        sleep 0.3
+        if kill -0 "$dash_pid" 2>/dev/null; then
+          # expand the pid NOW (double quotes): dash_pid is a function-local,
+          # gone by the time the script-level EXIT trap actually runs
+          trap "kill $dash_pid 2>/dev/null || true" EXIT
+          echo "${c_bold}dashboard${c_off} -> http://localhost:$dash_port ${c_dim}(auto-started; log: $dash_log)${c_off}"
+        else
+          info "dashboard failed to start (see $dash_log); continuing without it"
+          dash_pid=""
+        fi
+      else
+        info "dashboard: node/bun or server.js not found; continuing without it"
+      fi
+    fi
+  fi
+
   cd "$SRC"
   local -a args=(-name "$name" -species "$species" -background "$background"
                  -extra-opt-first "weapon=$weapon" -seed "$seed")
@@ -142,7 +190,8 @@ cmd_run() {
   [ -n "$delay" ] && export CRAWL_AUTOPILOT_DELAY="$delay"
   echo "${c_bold}launching${c_off} ./crawl ${args[*]}"
   [ -n "$delay" ] && info "CRAWL_AUTOPILOT_DELAY=$delay"
-  exec "$SRC/crawl" "${args[@]}"
+  # no exec: the EXIT trap must fire afterwards to stop the auto-served dashboard
+  "$SRC/crawl" "${args[@]}"
 }
 
 # ----------------------------------------------------------------- snapshot listing
@@ -231,20 +280,15 @@ cmd_dashboard() {
       *) die "dashboard: unknown option '$1'";;
     esac
   done
-  [ -d "$DASH_DIR" ] || die "dashboard dir not found: $DASH_DIR"
+  [ -f "$DASH_DIR/server.js" ] || die "dashboard server not found: $DASH_DIR/server.js"
+  local runtime
+  runtime="$(_dash_runtime)" || die "need node or bun to serve the dashboard"
   echo "${c_bold}dashboard${c_off} -> http://localhost:$port"
-  echo "${c_dim}(serving $DASH_DIR ; Ctrl-C to stop)${c_off}"
-  if command -v bunx >/dev/null 2>&1; then
-    exec bunx http-server "$DASH_DIR" -p "$port"
-  elif command -v node >/dev/null 2>&1 && [ -f "$DASH_DIR/server.js" ]; then
-    info "bunx not found; falling back to node server.js"
-    exec node "$DASH_DIR/server.js" "$port"
-  elif command -v npx >/dev/null 2>&1; then
-    info "bunx not found; falling back to npx http-server"
-    exec npx --yes http-server "$DASH_DIR" -p "$port"
-  else
-    die "need bunx, node, or npx to serve the dashboard"
-  fi
+  echo "${c_dim}(server.js from $DASH_DIR ; state = util/ap_tests/.debug/state.json ; Ctrl-C to stop)${c_off}"
+  # Always server.js (never a plain static server like http-server): /state.json lives
+  # OUTSIDE the dashboard dir and only server.js maps that route to the live debug file.
+  # server.js resolves paths from its own __dirname, so any invocation cwd works.
+  exec "$runtime" "$DASH_DIR/server.js" "$port"
 }
 
 # ------------------------------------------------------------------------- dispatch
