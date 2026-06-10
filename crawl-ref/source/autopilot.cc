@@ -1268,6 +1268,9 @@ static const mon_mem *_mem_recent_danger(int window, int radius)
     return best;
 }
 
+static bool _stair_fight_stance();       // R3 (defined with the cycle module below)
+static bool _peel_fight_stance();        // R3 (the upper-level follower-fight half)
+
 static void _ap_danger_all(vector<ap_danger> &reasons)
 {
     // 1. Hostile UNIQUE anywhere in LOS (monster_near_iterator => already LOS-bound).
@@ -1386,8 +1389,12 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
         //    rates a loss OR exceeds the AP_HANDOFF_THREAT cutoff. Default cutoff =
         //    half our max HP of incoming DPR per round (a pack that can halve us each
         //    round); set AP_HANDOFF_THREAT=0 to disable, or to an absolute DPR value.
-        if (fe.pack >= 2)
+        if (fe.pack >= 2 && !_stair_fight_stance() && !_peel_fight_stance())
         {
+            // (R3: in the STAIR-FIGHT STANCE -- on an up-stair, cleared level above,
+            //  >=60% HP, no caster/archer in view -- the closing melee pack is the
+            //  fight stairdance/lure-cycle deliberately takes; escape is one keypress
+            //  away. The unique/caster/nasty/HP/status triggers all still apply.)
             const char *e = getenv("AP_HANDOFF_THREAT");
             const double base = e ? atof(e) : (you.hp_max * 0.5);
             const bool enabled = !e || base > 0.0;
@@ -4522,6 +4529,8 @@ static command_type _mode_stair_lure()
 {
     if (getenv("AP_NO_LURE"))
         return CMD_NO_CMD;
+    if (_peel_fight_stance())
+        return CMD_NO_CMD;   // R3: the peeled followers are the chosen fight
     if (_blinker_swarm())
         return CMD_NO_CMD;                       // can't lure teleporters to a stair -- combat
                                                  // cleaves them in place / we navigate past
@@ -4635,6 +4644,8 @@ static command_type _mode_peel_herd()
     if (const char *t = getenv("AP_T"))     // A/B knob: "nopeel" disables peeling
         if (string(t).find("nopeel") != string::npos)
             return CMD_NO_CMD;
+    if (_peel_fight_stance())
+        return CMD_NO_CMD;   // R3: kill the peeled followers in place
     if (_blinker_swarm())
         return CMD_NO_CMD;                  // can't peel teleporters; fight in place
 
@@ -4719,6 +4730,8 @@ static command_type _policy_stairdance()
 {
     if (getenv("AP_NO_STAIRDANCE"))
         return CMD_NO_CMD;
+    if (_peel_fight_stance())
+        return CMD_NO_CMD;   // R3: we PEELED these few up here -- kill them, don't re-flee
     if (you.hp * 100 < you.hp_max * 35)
         return CMD_NO_CMD; // too hurt to reach the stair; survival/retreat own it
     if (!_should_funnel())
@@ -4781,6 +4794,240 @@ static command_type _policy_stairdance()
     return _step_toward(t);
 }
 
+// ===========================================================================
+// STAIR-LURE KILL LOOP (ROUND-3 R3)
+//
+// The point of luring 2 of a 10-pack up a stair and killing them is LOST if we then
+// wander to a DIFFERENT stair -- the 8 survivors regroup below and we meet them later
+// at full strength somewhere worse. With the R2 monster memory we now KNOW how many
+// remain below and roughly where (they gather around the stair they watched us leave
+// by). So: after a peel-ascend with survivors below, run a CYCLE -- kill the followers,
+// top off, re-descend the SAME stair, lure the next 1-2 up, repeat -- until the
+// remembered count near that stair reaches zero (or a round cap / a fight the model
+// calls hopeless ends the cycle). While the cycle is live the tough-pack handoff is
+// SOFTENED when we stand ON the below-stair tile at decent HP: the gathered pack at a
+// stair is exactly the fight the cycle exists to take (escape is one keypress away).
+// ===========================================================================
+
+struct lure_cycle
+{
+    bool      active = false;
+    level_id  above, below;
+    coord_def above_stair;   // the down-stair tile we land on (and re-descend by)
+    coord_def below_stair;   // the up-stair tile below (where the pack gathers)
+    int       rounds = 0;
+};
+static lure_cycle s_lure_cycle;
+
+// Remembered (not-yet-killed) hostiles on `lev` last seen within `r` of `near_pos`.
+static int _mem_count_near(const level_id &lev, const coord_def &near_pos, int r)
+{
+    int n = 0;
+    for (const auto &kv : s_mon_mem)
+    {
+        const mon_mem &e = kv.second;
+        if (e.level == lev && grid_distance(near_pos, e.last_pos) <= r)
+            ++n;
+    }
+    return n;
+}
+
+// Σ of the top-3 remembered incoming DPRs near the below stair -- the at-the-stair
+// simultaneous attackers bound (a 1-tile stair fight caps how many can hit us).
+static double _mem_top3_incoming(const level_id &lev, const coord_def &near_pos, int r)
+{
+    vector<double> inc;
+    for (const auto &kv : s_mon_mem)
+    {
+        const mon_mem &e = kv.second;
+        if (e.level == lev && grid_distance(near_pos, e.last_pos) <= r)
+            inc.push_back(e.incoming_dpr);
+    }
+    sort(inc.begin(), inc.end(), std::greater<double>());
+    double s3 = 0.0;
+    for (size_t i = 0; i < inc.size() && i < 3; ++i)
+        s3 += inc[i];
+    return s3;
+}
+
+static void _lure_cycle_end(const char *why)
+{
+    if (!s_lure_cycle.active)
+        return;
+    _runlog("DECISION", "lure_cycle: END (%s) below=%s rounds=%d", why,
+            s_lure_cycle.below.describe().c_str(), s_lure_cycle.rounds);
+    s_lure_cycle = lure_cycle();
+}
+
+// Called from _decide when a DELIBERATE ascend lands us one level up: if remembered
+// survivors are gathered near the stair we left by, open (or continue) the cycle.
+static void _lure_cycle_on_ascend(const level_id &below, const coord_def &below_pos)
+{
+    if (!_mem_on() || getenv("AP_NO_LURE_CYCLE"))
+        return;
+    const int remaining = _mem_count_near(below, below_pos, 12);
+    if (remaining < 1)
+    {
+        _lure_cycle_end("ascended with nothing left below");
+        return;
+    }
+    if (s_lure_cycle.active && s_lure_cycle.below_stair == below_pos
+        && s_lure_cycle.below == below)
+    {
+        s_lure_cycle.rounds++;
+        s_lure_cycle.above_stair = you.pos();   // re-anchor (same stair, fresh landing)
+    }
+    else
+    {
+        s_lure_cycle = lure_cycle();
+        s_lure_cycle.active = true;
+        s_lure_cycle.above = level_id::current();
+        s_lure_cycle.below = below;
+        s_lure_cycle.above_stair = you.pos();
+        s_lure_cycle.below_stair = below_pos;
+        s_lure_cycle.rounds = 1;
+    }
+    _runlog("DECISION", "lure_cycle: round %d, %d remembered below near stair",
+            s_lure_cycle.rounds, remaining);
+}
+
+// STAIR-FIGHT STANCE: we stand ON an up-stair with a CLEARED level above, healthy, and
+// no caster/archer in view (those hit us on the stair, ruining the dance). A melee pack
+// closing on this tile is the fight stairdance exists to take -- ascend peels 1-2
+// followers, escape is one keypress away. _ap_danger_all softens the tough-pack
+// trigger in this stance so the copilot RUNS the lure loop (initial descend AND every
+// lure-cycle round) instead of pausing on the very pack it deliberately engaged.
+static bool _stair_fight_stance()
+{
+    if (getenv("AP_NO_LURE_CYCLE"))
+        return false;
+    if (getenv("AP_STANCE_DIAG"))
+        _runlog("DECISION", "stance-diag: feat_up=%d safe_asc=%d hp_ok=%d",
+                (int) _is_up_or_exit(env.grid(you.pos())), (int) _safe_to_ascend(),
+                (int) (you.hp * 100 >= you.hp_max * 60));
+    if (!_is_up_or_exit(env.grid(you.pos())))
+        return false;
+    if (!_safe_to_ascend())
+        return false;
+    if (you.hp * 100 < you.hp_max * 60)
+        return false;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (!m || !m->visible_to(&you) || m->attitude != ATT_HOSTILE
+            || _ap_harmless(m))
+        {
+            continue;
+        }
+        // Only SUSTAINED ranged pressure disqualifies the stance -- a caster/priest
+        // (blasts/smites us on the stair) or a launcher/archer (shoots every turn).
+        // A mere throwable-carrier (gnoll with a spear) tosses once and then closes
+        // into exactly the melee stair fight we want -- same line stairdance draws.
+        if (m->has_spells() || m->is_actual_spellcaster() || m->is_priest()
+            || m->is_archer() || m->launcher())
+        {
+            return false;                 // it shoots us ON the stair: keep the handoff
+        }
+    }
+    return true;
+}
+
+// PEEL-FIGHT STANCE: the symmetric upper-level half of the stair fight. We just peeled
+// 1-3 followers up onto the CLEARED level (the lure cycle is live and we are near its
+// down-stair) -- killing those few IS the plan; pausing on "tough pack" here would hand
+// the human every round of the loop. Soften the tough-pack trigger while the follower
+// count stays small and HP is workable (the 40% HP trigger + survival still guard).
+static bool _peel_fight_stance()
+{
+    if (!s_lure_cycle.active || getenv("AP_NO_LURE_CYCLE"))
+        return false;
+    if (level_id::current() != s_lure_cycle.above)
+        return false;
+    if (grid_distance(you.pos(), s_lure_cycle.above_stair) > 3)
+        return false;
+    if (you.hp * 100 < you.hp_max * 45)
+        return false;
+    int pack = 0;
+    for (monster_near_iterator mi(&you); mi; ++mi)
+    {
+        monster *m = *mi;
+        if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
+            && !_ap_harmless(m))
+        {
+            ++pack;
+            // Sustained-ranged followers void the stance, same as the stair side.
+            if (m->has_spells() || m->is_actual_spellcaster() || m->is_priest()
+                || m->is_archer() || m->launcher())
+            {
+                return false;
+            }
+        }
+    }
+    return pack >= 1 && pack <= 3;
+}
+
+// The cycle policy: acts only on the (cleared) level ABOVE, between fights -- kill
+// followers first (combat pre-empts), top off (rest pre-empts), then re-descend the
+// SAME stair into the thinned pack. Ends when memory says the stair is clear, a round
+// cap trips, or the remembered fight is hopeless even at a stair.
+static command_type _mode_lure_cycle()
+{
+    if (!s_lure_cycle.active)
+        return CMD_NO_CMD;
+    const level_id here = level_id::current();
+    if (here == s_lure_cycle.below)
+        return CMD_NO_CMD;                    // down fighting: combat/stairdance own it
+    if (here != s_lure_cycle.above)
+    {
+        _lure_cycle_end("left the cycle levels");
+        return CMD_NO_CMD;
+    }
+    if (_nearest_hostile())
+        return CMD_NO_CMD;                    // followers up here: combat owns them
+    const int remaining = _mem_count_near(s_lure_cycle.below,
+                                          s_lure_cycle.below_stair, 12);
+    if (remaining < 1)
+    {
+        // Pack cleared: the stair is safe again -- unmark any lure-flee avoidance so
+        // the descend policy may take it normally.
+        s_avoid_down.erase(level_pos(here, s_lure_cycle.above_stair));
+        _lure_cycle_end("pack cleared");
+        return CMD_NO_CMD;
+    }
+    if (s_lure_cycle.rounds > 8)
+    {
+        _lure_cycle_end("round cap");
+        return CMD_NO_CMD;
+    }
+    if (you.hp * 100 < you.hp_max * 85)
+        return CMD_NO_CMD;                    // rest (above this policy) tops us off
+    // The at-the-stair fight check: can we take >=3 rounds from the 3 hardest
+    // remembered survivors? (At a stair at most ~3 hit simultaneously; one keypress
+    // retreats.) Hopeless -> end the cycle (the stair stays avoided; descend reroutes).
+    const double top3 = _mem_top3_incoming(s_lure_cycle.below,
+                                           s_lure_cycle.below_stair, 12);
+    if (top3 > 0.01 && you.hp / top3 < 3.0)
+    {
+        _lure_cycle_end("remembered pack too hot even at the stair");
+        return CMD_NO_CMD;
+    }
+    if (you.pos() == s_lure_cycle.above_stair)
+    {
+        _ap_why(make_stringf("lure-cycle: re-descend (round %d, %d remain below)",
+                             s_lure_cycle.rounds, remaining));
+        return CMD_GO_DOWNSTAIRS;
+    }
+    const command_type step = _step_toward(s_lure_cycle.above_stair);
+    if (step != CMD_NO_CMD)
+    {
+        _ap_why(make_stringf("lure-cycle: back to the stair (%d remain below)",
+                             remaining));
+        return step;
+    }
+    _lure_cycle_end("cycle stair unreachable");
+    return CMD_NO_CMD;
+}
+
 // Buff into a tough melee fight while still healthy. Minotaurs hit very hard
 // under Might/Berserk, so ending a dangerous fight faster both prevents
 // attrition deaths and accelerates leveling (the other dominant death factor).
@@ -4792,6 +5039,25 @@ static command_type _policy_buff()
         return CMD_NO_CMD;
 
     const threat_survey s = _survey();
+    // R3: never buff (or escalate a buff-want) against a pack that is entirely ASLEEP/
+    // unaware -- we strike first with stab multipliers and the "fight" may be over
+    // before it starts. Buffing pre-stab burned the test wolves' Might and, worse,
+    // PAUSED the session on the consumable escalation while nothing was even awake.
+    {
+        bool awake = false;
+        for (monster_near_iterator mi(&you); mi; ++mi)
+        {
+            monster *m = *mi;
+            if (m && m->visible_to(&you) && m->attitude == ATT_HOSTILE
+                && !_ap_harmless(m) && !m->asleep())
+            {
+                awake = true;
+                break;
+            }
+        }
+        if (!awake)
+            return CMD_NO_CMD;
+    }
     // DEMOTED (FEATURE-6): the aggressive Might/Haste-on-a-unique spend (lower HP gate,
     // unique-only buff trigger, zero-reserve Might, berserk-potion vs a unique) is OFF
     // by default -- a hostile unique hands off now, so we never autonomously burn scarce
@@ -4957,6 +5223,12 @@ static command_type _policy_buff()
             const fight_eval fe = _eval_fight(mp);
             buff_worth = fe.die_rounds < fe.clear_rounds * 2.0;  // not a comfortable win
         }
+    // R3: in the STAIR-FIGHT STANCE the plan is the stairdance peel, not a potion spend
+    // -- a Might/Haste escalation here would pause the session on the very pack the
+    // stance deliberately engages. (Trog Berserk above keeps its own F13 materiality
+    // gate; only the potion wants stand down.)
+    if (buff_worth && (_stair_fight_stance() || _peel_fight_stance()))
+        buff_worth = false;
     if (buff_worth)
     {
         // RESERVE one Might for a UNIQUE fight (Jeremiah): spend freely once a hostile unique
@@ -8907,8 +9179,9 @@ void autopilot_new_game()
     s_los_break_run = 0;   s_los_break_last = -1;
     s_hunt_mid = 0;        s_hunt_start = -1;
 
-    // R2: out-of-LOS monster memory.
+    // R2: out-of-LOS monster memory. R3: the stair-lure kill cycle.
     s_mon_mem.clear();
+    s_lure_cycle = lure_cycle();
 
     // Navigation memory (cleared/avoid/visited/portals/subbranch/lair/strict-gate).
     s_cleared_levels.clear();
@@ -9737,6 +10010,15 @@ static string _ap_memory_json()
         j += "}";
     }
     j += "],";
+    j += "\"lure_cycle\":{";
+    j += make_stringf("\"active\":%s", s_lure_cycle.active ? "true" : "false");
+    if (s_lure_cycle.active)
+    {
+        j += ",\"below\":" + _json_str(s_lure_cycle.below.describe());
+        j += make_stringf(",\"rounds\":%d,\"remaining\":%d", s_lure_cycle.rounds,
+                          _mem_count_near(s_lure_cycle.below, s_lure_cycle.below_stair, 12));
+    }
+    j += "},";
     j += "\"elsewhere\":[";
     bool first = true;
     for (const auto &kv : elsewhere)
@@ -10559,8 +10841,13 @@ static command_type _decide()
     if (s_lure_fled)
     {
         s_lure_fled = false;
-        if (_is_stone_down(env.grid(you.pos())))
+        // R3: while the lure cycle owns this stair, do NOT mark it avoided -- the whole
+        // point is to re-descend it; the cycle erases/keeps the mark when it ends.
+        if (_is_stone_down(env.grid(you.pos()))
+            && !(s_lure_cycle.active && you.pos() == s_lure_cycle.above_stair))
+        {
             s_avoid_down.insert(level_pos(level_id::current(), you.pos()));
+        }
     }
 
     // Checkpoint ("time machine"): when first reaching the target place while safe,
@@ -10664,9 +10951,11 @@ static command_type _decide()
     // have changed levels by hand while the copilot was paused). (AP_HANDOFF_FELL, default ON.)
     {
         static level_id fell_prev_level;
+        static coord_def fell_prev_pos;
         if (s_fell_reanchor)
         {
             fell_prev_level = here;
+            fell_prev_pos   = you.pos();
             s_fell_reanchor = false;
         }
         else if (here != fell_prev_level)
@@ -10674,13 +10963,26 @@ static command_type _decide()
             const bool deliberate = g_ap_last.valid
                 && (g_ap_last.command == CMD_GO_DOWNSTAIRS
                     || g_ap_last.command == CMD_GO_UPSTAIRS);
+            const level_id  from_level = fell_prev_level;
+            const coord_def from_pos   = fell_prev_pos;
             fell_prev_level = here;              // re-anchor regardless of the outcome
+            fell_prev_pos   = you.pos();
             if (s_active && !deliberate && _handoff_on("AP_HANDOFF_FELL"))
             {
                 _ap_handoff("fell through shaft/portal — handing off", "AP_HANDOFF_FELL");
                 return CMD_NO_CMD;
             }
+            // R3: a deliberate ASCEND that left remembered survivors below near the
+            // stair we took opens/continues the stair-lure kill cycle (the central
+            // detection point -- covers stairdance/stair_lure/peel/retreat ascends).
+            if (deliberate && g_ap_last.command == CMD_GO_UPSTAIRS
+                && here.absdepth() < from_level.absdepth())
+            {
+                _lure_cycle_on_ascend(from_level, from_pos);
+            }
         }
+        else
+            fell_prev_pos = you.pos();           // track our tile for the ascend hook
     }
 
     // Goal reached: a rune is in the pack. Hand control back to the player.
@@ -10854,6 +11156,10 @@ static command_type _decide()
         result = c, pol = "god";
     else if ((c = _policy_rest()) != CMD_NO_CMD)
         result = c, pol = "rest";
+    // R3 lure-cycle: on the cleared level above, after followers are dead and HP is
+    // topped off, re-descend the SAME stair into the remembered (thinned) pack.
+    else if ((c = _mode_lure_cycle()) != CMD_NO_CMD)
+        result = c, pol = "lure_cycle";
     // read-id runs once the level is safe (no hostile) -- below rest (top off first),
     // above explore -- so the escape kit is identified between fights, not mid-emergency.
     else if ((c = _policy_read_id()) != CMD_NO_CMD)

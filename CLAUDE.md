@@ -105,6 +105,24 @@ used). Tune by hand against live play, not the frozen suite.
   re-enable knob is set.
 - **NOT handoffs** (kept autonomous): choice points (altars / shops / god gifts / abilities / portal
   & branch entrances) and yes/no & menu prompts (auto-answerer keeps running).
+- **STAIR-LURE KILL LOOP (R3)** — the deliberate pack-splitting cycle, built on the R2 monster
+  memory. When a deliberate ascend leaves remembered survivors below near the stair
+  (`_lure_cycle_on_ascend`, hooked centrally at the level-change detector), a **lure cycle** opens:
+  kill the followers, top off, **re-descend the SAME stair** (`_mode_lure_cycle`, sits between rest
+  and read_id; the s_avoid_down lure-flee mark is skipped for the cycle stair), lure the next 1-2 up,
+  repeat — until the remembered count near the below-stair is 0 ("pack cleared", stair un-avoided), a
+  round cap (8) trips, or the remembered top-3 incoming says even a stair fight loses (cycle ends,
+  stair stays avoided). Two STANCES soften the tough-pack trigger so the loop runs autonomously
+  (unique/caster/nasty/HP/status triggers all still apply): **stair-fight stance** (ON an up-stair,
+  cleared level above, HP≥60%, no sustained-ranged foe in view — casters/priests/archers/launchers
+  keep the handoff; a mere throwable-carrier does not) and **peel-fight stance** (cycle live, on the
+  upper level within 3 of the cycle stair, ≤3 followers, HP≥45% — stairdance/stair_lure/peel_herd
+  stand down so combat kills the followers instead of re-fleeing). The buff policy never buffs (or
+  escalates a buff-want) vs an all-ASLEEP pack and stands its potion wants down in both stances.
+  A fast pack that follows wholesale (wolves/hounds — nothing left below) ends the cycle and the
+  upper fight hands off normally. `AP_NO_LURE_CYCLE` disables it all; `AP_STANCE_DIAG` logs the
+  stance predicates per decision. state.json `memory.lure_cycle` = `{active, below, rounds,
+  remaining}`.
 
 ## Dashboard (browser, opened alongside the game)
 - **Data (FEATURE-2, DONE):** autopilot writes one structured **`state.json`** into
@@ -630,7 +648,8 @@ cleanly, never suicides) → **`stair_first`**
   `AP_SUICIDE_ON_STUCK` re-enables the legacy suicide (unattended runs only).
   **R2 monster memory:** `AP_NO_MEM` (disable the out-of-LOS monster memory entirely),
   `AP_MEM_WINDOW` (turns a remembered out-of-sight foe keeps the unique/caster trigger active /
-  counts as "near", default 30).
+  counts as "near", default 30). **R3 lure loop:** `AP_NO_LURE_CYCLE` (disable the stair-lure kill
+  cycle + both stances), `AP_STANCE_DIAG` (log stance predicates).
   **`AP_CONFUSED_REST`** (FEATURE-4, default ON — a CONFUSED-status exception to `AP_HANDOFF_STATUS`:
   confused with NO hostile in LOS ⇒ don't hand off, long-rest/wait the confusion out in place and
   resume; confused with a hostile in LOS, or any other affliction, still hands off. Set 0 to restore
