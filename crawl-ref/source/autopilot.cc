@@ -1045,6 +1045,41 @@ static double _ap_scary_amp(const monster *m, string *reason)
     return amp;
 }
 
+// FEATURE-10 (qw finding 11): precise poison / corrosion handoff thresholds, replacing
+// the old coarse "heavy poison" stack heuristic. Both use the engine's own projection,
+// re-evaluable read-only so the resume re-eval / dashboard agree. We do NOT auto-cure
+// (FEATURE-3 stands) -- these are handoff TRIGGERS borrowed from qw's plan_cure_bad_poison
+// / plan_cancellation, not qw's autonomous consumable use.
+//
+// Poison: qw plan_cure_bad_poison (plans-emergency.lua l.220) fires when
+// poison_survival() <= you.hp() - 60 -- i.e. the queued poison projects to drain MORE than
+// the margin from where we stand now, NOT a flat stack count. qw's flat 60 is calibrated
+// for a developed character; the brief asks to SCALE it. We use min(60, hp_max/3): a third
+// of max HP, capped at qw's 60. On a developed MiFi (hp_max>=180) this is qw's flat 60; on
+// an early low-HP char it scales down so the projection stays meaningful (a flat 60 would
+// only ever fire at outright-lethal there, where AP_HANDOFF_HP_PCT already catches us). The
+// engine projection folds in regen, so a fast-regen char that will heal through the poison
+// is NOT flagged. AP_POISON_MARGIN overrides with an explicit FLAT margin.
+static int _ap_poison_margin()
+{
+    const char *e = getenv("AP_POISON_MARGIN");
+    return e ? atoi(e) : min(60, max(1, you.hp_max / 3));
+}
+static bool _ap_bad_poison()
+{
+    return get_player_poisoning() > 0
+        && poison_survival() <= you.hp - _ap_poison_margin();
+}
+
+// Corrosion: qw plan_cancellation (plans-emergency.lua l.240-241): corrosion >= 16, or
+// >= 12 while below 70% HP. corrosion_amount() already folds ambient corrosion (Dis +8 /
+// slime walls), matching qw's `>= 16 + base` in our base==0 D/Lair/Orc/Swamp band.
+static bool _ap_bad_corrosion()
+{
+    const int c = you.corrosion_amount();
+    return c >= 16 || (c >= 12 && you.hp * 100 < you.hp_max * 70);
+}
+
 // FEATURE-8: collect ALL currently-active danger triggers (read-only -- NO handoff,
 // NO state mutation). The single-reason gate _ap_danger() is implemented on top of
 // this (returns the first), so the per-trigger logic + thresholds live in ONE place
@@ -1097,7 +1132,7 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
     //    heavy poison (poison queued to drop us below a third of max HP).
     if (_handoff_on("AP_HANDOFF_STATUS"))
     {
-        const char *st = nullptr;
+        string st;
         // FEATURE-4: confusion alone with NO hostile in view is NOT a handoff under
         // AP_CONFUSED_REST (default ON) -- the copilot rests it out (see
         // _mode_confused_hold). Suppressing the reason here keeps the resume re-eval /
@@ -1111,9 +1146,14 @@ static void _ap_danger_all(vector<ap_danger> &reasons)
         else if (you.confused() && !confused_safe)         st = "confused";
         else if (you.paralysed())                          st = "paralysed";
         else if (you.petrifying() || you.petrified())      st = "petrifying";
-        else if (get_player_poisoning() > 0
-                 && poison_survival() <= you.hp_max / 3)    st = "heavy poison";
-        if (st)
+        // FEATURE-10: poison/corrosion handoff on qw's projection thresholds (see
+        // _ap_bad_poison / _ap_bad_corrosion above) -- projected lethality, not stack count.
+        else if (_ap_bad_poison())
+            st = make_stringf("heavy poison (survival %d/%d HP)",
+                              poison_survival(), you.hp_max);
+        else if (_ap_bad_corrosion())
+            st = make_stringf("heavy corrosion (%d)", you.corrosion_amount());
+        if (!st.empty())
             reasons.push_back({"AP_HANDOFF_STATUS", st});
     }
 
@@ -7997,10 +8037,63 @@ static string _handoff_trigger(const string &reason)
 // verdict derived from the SAME clear-vs-die margin _eval_fight/_ap_danger use (so the
 // panel agrees with the handoff trigger), plus unique/ranged flags. The array is ordered
 // most-dangerous-first. Numbers reuse the model primitives -- NO second damage model.
+// FEATURE-10 (qw finding 3): per-element resist-gap intel. qw monsters.lua
+// fire/cold/elec/pois/acid_resistance_monsters[] + want_resistance() (plans-emergency.lua
+// l.685-711) flags a LOS foe that deals an element we UNDER-resist and can reach/hit us.
+// qw drinks resistance there; WE must not (FEATURE-3 consumable handoff) -- this is purely
+// dashboard intel ("you're about to eat unresisted fire -- consider rF or retreat"). The
+// curated scary elemental foes (fire crab / ice beast / freezing wraith / spark wasp) are
+// ALREADY threat-amplified by FEATURE-9's _ap_scary_amp; this adds the broader element-list
+// gap flags. Type lists ported from qw, restricted to the D/Lair/Orc/Swamp/early-Vaults band.
+static const char *_ap_resist_gap_kind(monster_type t)
+{
+    switch (t)
+    {
+    case MONS_FIRE_CRAB:      case MONS_HELLEPHANT:  case MONS_XTAHUA:
+        return "fire";
+    case MONS_ICE_BEAST:      case MONS_FREEZING_WRAITH:
+        return "cold";
+    case MONS_BLACK_DRACONIAN: case MONS_STORM_DRAGON: case MONS_SPARK_WASP:
+        return "elec";
+    case MONS_SWAMP_DRAKE:
+        return "pois";
+    case MONS_ACID_BLOB:
+        return "acid";
+    default:
+        return "";
+    }
+}
+
+// True (and *kind set to fire/cold/elec/pois/acid) when m deals an element we under-resist
+// at qw's want_resistance() thresholds (rF<3, rC<3, rElec<1, rPois<1, rCorr none) AND can
+// reach/hit us (ranged, or a non-fleeing melee foe). RNG-free, read-only.
+static bool _ap_resist_gap(const monster *m, string *kind)
+{
+    if (!m)
+        return false;
+    const char *k = _ap_resist_gap_kind(m->type);
+    if (!*k)
+        return false;
+    bool under = false;
+    if      (!strcmp(k, "fire")) under = player_res_fire() < 3;
+    else if (!strcmp(k, "cold")) under = player_res_cold() < 3;
+    else if (!strcmp(k, "elec")) under = player_res_electricity() < 1;
+    else if (!strcmp(k, "pois")) under = player_res_poison() < 1;
+    else if (!strcmp(k, "acid")) under = player_res_corrosion() <= 0;
+    if (!under)
+        return false;
+    if (!_ranged_threat(m) && mons_is_fleeing(*m))   // can't reach/hit us right now
+        return false;
+    if (kind)
+        *kind = k;
+    return true;
+}
+
 struct mon_proj
 {
     string name, flags;
     string scary_reason;        // FEATURE-9: "rF gap"/"out-of-depth"/... ("" if none)
+    string resist_gap;          // FEATURE-10: under-resisted element kind ("" if none)
     int    dist = 0, hd = 0;
     double our_dpr = 0.0, incoming_dpr = 0.0;
     double clear_rounds = 0.0, die_rounds = 0.0;
@@ -8073,6 +8166,14 @@ static vector<mon_proj> _ap_collect_monsters()
                 p.scary_reason = sr;
         }
 
+        // FEATURE-10: per-element resist-gap intel (independent of the scary amp; the
+        // broader qw resistance-monster lists). Surfaced as a row chip + panel header.
+        {
+            string rg;
+            if (_ap_resist_gap(m, &rg))
+                p.resist_gap = rg;
+        }
+
         // Sort key: most dangerous first. A lost/risky fight outranks a won one; uniques
         // float to the top; ties break on raw incoming DPR then proximity.
         const double vrank = !strcmp(p.verdict, "lose") ? 2000.0
@@ -8108,7 +8209,8 @@ static string _ap_monsters_json(const vector<mon_proj> &mons)
         j += make_stringf("\"unique\":%s,\"ranged\":%s,",
                           p.unique ? "true" : "false", p.ranged ? "true" : "false");
         j += "\"flags\":" + _json_str(p.flags) + ",";
-        j += "\"scary_reason\":" + _json_str(p.scary_reason);   // FEATURE-9
+        j += "\"scary_reason\":" + _json_str(p.scary_reason) + ",";   // FEATURE-9
+        j += "\"resist_gap\":" + _json_str(p.resist_gap);             // FEATURE-10
         j += "}";
     }
     j += "]";
@@ -8232,6 +8334,11 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     j += make_stringf("\"berserk\":%s,",    you.berserk() ? "true" : "false");
     j += make_stringf("\"slowed\":%s,",     you.duration[DUR_SLOW] ? "true" : "false");
     j += make_stringf("\"poisoned\":%s,",   get_player_poisoning() > 0 ? "true" : "false");
+    // FEATURE-10: the engine projections the poison/corrosion handoff thresholds read --
+    // poison_survival() = HP we'd be left with after all queued poison; corrosion amount.
+    j += make_stringf("\"poison_survival\":%d,", poison_survival());
+    j += make_stringf("\"poison_margin\":%d,", _ap_poison_margin());
+    j += make_stringf("\"corrosion\":%d,", you.corrosion_amount());
     j += "\"code\":" + _json_str(_status_flags());
     j += "},";
     j += "\"threats_summary\":{";
@@ -8326,11 +8433,19 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
     // are the summed totals the two derive from. Empty LOS -> count 0, killR 0, dieR "inf". --
     {
         double agg_clear = 0.0, agg_inc = 0.0, agg_our = 0.0;
+        // FEATURE-10: distinct under-resisted elements across LOS hostiles (de-duped, in
+        // first-seen order) -> drives the panel-4 "⚠ unresisted <elem> in LOS" header.
+        vector<string> gaps;
         for (const mon_proj &m : mons)
         {
             agg_clear += m.clear_rounds;
             agg_inc   += m.incoming_dpr;
             agg_our   += m.our_dpr;
+            if (!m.resist_gap.empty()
+                && find(gaps.begin(), gaps.end(), m.resist_gap) == gaps.end())
+            {
+                gaps.push_back(m.resist_gap);
+            }
         }
         j += "\"monsters_meta\":{";
         j += make_stringf("\"count\":%d,", (int) mons.size());
@@ -8338,7 +8453,14 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
         if (agg_inc > 0.01) j += "\"dieR\":" + jnum(you.hp / agg_inc) + ",";
         else                j += "\"dieR\":\"inf\",";
         j += "\"total_incoming_dpr\":" + jnum(agg_inc) + ",";
-        j += "\"total_our_dpr\":" + jnum(agg_our);
+        j += "\"total_our_dpr\":" + jnum(agg_our) + ",";
+        j += "\"resist_gaps\":[";
+        for (size_t i = 0; i < gaps.size(); ++i)
+        {
+            if (i) j += ",";
+            j += _json_str(gaps[i]);
+        }
+        j += "]";
         j += "},";
     }
     // -- spawns (FEATURE-5): branch spawn table from the engine population tables --

@@ -52,7 +52,14 @@ used). Tune by hand against live play, not the frozen suite.
     flip to a handoff (reason annotated `nasty foe: <name> (rF gap)` / `(out-of-depth)`). amp==1
     (not on the list / out-levelled / resisted) reproduces the old `!winnable` test exactly — it
     amplifies, never fabricates: a comfortable win stays a win.
-  - **status affliction** — mesmerised / confused / paralysed / heavy-poison / petrifying (`AP_HANDOFF_STATUS`).
+  - **status affliction** — mesmerised / confused / paralysed / petrifying / heavy-poison / heavy-corrosion
+    (`AP_HANDOFF_STATUS`). **FEATURE-10 PRECISE THRESHOLDS (qw plan_cure_bad_poison/plan_cancellation):**
+    the old coarse "heavy poison" stack heuristic is replaced by the engine PROJECTION — poison hands off
+    when `poison_survival()` (post-poison HP projection) `<= you.hp − AP_POISON_MARGIN` (default 60, qw's
+    flat margin), i.e. queued poison projects to drain >60 HP / be near-lethal, NOT a stack count; light
+    survivable poison no longer hands off. Corrosion hands off at qw's depths — `corrosion_amount() >= 16`,
+    or `>= 12 & HP < 70%` (`corrosion_amount()` folds ambient Dis/slime corrosion). Petrifying stays
+    immediate. `poison_survival`/`poison_margin`/`corrosion` surfaced in `state.json` `status_flags`.
     **EXCEPTION (FEATURE-4, `AP_CONFUSED_REST`, default ON):** if the ONLY dangerous status is
     **confusion** and there is **no hostile in LOS**, the copilot does NOT hand off — it
     waits/long-rests the confusion out in place (`confused_hold`) and resumes autonomously once it
@@ -117,7 +124,7 @@ used). Tune by hand against live play, not the frozen suite.
   {domain,kind,metric,columns,rows:[{name,loc,dieR,killR,score,mark,worn,ided}]} — serialized from
   `s_dom_json[]`, filled by `_render_domain` in the SAME pass as the text table so numbers/marks
   match. **FEATURE-6: `metric` (was `yardstick`) = `"spawn-weighted vs <branch:depth> (N spawns)"`** — the
-  dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags(FEATURE-9: includes `hand_caster` when the type ∈ the caster set),scary_reason(FEATURE-9: `"rF gap"`/`"out-of-depth"`/… when the foe is an out-of-depth/under-resisted `scary_monsters` member, else `""`)}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr}` (dieR `"inf"` when nothing can hurt us); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
+  dieR/killR are now spawn-weighted expectations over the whole level, NOT a single archetype) · **`monsters`** (FEATURE-4, DONE) — per-hostile fight projection ordered most-dangerous-first, built by `_ap_monsters_json()` from the EXISTING RNG-free fight model over every non-harmless hostile in LOS; each row `{name,dist,hd,our_dpr,incoming_dpr,turns_to_kill,turns_to_die(int|"inf"),verdict("win"/"risky"/"lose" from the SAME clear×1.5<die margin `_eval_fight`/`_ap_danger` use — a unique capped at "risky" so it never reads a comfortable win, matching AP_HANDOFF_UNIQUE),unique,ranged,flags(FEATURE-9: includes `hand_caster` when the type ∈ the caster set),scary_reason(FEATURE-9: `"rF gap"`/`"out-of-depth"`/… when the foe is an out-of-depth/under-resisted `scary_monsters` member, else `""`),resist_gap(FEATURE-10: under-resisted element kind `"fire"`/`"cold"`/`"elec"`/`"pois"`/`"acid"` when the foe ∈ qw's per-element `*_resistance_monsters` lists, we under-resist at qw's `want_resistance` thresholds (rF<3/rC<3/rElec<1/rPois<1/rCorr none) AND it can reach/hit us; intel only — NO autonomous resistance quaff, FEATURE-3 stands; else `""`)}`; sibling **`monsters_meta`** (FEATURE-6) — the LOS-AGGREGATE counters "how do I stand vs what is in front of me NOW": `{count, killR(=Σ per-hostile clear_rounds — total turns to clear ALL), dieR(=our_hp / Σ incoming_dpr — turns to die vs the COMBINED incoming), total_incoming_dpr, total_our_dpr, resist_gaps(FEATURE-10: de-duped list of under-resisted elements across LOS → panel-4 "⚠ unresisted <elem> in LOS" header)}` (dieR `"inf"` when nothing can hurt us); rendered as the dashboard block-4 header · **`spawns`** (FEATURE-5, DONE) — branch spawn table: which monsters can SPAWN at the current `branch:depth`, built by `_ap_spawns_json()` from the engine population tables (`mon-pick.cc spawn_weights_at()` over the per-branch `population[]` arrays), sorted most-likely-first, top-40 capped; each row `{name,rarity(raw 0-1000 base),weight(depth-scaled `rarity_at` normalized to % of level total — the engine `pick()` selection chance),min_depth,max_depth(the band),hd(cheap difficulty hint)}`; sibling **`spawns_meta`** `{truncated,total,cap,weighting,verdict_included:false}` (per-instance verdict omitted — the FEATURE-4 fight model needs a live `monster*`; the live `monsters[]` panel covers LOS foes) ·
   **`history`** (FEATURE-7, DONE) — session handoff-history: an in-memory `vector<handoff_record>`
   (cap 200) appended once per handoff in `_ap_handoff` (`_ap_history_push`), serialized NEWEST-FIRST
   as `[{turn,place,reason,trigger,hp,mhp,hp_pct,top_threat}]` (`top_threat` = most-dangerous LOS
@@ -160,7 +167,8 @@ used). Tune by hand against live play, not the frozen suite.
   no more "yardstick"); (4) **per-monster fight projection** (our DPR / incoming DPR / turns-to-kill
   / verdict per hostile in LOS, with a FEATURE-6 LOS-AGGREGATE header from `monsters_meta`: clear-all
   rounds · die-in rounds vs combined incoming · total incoming/our DPR; FEATURE-9: rows carry a
-  `hand_caster` tag and an orange `⚠ <scary_reason>` chip from `scary_reason`); (5) **branch spawn table** (DONE — spawnable monsters at this
+  `hand_caster` tag, an orange `⚠ <scary_reason>` chip from `scary_reason`, and a FEATURE-10 `⚠ <elem> gap`
+  resist-gap chip + a panel header `⚠ unresisted <elem> in LOS` from `monsters_meta.resist_gaps`); (5) **branch spawn table** (DONE — spawnable monsters at this
   `branch:depth` + normalized engine weight bar + band + HD, from DCSS `mon-pick` population
   tables via `spawn_weights_at`); (6) **handoff history** (DONE — FEATURE-7: reverse-chronological
   timeline of every pause this session: # / turn / place / reason / color-coded trigger chip / HP /
@@ -470,7 +478,10 @@ cleanly, never suicides) → **`stair_first`**
   XL threshold and under-resisted shrinks the effective die margin, flipping a borderline raw-win to a
   handoff annotated `(rF gap)`/`(out-of-depth)`; there is NO separate scary off-knob, it rides
   `AP_HANDOFF_NASTY`), `AP_HANDOFF_STATUS`
-  (mesmerised/confused/paralysed/heavy-poison/petrifying), `AP_HANDOFF_STUCK` (stuck → hand off, the
+  (mesmerised/confused/paralysed/petrifying/heavy-poison/heavy-corrosion; FEATURE-10: poison/corrosion
+  fire on the engine PROJECTION not a stack count — poison when `poison_survival() <= hp − AP_POISON_MARGIN`
+  (default 60, qw plan_cure_bad_poison), corrosion at `corrosion_amount()>=16` or `>=12 & HP<70%` (qw
+  plan_cancellation); knob `AP_POISON_MARGIN`), `AP_HANDOFF_STUCK` (stuck → hand off, the
   watchdog replacement), `AP_HANDOFF_CONSUMABLE` (FEATURE-3 — never autonomously quaff a potion /
   read·zap a teleport·fear·fog·blink·unid scroll / invoke a buff·escape ability; escalate instead. NOTE
   (FEATURE-5): the `read_id` ID routine is EXEMPT — it runs under this knob ON (deliberate identification,

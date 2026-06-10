@@ -120,6 +120,15 @@ function renderHandoff(d) {
   const active = flags.filter((f) => sf[f]);
   if (sf.code) chips.appendChild(chip('code: ' + sf.code, 'code'));
   active.forEach((f) => chips.appendChild(chip(f, 'bad')));
+  // FEATURE-10: poison-survival projection + corrosion amount (the engine values the
+  // poison/corrosion handoff thresholds read). Shown whenever the affliction is present.
+  if (sf.poisoned && sf.poison_survival != null) {
+    const loss = (m.hp != null) ? (m.hp - sf.poison_survival) : null;
+    const txt = 'poison survival ' + sf.poison_survival +
+      (loss != null ? ' (−' + loss + ' HP)' : '');
+    chips.appendChild(chip(txt, 'bad'));
+  }
+  if (sf.corrosion) chips.appendChild(chip('corrosion ' + sf.corrosion, 'bad'));
   if (!active.length && !sf.code) chips.appendChild(chip('no afflictions', 'muted'));
 
   // Threats.
@@ -327,6 +336,15 @@ function renderMonsters(arr, meta) {
       'incoming <b>' + num(meta.total_incoming_dpr) + '</b> DPR · ' +
       'our <b>' + num(meta.total_our_dpr) + '</b> DPR';
     root.appendChild(hdr);
+    // FEATURE-10: aggregate resist-gap warning -- "⚠ unresisted fire in LOS".
+    if (meta.resist_gaps && meta.resist_gaps.length) {
+      const w = document.createElement('div');
+      w.className = 'mons-agg resist-gap-warn';
+      w.innerHTML = meta.resist_gaps
+        .map((g) => '<span class="tag scary">⚠ unresisted ' + esc(g) + ' in LOS</span>')
+        .join(' ');
+      root.appendChild(w);
+    }
   }
   const tbl = document.createElement('table');
   tbl.className = 'proj mons';
@@ -346,10 +364,13 @@ function renderMonsters(arr, meta) {
     // FEATURE-9: scary-monster amplification reason (rF gap / out-of-depth / ...).
     const scaryHtml = mo.scary_reason
       ? ' <span class="tag scary">⚠ ' + esc(mo.scary_reason) + '</span>' : '';
+    // FEATURE-10: per-monster resist-gap chip (under-resisted element it deals).
+    const gapHtml = mo.resist_gap
+      ? ' <span class="tag scary">⚠ ' + esc(mo.resist_gap) + ' gap</span>' : '';
     const v = String(mo.verdict || '');
     const vcls = v === 'win' ? 'v-win' : v === 'lose' ? 'v-lose' : 'v-risky';
     tr.innerHTML =
-      '<td>' + esc(mo.name) + tagHtml + scaryHtml + '</td>' +
+      '<td>' + esc(mo.name) + tagHtml + scaryHtml + gapHtml + '</td>' +
       '<td class="num">' + esc(String(mo.dist)) + '</td>' +
       '<td class="num">' + esc(String(mo.hd)) + '</td>' +
       '<td class="num">' + num(mo.our_dpr) + '</td>' +
