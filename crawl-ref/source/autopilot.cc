@@ -864,6 +864,79 @@ static fight_eval _eval_fight(monster *primary)
 // A handoff trigger reads ON by default and is DISABLED only when its env var is
 // set to a false-ish value ("0"/"off"/"no"/"false"/empty) -- matches the
 // "AP_HANDOFF_* default-ON; set to DISABLE" convention documented in CLAUDE.md.
+// ===========================================================================
+// KNOB REGISTRY (ROUND-3 R6). The single source of truth for every AP_* /
+// CRAWL_AP_* tunable: name, default, one-line description. Readers go through
+// _knob_raw (env wins, else the registered default) and state.json raw.config
+// is GENERATED from this table with the LIVE values -- so the dashboard debug
+// panel is a complete, never-stale config reference and a new knob is added in
+// exactly one place. (Behaviour-neutral: every default below mirrors what the
+// scattered call sites already assumed.)
+// ===========================================================================
+struct ap_knob { const char *name; const char *def; const char *desc; };
+static const ap_knob AP_KNOBS[] = {
+    // -- copilot handoff triggers (default ON; set 0/off to disable) --
+    { "AP_HANDOFF_UNIQUE",     "1",   "handoff: hostile unique in LOS (+R2 memory window)" },
+    { "AP_HANDOFF_HP_PCT",     "40",  "handoff: HP <= this % of max (0 disables)" },
+    { "AP_HANDOFF_THREAT",     "",    "handoff: tough-pack incoming-DPR cutoff (default hp_max/2, XL-scaled)" },
+    { "AP_HANDOFF_NASTY",      "1",   "handoff: nasty/out-of-depth single foe (scary-amp aware)" },
+    { "AP_HANDOFF_STATUS",     "1",   "handoff: mesmerised/confused/paralysed/petrify/poison/corrosion" },
+    { "AP_HANDOFF_STUCK",      "1",   "handoff: stuck/no-progress watchdog" },
+    { "AP_HANDOFF_CONSUMABLE", "1",   "handoff: would self-use a potion/scroll/escape" },
+    { "AP_HANDOFF_FELL",       "1",   "handoff: uninitiated level change (shaft/portal)" },
+    { "AP_HANDOFF_INVIS",      "1",   "handoff: invisible enemy sensed nearby" },
+    { "AP_HANDOFF_CASTER",     "1",   "handoff: qw hand-caster in LOS (+R2 memory window)" },
+    // -- R2/R3/R4 round-3 tactics --
+    { "AP_NO_MEM",             "",    "disable the out-of-LOS monster memory" },
+    { "AP_MEM_WINDOW",         "30",  "turns a remembered foe keeps triggers active / counts near" },
+    { "AP_NO_LURE_CYCLE",      "",    "disable the stair-lure kill cycle + both stances" },
+    { "AP_NO_ZONES",           "",    "disable the circular stair-zone clear routine" },
+    { "AP_ZONE_R",             "12",  "stair-zone radius" },
+    { "AP_ZONE_WAIT",          "5",   "post-shout wait turns per zone" },
+    { "AP_ZONE_BUDGET",        "800", "per-level zone-routine turn backstop" },
+    { "AP_NO_LIVE_STATE",      "",    "disable the live state.json refresh while running" },
+    { "AP_LIVE_SEC",           "1",   "live state.json min interval (seconds)" },
+    // -- behaviour / safety --
+    { "AP_CONFUSED_REST",      "1",   "confused with no foe in LOS: rest it out, no handoff" },
+    { "AP_REST_STATUS",        "1",   "rest off pure-downside debuffs when safe" },
+    { "AP_POISON_MARGIN",      "",    "flat poison-survival handoff margin (default min(60,hp_max/3))" },
+    { "AP_STRICT_EXPLORED",    "1",   "all-stairs-seen-and-reachable gate before cleared" },
+    { "AP_STRICT_BUDGET",      "300", "strict-explored charting budget (turns/level)" },
+    { "AP_STUCK_HATCH",        "",    "unattended-only stuck self-rescue via escape hatch" },
+    { "AP_SUICIDE_ON_STUCK",   "",    "legacy: suicide instead of stuck handoff (unattended)" },
+    { "AP_SKILL_MARGIN",       "1.5", "skill-switch hysteresis margin" },
+    { "AP_REST_PCT",           "100", "rest-to-this-% HP before exploring on" },
+    // -- projection weights / gear system --
+    { "AP_W_SURVIVE",          "1",   "projection weight: dieR delta" },
+    { "AP_W_KILL",             "20",  "projection weight: killR delta" },
+    { "AP_W_RESIST",           "0.5", "projection weight: net-new resist" },
+    { "AP_ARM_RECONSIDER_TURNS","200","projection recompute cadence (turns)" },
+    { "AP_NO_ARMOR_PROJ",      "",    "tables only: stop gear acting" },
+    { "AP_NO_AUTO_SKILLS",     "",    "revert skills to engine training" },
+    // -- legacy demoted tactics (default OFF) --
+    { "AP_RUNE_RUSH",          "",    "legacy: rune-rush B-line" },
+    { "AP_HUNT",               "",    "legacy: pursue a kiting unique to the death" },
+    { "AP_UNIQUE_RESET",       "",    "legacy: stair-reset + Might before a unique" },
+    // -- debug / harness --
+    { "AP_DUMP_EVERY",         "",    "headless: full dump every N decisions" },
+    { "AP_STANCE_DIAG",        "",    "log stair/peel-fight stance predicates" },
+    { "AP_EQUIP_DIAG",         "",    "log per-candidate gear projection detail" },
+    { "CRAWL_AP_DEBUG_DIR",    "",    "dump directory (default util/ap_tests/.debug)" },
+    { "CRAWL_AUTOPILOT_DELAY", "50",  "per-decision pacing delay ms (./ap --delay)" },
+    { "CRAWL_AP_MAX_TURNS",    "",    "hard turn cap for headless runs" },
+};
+
+// Raw knob read: environment wins; otherwise the registered default ("" = unset).
+static const char *_knob_raw(const char *name)
+{
+    if (const char *v = getenv(name))
+        return v;
+    for (const ap_knob &k : AP_KNOBS)
+        if (!strcmp(k.name, name))
+            return k.def;
+    return "";
+}
+
 static bool _handoff_on(const char *name)
 {
     const char *v = getenv(name);
@@ -10143,24 +10216,22 @@ static void _ap_write_handoff_state(const string &reason, const string &trigger)
 
     // -- raw: the debug panel (config knobs in effect + nav-memory + current decision) --
     j += "\"raw\":{";
+    // R6: GENERATED from the knob registry -- every knob, its LIVE value (env or
+    // default), whether the env explicitly set it, and its description. The dashboard
+    // debug panel is therefore a complete, never-stale config reference.
     j += "\"config\":{";
     {
-        static const char *KNOBS[] = {
-            "AP_HANDOFF_UNIQUE", "AP_HANDOFF_HP_PCT", "AP_HANDOFF_THREAT",
-            "AP_HANDOFF_NASTY", "AP_HANDOFF_STATUS", "AP_HANDOFF_STUCK",
-            "AP_HANDOFF_CONSUMABLE", "AP_HANDOFF_FELL", "AP_HANDOFF_INVIS",
-            "AP_HANDOFF_CASTER", "AP_STRICT_EXPLORED", "AP_STUCK_HATCH",
-            "AP_W_SURVIVE", "AP_W_KILL", "AP_W_RESIST",
-            "AP_NO_ARMOR_PROJ", "AP_NO_AUTO_SKILLS", "AP_DUMP_EVERY",
-            "CRAWL_AP_DEBUG_DIR", "CRAWL_AUTOPILOT_DELAY",
-        };
         bool first = true;
-        for (const char *k : KNOBS)
+        for (const ap_knob &k : AP_KNOBS)
         {
-            const char *v = getenv(k);
+            const char *env = getenv(k.name);
             if (!first) j += ",";
             first = false;
-            j += _json_str(k) + ":" + (v ? _json_str(v) : "null");
+            j += _json_str(k.name) + ":{";
+            j += "\"value\":" + _json_str(env ? env : k.def) + ",";
+            j += make_stringf("\"set\":%s,", env ? "true" : "false");
+            j += "\"desc\":" + _json_str(k.desc);
+            j += "}";
         }
     }
     // FEATURE-2: the LIVE per-decision delay (ms) -- adjustable at runtime with +/-, so

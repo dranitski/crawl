@@ -633,10 +633,29 @@ function renderRaw(raw) {
     const sum = document.createElement('summary');
     sum.textContent = k;
     det.appendChild(sum);
-    const pre = document.createElement('pre');
-    pre.className = 'raw-json';
-    pre.textContent = JSON.stringify(raw[k], null, 2);
-    det.appendChild(pre);
+    if (k === 'config' && raw.config && typeof Object.values(raw.config)[0] === 'object') {
+      // R6: registry-shaped config {name: {value,set,desc}} -> readable table;
+      // env-set knobs highlighted.
+      const tbl = document.createElement('table');
+      tbl.className = 'mons knobs';
+      tbl.innerHTML = '<thead><tr><th>knob</th><th>value</th><th>desc</th></tr></thead>';
+      const tb = document.createElement('tbody');
+      Object.keys(raw.config).forEach((name) => {
+        const e = raw.config[name] || {};
+        const tr = document.createElement('tr');
+        if (e.set) tr.className = 'knob-set';
+        tr.innerHTML = '<td>' + esc(name) + '</td><td>' + esc(String(e.value ?? '')) +
+                       (e.set ? ' <span class="tag">env</span>' : '') + '</td><td>' + esc(e.desc || '') + '</td>';
+        tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      det.appendChild(tbl);
+    } else {
+      const pre = document.createElement('pre');
+      pre.className = 'raw-json';
+      pre.textContent = JSON.stringify(raw[k], null, 2);
+      det.appendChild(pre);
+    }
     root.appendChild(det);
   });
   // Any extra keys we didn't anticipate.

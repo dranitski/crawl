@@ -295,3 +295,7 @@ table.proj.hist td.num.v-lose  { color: var(--red); }
 .tick-line { font-size: var(--fs-sm); color: var(--muted, #999); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tick-turn { color: #6fa8dc; }
 .tick-pol { color: #b6d7a8; }
+
+/* R6: knob registry table */
+.knobs td:nth-child(3) { color: var(--muted, #888); }
+.knob-set td { background: rgba(111, 168, 220, 0.08); }
